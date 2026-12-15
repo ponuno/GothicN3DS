@@ -9,6 +9,7 @@
 //     a real frame with the port's software renderer, saved through the port's
 //     Tempest::Pixmap PNG writer.
 #include "port_engine.h"
+#include "pak_vfs.h"
 
 #include "audio_host.h"
 #include "app.h"
@@ -91,7 +92,8 @@ int runDataPak(const char* pakPath, const char* world, int frames, const char* o
 	return 0;
 }
 
-int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool hasG, std::string world, const char* outPath) {
+int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool hasG, std::string world,
+                      const char* outPath, const char* vfsSource) {
 	std::vector<const char*> args;
 	args.reserve(size_t(argc) + 2);
 	args.push_back(argv[0]);
@@ -102,7 +104,7 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	for (int i = 1; i < argc; ++i) {
 		const char* a = argv[i];
 		if (std::strcmp(a, "--pak") == 0 || std::strcmp(a, "--world") == 0 || std::strcmp(a, "--frames") == 0 ||
-		    std::strcmp(a, "--out") == 0) {
+		    std::strcmp(a, "--out") == 0 || std::strcmp(a, "--og-pak") == 0 || std::strcmp(a, "--vfs-pak") == 0) {
 			++i; // skip port option and its value
 			continue;
 		}
@@ -110,6 +112,8 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	}
 
 	CommandLine cmd(int(args.size()), args.data());
+	if (vfsSource != nullptr && *vfsSource)
+		std::printf("data.pak=%s vfs=yes\n", vfsSource);
 	Tempest::Device& device = PortEngine::device();
 
 	g3::HostAudio audio;
@@ -133,6 +137,7 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	if (outPath && *outPath && session->view() != nullptr) {
 		Renderer renderer;
 		constexpr int W = 400, H = 240;
+		session->camera().setViewport(W, H);
 		Tempest::Attachment result = device.attachment(Tempest::TextureFormat::RGBA8, W, H, false);
 		Tempest::CommandBuffer cb = device.commandBuffer();
 		{
@@ -141,13 +146,32 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 			enc.setDebugMarker("openGothic-frame");
 		}
 		Tempest::Pixmap frame = device.readPixels(result);
-		unsigned nonBlack = 0;
+		unsigned nonBlack = 0, distinctBuckets = 0;
+		unsigned buckets[256] = {};
 		if (const auto* px = static_cast<const uint8_t*>(frame.data())) {
-			for (size_t i = 0; i + 3 < frame.dataSize(); i += 4)
+			for (size_t i = 0; i + 3 < frame.dataSize(); i += 4) {
 				if (px[i] || px[i + 1] || px[i + 2]) ++nonBlack;
+				const unsigned rgb = (unsigned(px[i]) << 16) | (unsigned(px[i + 1]) << 8) | px[i + 2];
+				const unsigned h = (rgb * 2654435761u) & 255u;
+				if (buckets[h] == 0) ++distinctBuckets;
+				if (buckets[h] < 256) ++buckets[h];
+			}
 		}
+		const auto rs = PortEngine::renderStats();
+		const auto ss = g3::gfx::softStats();
 		frame.save(outPath, "png");
-		std::printf("renderer=OpenGothic frame=%s size=%ux%u nonblack=%u\n", outPath, frame.w(), frame.h(), nonBlack);
+		std::printf("renderer=OpenGothic frame=%s size=%ux%u nonblack=%u distinctColors=%u\n",
+		            outPath, frame.w(), frame.h(), nonBlack, distinctBuckets);
+		std::printf("raster=soft clusters=%llu/%llu draws=%llu instances=%llu tris=%llu submitted=%u clipped=%u backface=%u rasterised=%u pixelsWritten=%u fullscreen=%llu\n",
+		            (unsigned long long)rs.visibleClusters, (unsigned long long)rs.visibilityClusters,
+		            (unsigned long long)rs.sceneDrawCalls, (unsigned long long)rs.sceneInstances,
+		            (unsigned long long)rs.sceneTriangles, ss.trianglesSubmitted, ss.trianglesClipped,
+		            ss.trianglesBackface, ss.trianglesRasterised, ss.pixelsWritten,
+		            (unsigned long long)rs.fullscreenPasses);
+		if (rs.visibleClusters == 0 || rs.sceneTriangles == 0 || nonBlack == 0 || distinctBuckets < 8) {
+			std::fprintf(stderr, "error: OpenGothic renderer produced no rasterized geometry\n");
+			return 3;
+		}
 	}
 	return 0;
 }
@@ -156,17 +180,91 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 
 int main(int argc, const char** argv) {
 	const char* pakPath = nullptr;
+	const char* ogPak = nullptr;
+	const char* vfsPak = nullptr;
 	const char* pakWorld = nullptr;
 	const char* outPath = "og_frame.png";
 	int frames = 1;
 
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], "--pak") == 0 && i + 1 < argc) pakPath = argv[++i];
+		else if (std::strcmp(argv[i], "--og-pak") == 0 && i + 1 < argc) ogPak = argv[++i];
+		else if (std::strcmp(argv[i], "--vfs-pak") == 0 && i + 1 < argc) vfsPak = argv[++i];
 		else if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) pakWorld = argv[++i];
 		else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPath = argv[++i];
 		else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = std::atoi(argv[++i]);
 	}
 	if (pakPath != nullptr) return runDataPak(pakPath, pakWorld, frames > 0 ? frames : 1, outPath);
+
+	if (ogPak != nullptr) {
+		uint32_t vfsEntries = 0;
+		if (!PortEngine::dataPakHasVfs(ogPak, &vfsEntries)) {
+			std::fprintf(stderr, "error: data.pak has no OpenGothic vfs/ tree: %s\n", ogPak);
+			return 1;
+		}
+		const std::string tmpDir = PortEngine::makeUniqueTempDir("vfs");
+		PortEngine::PakVfsStats st;
+		std::string err;
+		if (!PortEngine::materializeDataPakVfs(ogPak, tmpDir, &st, &err)) {
+			std::fprintf(stderr, "error: cannot mount data.pak VFS: %s\n", err.c_str());
+			PortEngine::removeDirTree(tmpDir);
+			return 1;
+		}
+		std::printf("data.pak=%s vfs_entries=%u vfs_bytes=%llu vfs_root=%s\n", ogPak, st.entries,
+		            (unsigned long long)st.bytes, tmpDir.c_str());
+		std::string worldArg;
+		for (int i = 1; i + 1 < argc; ++i)
+			if (std::strcmp(argv[i], "-w") == 0) worldArg = argv[i + 1];
+		if (worldArg.empty() && pakWorld != nullptr) worldArg = pakWorld;
+		std::vector<std::string> childArgs;
+#ifdef _WIN32
+		childArgs.push_back(_pgmptr);
+#else
+		childArgs.push_back(argv[0]);
+#endif
+		childArgs.push_back("-g");
+		childArgs.push_back(tmpDir);
+		if (!worldArg.empty()) {
+			childArgs.push_back("-w");
+			childArgs.push_back(worldArg);
+		}
+		childArgs.push_back("--out");
+		childArgs.push_back(outPath);
+		childArgs.push_back("--vfs-pak");
+		childArgs.push_back(ogPak ? ogPak : "");
+		int code = 1;
+#ifdef _WIN32
+		std::string command;
+		for (const std::string& a : childArgs) {
+			if (!command.empty()) command += " ";
+			command += "\"";
+			for (char c : a) {
+				if (c == '"') command += '\\';
+				command += c;
+			}
+			command += "\"";
+		}
+		STARTUPINFOA si {};
+		si.cb = sizeof(si);
+		PROCESS_INFORMATION pi {};
+		if (CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+			WaitForSingleObject(pi.hProcess, INFINITE);
+			DWORD exitCode = 1;
+			GetExitCodeProcess(pi.hProcess, &exitCode);
+			code = int(exitCode);
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+		} else {
+			std::fprintf(stderr, "error: cannot launch data.pak VFS child process\n");
+		}
+#else
+		std::vector<const char*> cargs;
+		for (const std::string& a : childArgs) cargs.push_back(a.c_str());
+		code = runOpengothicHost(int(cargs.size()), cargs.data(), tmpDir.c_str(), true, worldArg, outPath, ogPak);
+#endif
+		PortEngine::removeDirTree(tmpDir);
+		return code;
+	}
 
 	// OpenGothic logic mode: look for a Gothic installation when -g was not passed.
 	bool hasG = false;
@@ -226,5 +324,6 @@ int main(int argc, const char** argv) {
 	std::string ogOut = "og_world.png";
 	for (int i = 1; i + 1 < argc; ++i)
 		if (std::strcmp(argv[i], "--out") == 0) ogOut = argv[i + 1];
-	return runOpengothicHost(argc, argv, defaultG.c_str(), hasG, world, ogOut.c_str());
+	if (world.empty() && pakWorld != nullptr) world = pakWorld;
+	return runOpengothicHost(argc, argv, defaultG.c_str(), hasG, world, ogOut.c_str(), vfsPak);
 }

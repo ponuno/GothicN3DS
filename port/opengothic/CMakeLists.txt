@@ -112,6 +112,7 @@ set(TEMPEST_PURE_SOURCES
 add_library(g3og_port OBJECT
     src/tempest_headless.cpp
     src/tempest_port_backend.cpp
+    src/pak_vfs.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(g3og_port PUBLIC
@@ -146,6 +147,10 @@ endif ()
 add_executable(g3ds-og-host host_main.cpp)
 set_target_properties(g3ds-og-host PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_link_libraries(g3ds-og-host PRIVATE g3og_port)
+
+add_executable(g3ds-og-pack tools/pak_pack.cpp)
+set_target_properties(g3ds-og-pack PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(g3ds-og-pack PRIVATE "${CMAKE_SOURCE_DIR}/core/include")
 
 if (G3DS_BUILD_TESTS)
     add_executable(test_og_script test_og_script.cpp)

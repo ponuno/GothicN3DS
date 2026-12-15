@@ -19,43 +19,53 @@
   ui, utils, dmusic, bink, gothic, resources и т.д.) компилируются в статическую
   библиотеку `g3og` **без изменений исходников**; в out-of-tree копии к ним применяется
   только наш `Tempest/Log` shim (граница движка).
-- Исключён пока один файл — `common/graphics/shaders.cpp`: ему нужен сгенерированный
-  GLSL-компилятором `shader.h` (это часть рендер-бэкенда, которую заменит наш PGL/PICA
-  слой).
+- `common/graphics/shaders.cpp` компилируется **без изменений** в составе `g3og`
+  (заглушка `og_shaders_stub.cpp` удалена); `compat/shader.h` передаёт имена шейдеров
+  через `Tempest::Shader`, чтобы адаптер мог сопоставить pipeline с проходом OpenGothic.
 - `test_og_script` грузит настоящий `GOTHIC.DAT` через OpenGothic-совместимый
   `zenkit::DaedalusVm` и проверяет символы, `SvmDefinitions`, `SpellDefinitions` и
   загрузку через оба входа (`loadMemory`/`loadFile`). Результат: 18 проверок, 0 ошибок.
 
 - `g3ds-og-host` — headless host-рантайм: реальные `Gothic`/`Resources`/`GameSession`/
-  `GameScript`/`World`/`Npc` из `g3og` слинкованы с нашим адаптером границы Tempest
-  (`src/tempest_headless.cpp`: headless Device/Pixmap/Sound/UI + настоящие чистые файлы
-  Tempest: math, IO, handles, Encoder). Запуск на оригинальных данных Gothic выполняет
-  `GameSession` и startup-скрипты (`startup_global`, `startup_world`, `init_global`,
-  `init_world`): на `world.zen` создаётся 1026 NPC и герой (`world=world.zen npcs=1026
-  hero=yes`).
-- `common/graphics/shaders.cpp` теперь компилируется **без изменений** в составе `g3og`
-  (вместо заглушки `og_shaders_stub.cpp`, которая удалена); для сгенерированного upstream
-  `shader.h` используется тонкий port-заголовок `compat/shader.h`. Реальный
-  `Renderer`/`WorldView`/`Encoder<CommandBuffer>` выполняется на нашем Tempest-адаптере
-  и пишет кадр `400x240` (`renderer=OpenGothic ... nonblack=96000`); полноэкранные
-  проходы в CPU-адаптере выполняются как pass-through blit, геометрия сцены пока не
-  растеризуется нашим gfx_soft-бэкендом.
+  `GameScript`/`World`/`Npc`/`Shaders`/`Renderer` из `g3og` слинкованы с нашим адаптером
+  границы Tempest (`src/tempest_headless.cpp` + `src/tempest_port_backend.cpp` +
+  настоящие чистые файлы Tempest: math, IO, handles, Encoder). Запуск на оригинальных
+  данных Gothic выполняет `GameSession` и startup-скрипты: на `world.zen` создаётся
+  1026 NPC и герой (`world=world.zen npcs=1026 hero=yes`).
+- `src/tempest_port_backend.cpp` исполняет draw-поток OpenGothic на CPU-адаптере:
+  - CPU-аналоги compute-проходов `copy.comp`, `patch.comp`, `cluster_patch.comp`,
+    `cluster_init.comp` и `visibility_pass_hiz.comp` (frustum-culling кластеров,
+    заполнение payload и indirect-команд);
+  - G-buffer pipeline `main_*_g_*` декодирует OpenGothic meshlets (8-битные индексы,
+    VBO `Vertex`/`VertexA`, instance-матрицы, скиннинг по костям из instance SSBO,
+    bucket-текстуры, DDS DXT1/3/5) и растеризует геометрию через наш `gfx_soft`-растеризатор
+    (`softOgBegin`/`softOgTriangle` в `platform/host/gfx_soft.cpp`), включая его
+    клиппинг, sub-pixel fill, depth-test, alpha-test и выборку текстур;
+  - финальный `tonemapping`-проход копирует кадр `gfx_soft` в result-аттачмент.
+  Проверено: `renderer=OpenGothic ... size=400x240 nonblack=95181 distinctColors=108`,
+  `raster=soft clusters=19474/25916 draws=1531 instances=41843 tris=1395095 ...
+  rasterised=336351 pixelsWritten=148477 fullscreen=1`; PNG `build-og/og_world.png`
+  содержит настоящий кадр мира (герой, NPC, рельеф, скалы, лес, небо).
+- `src/pak_vfs.cpp` + `tools/pak_pack.cpp` (`g3ds-og-pack`): мост `data.pak` ->
+  OpenGothic `Resources`/`World`. Записи `vfs/...` из G3PK материализуются во временное
+  дерево, которое монтируется штатным `zenkit::Vfs` OpenGothic. `g3ds-og-host --og-pak
+  data.pak` запускает полный `Gothic`/`Resources`/`GameSession`/`World` с корнем из
+  `data.pak`. Проверено на `build-og/gothic_vfs.pak` (17 записей `vfs/`, 252 МБ):
+  `data.pak=... vfs_entries=17 ... world=world.zen npcs=1026 hero=yes`, кадр побитово
+  совпадает с кадром с оригинальной установки (`D311FED2...C0F3`). Это мост для
+  OpenGothic-совместимого дерева внутри `data.pak`; трансляция наших baked-ассетов
+  (`ASSET_WORLD`/`ASSET_CHUNK`/`ASSET_MODEL`/`ASSET_SCRIPT`) в объекты OpenGothic —
+  следующий шаг.
 
-- `src/tempest_port_backend.cpp` заменяет headless-заглушки реальным адаптером порта:
-  - `Device`/`Texture2d`/`Attachment`/`ZBuffer`/`StorageImage`/`CommandBuffer` работают
-    на CPU-поверхностях (`PortTexture`, `PortCommandBuffer`), `Pixmap` хранит реальные
-    пиксели, читает DDS, сохраняет PNG через `stb_image_write`;
-  - `Sound` декодирует WAV (8/16 бит), `SoundDevice::load` создаёт `SoundEffect`,
-    который играет через платформенный `g3::AudioOut` (`HostAudio` на PC);
-  - `Device::readPixels` возвращает реальные пиксели текстур/вложений.
-- `g3ds-og-host --pak data.pak [--world N] [--frames N] [--out frame.png]` грузит
-  наш `data.pak` через `g3::Pak`/`g3::App`, рендерит кадр нашим софтверным рендером
-  (`gfx_soft`, 400x240) и сохраняет PNG через `Tempest::Pixmap`. Проверено на
-  синтетическом `data.pak` (416 записей, `script=yes`): `frame=...png 400x240
-  nonblack=96000`, PNG 92953 байта, сигнатура `89504E47`.
-- `test_og_backend` (CTest `opengothic_backend`): 19 проверок адаптера
-  Pixmap/Texture/Attachment/CommandBuffer/Sound/AudioOut, 0 ошибок.
+- `g3ds-og-host --pak data.pak [--world N] [--frames N] [--out frame.png]` по-прежнему
+  грузит наш `data.pak` через `g3::Pak`/`g3::App` и рендерит синтетический мир нашим
+  `gfx_soft` (400x240).
+- `test_og_backend` (CTest `opengothic_backend`): 34 проверки, 0 ошибок, включая
+  синтетический OpenGothic material draw (named shaders + storage buffers -> visibility
+  payload -> `gfx_soft` треугольник -> tonemap result), материализацию `vfs/` из G3PK и
+  чтение файла через немодифицированный `Resources` OpenGothic.
 
-Дальше (M1+): перенести на этот адаптер рендер сцены OpenGothic (`Shaders`/draw
-commands) вместо CPU-заглушек, затем перевести загрузку мира/ресурсов OpenGothic на
-`data.pak` и перейти к сверке логики NPC/диалогов/боя.
+Дальше (M1+): подключить этот Tempest-адаптер к 3DS PICA-бэкенду и игровому циклу,
+добавить тени/прозрачность/освещение OpenGothic в адаптер, затем перевести baked-ассеты
+`data.pak` (`ASSET_WORLD`/`ASSET_CHUNK`/`ASSET_SCRIPT`/`ASSET_MODEL`) на загрузчики
+OpenGothic и перейти к сверке логики NPC/диалогов/боя.

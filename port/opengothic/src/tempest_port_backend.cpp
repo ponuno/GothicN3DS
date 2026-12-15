@@ -4,8 +4,10 @@
 // sound effects play through the port's g3::AudioOut interface.
 #include "port_engine.h"
 #include "audio.h"
+#include "gfx_soft.h"
 
 #include <Tempest/AbstractGraphicsApi>
+#include <Tempest/RenderState>
 #include <Tempest/AccelerationStructure>
 #include <Tempest/Attachment>
 #include <Tempest/CommandBuffer>
@@ -23,6 +25,8 @@
 #include <Tempest/Texture2d>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -41,19 +45,30 @@ struct PortTexture final : AbstractGraphicsApi::Texture {
 	uint32_t w = 1, h = 1, d = 1, mips = 1;
 	TextureFormat frm = TextureFormat::RGBA8;
 	std::vector<uint8_t> bytes;
+	g3::gfx::Texture* softTex = nullptr;
 	uint32_t mipCount() const override { return mips; }
 	NonUniqResId syncId() const override { return I_All; }
 };
 
-struct PortShader final : AbstractGraphicsApi::Shader {};
+struct PortShader final : AbstractGraphicsApi::Shader {
+	std::string name;
+};
+
 struct PortPipeline final : AbstractGraphicsApi::Pipeline {
+	std::string vsName, fsName;
+	int cullMode = 0;
+	bool zwrite = true;
 	IVec3 workGroupSize() const override { return IVec3(1, 1, 1); }
 	size_t sizeofBuffer(size_t, size_t) const override { return 0; }
 };
+
 struct PortCompPipeline final : AbstractGraphicsApi::CompPipeline {
-	IVec3 workGroupSize() const override { return IVec3(1, 1, 1); }
+	std::string name;
+	int groupX = 64;
+	IVec3 workGroupSize() const override { return IVec3(groupX, 1, 1); }
 	size_t sizeofBuffer(size_t, size_t) const override { return 0; }
 };
+
 struct PortDescArray final : AbstractGraphicsApi::DescArray {};
 
 struct PortBuffer final : AbstractGraphicsApi::Buffer {
@@ -71,19 +86,200 @@ struct PortBuffer final : AbstractGraphicsApi::Buffer {
 	}
 };
 
+PortEngine::RenderStats g_stats;
+
+static uint32_t rdU32(const std::vector<uint8_t>& b, size_t off, uint32_t def = 0) {
+	if (off + 4 > b.size()) return def;
+	uint32_t v = 0;
+	std::memcpy(&v, b.data() + off, 4);
+	return v;
+}
+static float rdF32(const std::vector<uint8_t>& b, size_t off, float def = 0.f) {
+	if (off + 4 > b.size()) return def;
+	float v = 0;
+	std::memcpy(&v, b.data() + off, 4);
+	return v;
+}
+static void wrU32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+	if (off + 4 > b.size()) b.resize(off + 4, 0);
+	std::memcpy(b.data() + off, &v, 4);
+}
+
+// ---- DDS (DXT1/3/5 + raw) decoding for the CPU sampler --------------------
+struct BcColor { uint8_t r, g, b, a; };
+static void rgb565(uint16_t c, uint8_t out[4], uint8_t alpha) {
+	const uint8_t r = uint8_t(((c >> 11) & 31) * 255 / 31);
+	const uint8_t g = uint8_t(((c >> 5) & 63) * 255 / 63);
+	const uint8_t b = uint8_t((c & 31) * 255 / 31);
+	out[0] = r; out[1] = g; out[2] = b; out[3] = alpha;
+}
+static void decodeBcColorBlock(const uint8_t* src, bool dxt1, BcColor out[16]) {
+	const uint16_t c0 = uint16_t(src[0] | (src[1] << 8));
+	const uint16_t c1 = uint16_t(src[2] | (src[3] << 8));
+	uint8_t pal[4][4];
+	rgb565(c0, pal[0], 255);
+	rgb565(c1, pal[1], 255);
+	const bool four = !dxt1 || c0 > c1;
+	if (four) {
+		for (int ch = 0; ch < 3; ++ch) {
+			pal[2][ch] = uint8_t((2 * pal[0][ch] + pal[1][ch]) / 3);
+			pal[3][ch] = uint8_t((pal[0][ch] + 2 * pal[1][ch]) / 3);
+		}
+		pal[2][3] = pal[3][3] = 255;
+	} else {
+		for (int ch = 0; ch < 3; ++ch) pal[2][ch] = uint8_t((pal[0][ch] + pal[1][ch]) / 2);
+		pal[2][3] = 255;
+		pal[3][0] = pal[3][1] = pal[3][2] = 0;
+		pal[3][3] = 0;
+	}
+	const uint32_t bits = uint32_t(src[4]) | (uint32_t(src[5]) << 8) | (uint32_t(src[6]) << 16) | (uint32_t(src[7]) << 24);
+	for (int i = 0; i < 16; ++i) {
+		const int idx = int((bits >> (2 * i)) & 3u);
+		out[i] = {pal[idx][0], pal[idx][1], pal[idx][2], pal[idx][3]};
+	}
+}
+static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, uint32_t& ow, uint32_t& oh) {
+	ow = std::max(1u, t.w);
+	oh = std::max(1u, t.h);
+	if (t.frm == TextureFormat::DXT1 || t.frm == TextureFormat::DXT3 || t.frm == TextureFormat::DXT5) {
+		const int bw = (int(ow) + 3) / 4, bh = (int(oh) + 3) / 4;
+		const int blockBytes = t.frm == TextureFormat::DXT1 ? 8 : 16;
+		if (t.bytes.size() < size_t(bw) * size_t(bh) * size_t(blockBytes)) return false;
+		out.assign(size_t(ow) * oh * 4, 0);
+		for (int by = 0; by < bh; ++by) {
+			for (int bx = 0; bx < bw; ++bx) {
+				const uint8_t* src = t.bytes.data() + (size_t(by) * bw + bx) * blockBytes;
+				uint8_t alpha[16];
+				if (t.frm == TextureFormat::DXT1) {
+					for (int i = 0; i < 16; ++i) alpha[i] = 255;
+				} else if (t.frm == TextureFormat::DXT3) {
+					const uint64_t a = 0; (void)a;
+					for (int i = 0; i < 16; ++i) {
+						const uint8_t nib = (src[i / 2] >> ((i & 1) * 4)) & 15;
+						alpha[i] = uint8_t(nib * 17);
+					}
+				} else {
+					const uint8_t a0 = src[0], a1 = src[1];
+					uint8_t ap[8];
+					ap[0] = a0; ap[1] = a1;
+					if (a0 > a1) {
+						for (int i = 0; i < 6; ++i) ap[2 + i] = uint8_t(((6 - i) * a0 + (1 + i) * a1) / 7);
+					} else {
+						for (int i = 0; i < 4; ++i) ap[2 + i] = uint8_t(((4 - i) * a0 + (1 + i) * a1) / 5);
+						ap[6] = 0; ap[7] = 255;
+					}
+					uint64_t abits = 0;
+					for (int i = 0; i < 6; ++i) abits |= uint64_t(src[2 + i]) << (8 * i);
+					for (int i = 0; i < 16; ++i) alpha[i] = ap[(abits >> (3 * i)) & 7u];
+				}
+				BcColor col[16];
+				decodeBcColorBlock(src + (t.frm == TextureFormat::DXT1 ? 0 : 8), t.frm == TextureFormat::DXT1, col);
+				for (int py = 0; py < 4; ++py) {
+					const int y = by * 4 + py;
+					if (y >= int(oh)) continue;
+					for (int px = 0; px < 4; ++px) {
+						const int x = bx * 4 + px;
+						if (x >= int(ow)) continue;
+						uint8_t* d = out.data() + (size_t(y) * ow + x) * 4;
+						const BcColor& c = col[py * 4 + px];
+						d[0] = c.r; d[1] = c.g; d[2] = c.b;
+						d[3] = t.frm == TextureFormat::DXT1 ? c.a : alpha[py * 4 + px];
+					}
+				}
+			}
+		}
+		return true;
+	}
+	if (t.frm == TextureFormat::RGBA8) {
+		if (t.bytes.size() < size_t(ow) * oh * 4) return false;
+		out.assign(t.bytes.begin(), t.bytes.begin() + size_t(ow) * oh * 4);
+		return true;
+	}
+	if (t.frm == TextureFormat::RGB8) {
+		if (t.bytes.size() < size_t(ow) * oh * 3) return false;
+		out.resize(size_t(ow) * oh * 4);
+		for (size_t i = 0; i < size_t(ow) * oh; ++i) {
+			out[i * 4 + 0] = t.bytes[i * 3 + 0];
+			out[i * 4 + 1] = t.bytes[i * 3 + 1];
+			out[i * 4 + 2] = t.bytes[i * 3 + 2];
+			out[i * 4 + 3] = 255;
+		}
+		return true;
+	}
+	if (t.frm == TextureFormat::R8) {
+		if (t.bytes.size() < size_t(ow) * oh) return false;
+		out.resize(size_t(ow) * oh * 4);
+		for (size_t i = 0; i < size_t(ow) * oh; ++i) {
+			out[i * 4 + 0] = out[i * 4 + 1] = out[i * 4 + 2] = t.bytes[i];
+			out[i * 4 + 3] = 255;
+		}
+		return true;
+	}
+	return false;
+}
+
+static g3::gfx::Texture* portSoftTexture(PortTexture* t) {
+	if (t == nullptr) return nullptr;
+	if (t->softTex != nullptr) return t->softTex;
+	std::vector<uint8_t> rgba;
+	uint32_t w = 0, h = 0;
+	if (!decodePortTexture(*t, rgba, w, h)) {
+		rgba.assign(4, 255);
+		w = h = 1;
+	}
+	t->softTex = g3::gfx::softOgTextureCreate(uint16_t(w), uint16_t(h), rgba.data());
+	return t->softTex;
+}
+
+struct SceneUbo {
+	float viewProj[16] = {};
+	float sunDir[3] = {0, 1, 0};
+	float sunCol[3] = {1, 1, 1};
+	float ambCol[3] = {0.3f, 0.3f, 0.3f};
+	bool valid = false;
+};
+
+struct InstXform {
+	float m[12] = {};
+	float fatness = 0;
+	uint32_t animPtr = 0;
+	bool valid = false;
+};
+
+static bool isMainMaterialPipeline(const PortPipeline& p) {
+	if (p.vsName.rfind("main_", 0) != 0) return false;
+	if (p.vsName.rfind("main_pfx", 0) == 0) return false; // particle path not handled yet
+	if (p.fsName.rfind("main_", 0) != 0) return false;
+	if (p.fsName.find("_g") == std::string::npos) return false;
+	if (p.fsName.find("_slot") == std::string::npos) return false;
+	return true;
+}
+
 struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 	bool recording = false;
-	AbstractGraphicsApi::Texture* colorTarget = nullptr;
-	AbstractGraphicsApi::Texture* depthTarget = nullptr;
+	std::vector<PortTexture*> colorTargets;
+	PortTexture* depthTarget = nullptr;
 	Vec4 clearColor = {};
-	AbstractGraphicsApi::Texture* bindTex[32] = {};
+	PortTexture* bindTex[32] = {};
+	PortBuffer*  bindBuf[32] = {};
+	size_t       bindBufOff[32] = {};
+	PortPipeline* curPipe = nullptr;
+	PortCompPipeline* curComp = nullptr;
+	uint8_t push[128] = {};
+	size_t  pushSize = 0;
+	uint32_t fbW = 0, fbH = 0;
+
+	bool sceneStarted = false;
+	bool gbufferReset = false;
+	SceneUbo scene;
 
 	void blitFullscreen() {
-		auto* dst = dynamic_cast<PortTexture*>(colorTarget);
+		if (colorTargets.empty()) return;
+		auto* dst = colorTargets[0];
 		if (dst == nullptr || dst->bytes.empty()) return;
 		PortTexture* src = nullptr;
 		for (size_t i = 0; i < 32; ++i) {
-			auto* t = dynamic_cast<PortTexture*>(bindTex[i]);
+			auto* t = bindTex[i];
 			if (t == nullptr || t->bytes.empty()) continue;
 			if (src == nullptr) src = t;
 			if (t->w == dst->w && t->h == dst->h) { src = t; break; }
@@ -104,26 +300,74 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 		}
 	}
 
-	void beginRendering(const Detail::FrameBufferDesc& fbo, size_t fboSize, uint32_t, uint32_t) override {
+	void copySoftScene() {
+		if (colorTargets.empty() || !sceneStarted) return;
+		auto* dst = colorTargets[0];
+		if (dst == nullptr) return;
+		const uint8_t* src = g3::gfx::softFramebuffer();
+		constexpr uint32_t SW = g3::gfx::SCREEN_W, SH = g3::gfx::SCREEN_H;
+		const size_t want = size_t(dst->w) * dst->h * 4;
+		if (dst->bytes.size() < want) dst->bytes.resize(want, 0);
+		for (uint32_t y = 0; y < dst->h; ++y) {
+			const uint32_t sy = dst->h == SH ? y : (y * SH) / std::max(1u, dst->h);
+			for (uint32_t x = 0; x < dst->w; ++x) {
+				const uint32_t sx = dst->w == SW ? x : (x * SW) / std::max(1u, dst->w);
+				const uint8_t* s = src + (size_t(sy) * SW + sx) * 4;
+				uint8_t* d = dst->bytes.data() + (size_t(y) * dst->w + x) * 4;
+				d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+			}
+		}
+		++g_stats.fullscreenPasses;
+	}
+
+	void beginRendering(const Detail::FrameBufferDesc& fbo, size_t fboSize, uint32_t w, uint32_t h) override {
 		if (recording == false) recording = true;
-		colorTarget = fboSize > 0 ? fbo.att[0] : nullptr;
+		fbW = w; fbH = h;
+		colorTargets.clear();
+		depthTarget = nullptr;
+		bool gbuf = false;
+		std::vector<PortTexture*> colors;
 		for (size_t i = 0; i < fboSize; ++i) {
-			if (fbo.desc[i].load != Tempest::AccessOp::Clear) continue;
 			auto* tex = dynamic_cast<PortTexture*>(fbo.att[i]);
-			if (tex == nullptr) continue;
-			const Vec4 c = fbo.desc[i].clear;
-			const uint8_t rgba[4] = {
-				uint8_t(std::clamp(c.x, 0.f, 1.f) * 255.f + 0.5f),
-				uint8_t(std::clamp(c.y, 0.f, 1.f) * 255.f + 0.5f),
-				uint8_t(std::clamp(c.z, 0.f, 1.f) * 255.f + 0.5f),
-				uint8_t(std::clamp(c.w, 0.f, 1.f) * 255.f + 0.5f),
-			};
-			const size_t bpp = std::max<size_t>(1, Pixmap::bppForFormat(tex->frm));
-			const size_t pixels = std::max<size_t>(1, size_t(tex->w) * tex->h * tex->d);
-			if (tex->bytes.size() < pixels * bpp) tex->bytes.resize(pixels * bpp, 0);
-			for (size_t px = 0; px < pixels; ++px)
-				for (size_t ch = 0; ch < bpp; ++ch)
-					tex->bytes[px * bpp + ch] = rgba[ch < 4 ? ch : 3];
+			const bool isDepth = fbo.desc[i].zbuffer != nullptr;
+			if (isDepth) depthTarget = tex;
+			else if (tex != nullptr) colors.push_back(tex);
+			if (fbo.desc[i].load == Tempest::AccessOp::Clear && tex != nullptr) {
+				const Vec4 c = fbo.desc[i].clear;
+				const uint8_t rgba[4] = {
+					uint8_t(std::clamp(c.x, 0.f, 1.f) * 255.f + 0.5f),
+					uint8_t(std::clamp(c.y, 0.f, 1.f) * 255.f + 0.5f),
+					uint8_t(std::clamp(c.z, 0.f, 1.f) * 255.f + 0.5f),
+					uint8_t(std::clamp(c.w, 0.f, 1.f) * 255.f + 0.5f),
+				};
+				const size_t bpp = std::max<size_t>(1, Pixmap::bppForFormat(tex->frm));
+				const size_t pixels = std::max<size_t>(1, size_t(tex->w) * tex->h * tex->d);
+				if (tex->bytes.size() < pixels * bpp) tex->bytes.resize(pixels * bpp, 0);
+				if (isDepth) {
+					if (tex->frm == TextureFormat::Depth16) {
+						const uint16_t d = uint16_t(std::clamp(c.x, 0.f, 1.f) * 65535.f + 0.5f);
+						for (size_t px = 0; px < pixels; ++px)
+							memcpy(tex->bytes.data() + px * bpp, &d, sizeof(d));
+					} else {
+						const float d = std::clamp(c.x, 0.f, 1.f);
+						for (size_t px = 0; px < pixels; ++px)
+							memcpy(tex->bytes.data() + px * bpp, &d, sizeof(d));
+					}
+				} else {
+					for (size_t px = 0; px < pixels; ++px)
+						for (size_t ch = 0; ch < bpp; ++ch)
+							tex->bytes[px * bpp + ch] = rgba[ch < 4 ? ch : 3];
+				}
+			}
+		}
+		colorTargets = std::move(colors);
+		if (colorTargets.size() == 2 && colorTargets[0] != nullptr && colorTargets[1] != nullptr &&
+		    colorTargets[0]->frm == TextureFormat::RGBA8 && colorTargets[1]->frm == TextureFormat::R32U && depthTarget != nullptr) {
+			gbuf = true;
+		}
+		if (gbuf) {
+			sceneStarted = false;
+			gbufferReset = true;
 		}
 	}
 	void endRendering() override {}
@@ -131,36 +375,378 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 	void generateMipmap(AbstractGraphicsApi::Texture&, uint32_t, uint32_t, uint32_t) override {}
 	void copy(AbstractGraphicsApi::Buffer&, size_t, AbstractGraphicsApi::Texture&, uint32_t, uint32_t, uint32_t) override {}
 	bool isRecording() const override { return recording; }
-	void begin() override { recording = true; }
+	void begin() override {
+		recording = true;
+		g_stats = PortEngine::RenderStats {};
+		sceneStarted = false;
+	}
 	void end() override { recording = false; }
 	void reset() override { recording = false; }
-	void setPipeline(AbstractGraphicsApi::Pipeline&) override {}
-	void setComputePipeline(AbstractGraphicsApi::CompPipeline&) override {}
-	void setBinding(size_t id, AbstractGraphicsApi::Texture* tex, uint32_t, const ComponentMapping&, const Sampler&) override {
-		if (id < 32) bindTex[id] = tex;
+	void setPipeline(AbstractGraphicsApi::Pipeline& p) override {
+		curPipe = dynamic_cast<PortPipeline*>(&p);
 	}
-	void setBinding(size_t id, AbstractGraphicsApi::Buffer*, size_t) override {
-		if (id < 32) bindTex[id] = nullptr;
+	void setComputePipeline(AbstractGraphicsApi::CompPipeline& p) override {
+		curComp = dynamic_cast<PortCompPipeline*>(&p);
+	}
+	void setBinding(size_t id, AbstractGraphicsApi::Texture* tex, uint32_t, const ComponentMapping&, const Sampler&) override {
+		if (id < 32) {
+			bindTex[id] = dynamic_cast<PortTexture*>(tex);
+			bindBuf[id] = nullptr;
+			bindBufOff[id] = 0;
+		}
+	}
+	void setBinding(size_t id, AbstractGraphicsApi::Buffer* buf, size_t off) override {
+		if (id < 32) {
+			bindBuf[id] = dynamic_cast<PortBuffer*>(buf);
+			bindBufOff[id] = off;
+			bindTex[id] = nullptr;
+		}
 	}
 	void setBinding(size_t id, AbstractGraphicsApi::DescArray*) override {
-		if (id < 32) bindTex[id] = nullptr;
+		if (id < 32) { bindTex[id] = nullptr; bindBuf[id] = nullptr; bindBufOff[id] = 0; }
 	}
 	void setBinding(size_t id, AbstractGraphicsApi::AccelerationStructure*) override {
-		if (id < 32) bindTex[id] = nullptr;
+		if (id < 32) { bindTex[id] = nullptr; bindBuf[id] = nullptr; bindBufOff[id] = 0; }
 	}
 	void setBinding(size_t, const Sampler&) override {}
-	void setPushData(const void*, size_t) override {}
+	void setPushData(const void* data, size_t size) override {
+		pushSize = std::min(size, sizeof(push));
+		std::memset(push, 0, sizeof(push));
+		if (data && pushSize) std::memcpy(push, data, pushSize);
+	}
 	void setDebugMarker(std::string_view) override {}
 	void setViewport(const Rect&) override {}
 	void setScissor(const Rect&) override {}
 	void dispatchMesh(size_t, size_t, size_t) override {}
 	void dispatchMeshIndirect(const AbstractGraphicsApi::Buffer&, size_t) override {}
+
 	void draw(const AbstractGraphicsApi::Buffer* vbo, size_t, size_t, size_t vertexCount, size_t, size_t) override {
-		if (vbo == nullptr && vertexCount >= 3) blitFullscreen();
+		if (vbo != nullptr || vertexCount < 3) return;
+		if (curPipe != nullptr && curPipe->fsName.find("tonemapping") != std::string::npos && sceneStarted) {
+			copySoftScene();
+			return;
+		}
+		blitFullscreen();
 	}
 	void drawIndexed(const AbstractGraphicsApi::Buffer*, size_t, size_t, const AbstractGraphicsApi::Buffer&, Detail::IndexClass, size_t, size_t, size_t, size_t) override {}
-	void drawIndirect(const AbstractGraphicsApi::Buffer&, size_t) override {}
-	void dispatch(size_t, size_t, size_t) override {}
+	void drawIndirect(const AbstractGraphicsApi::Buffer& indirect, size_t offset) override {
+		if (curPipe == nullptr || !isMainMaterialPipeline(*curPipe)) return;
+		auto* ind = dynamic_cast<PortBuffer*>(const_cast<AbstractGraphicsApi::Buffer*>(&indirect));
+		if (ind == nullptr) return;
+		if (offset + 20 > ind->bytes.size()) return;
+		auto* sceneBuf = bindBuf[0];
+		auto* payload = bindBuf[1];
+		auto* instBuf = bindBuf[2];
+		auto* bucketBuf = bindBuf[3];
+		auto* iboBuf = bindBuf[4];
+		auto* vboBuf = bindBuf[5];
+		if (sceneBuf == nullptr || payload == nullptr || instBuf == nullptr || bucketBuf == nullptr ||
+		    iboBuf == nullptr || vboBuf == nullptr) return;
+		if (!sceneStarted) {
+			startScene(sceneBuf->bytes);
+			if (!sceneStarted) return;
+		}
+		const PortPipeline& pipe = *curPipe;
+		const uint32_t instanceCount = rdU32(ind->bytes, offset + 4);
+		const uint32_t writeOffset = rdU32(ind->bytes, offset + 16);
+		if (instanceCount == 0) return;
+		(void)pushSize;
+		const uint32_t payloadBase = writeOffset;
+		const bool isLnd = pipe.vsName.find("main_lnd") == 0;
+		const bool isAni = pipe.vsName.find("main_ani") == 0;
+		const bool isMph = pipe.vsName.find("main_mph") == 0;
+		const bool isObj = isLnd || isAni || isMph || pipe.vsName.find("main_obj") == 0;
+		if (!isObj) return;
+		const bool alphaTest = pipe.fsName.find("_at") != std::string::npos;
+
+		g3::gfx::Texture* softTex = portSoftTexture(bindTex[6]);
+		g3::gfx::softOgSetTexture(softTex, alphaTest);
+
+		for (uint32_t ii = 0; ii < instanceCount; ++ii) {
+			const size_t po = size_t(payloadBase + ii) * 16;
+			if (po + 16 > payload->bytes.size()) break;
+			const uint32_t instanceId = rdU32(payload->bytes, po + 0);
+			const uint32_t meshletId = rdU32(payload->bytes, po + 4);
+			const uint32_t bucketId = rdU32(payload->bytes, po + 8);
+			if (bucketBuf->bytes.size() < size_t(bucketId + 1) * 64) continue;
+			InstXform obj;
+			if (!isLnd) {
+				const size_t io = size_t(instanceId) * 64;
+				if (instanceId == 0xffffffffu || io + 64 > instBuf->bytes.size()) continue;
+				for (int k = 0; k < 12; ++k) obj.m[k] = rdF32(instBuf->bytes, io + size_t(k) * 4);
+				obj.fatness = rdF32(instBuf->bytes, io + 48);
+				obj.animPtr = rdU32(instBuf->bytes, io + 52);
+				obj.valid = true;
+			}
+			const size_t iboBase = size_t(meshletId) * 64 * 4;
+			if (iboBase + 64 * 4 > iboBuf->bytes.size()) continue;
+			const uint32_t lastWord = rdU32(iboBuf->bytes, iboBase + 63 * 4);
+			uint32_t primCount = 64;
+			if ((lastWord & 0xffu) == ((lastWord >> 8) & 0xffu)) {
+				primCount = (lastWord >> 16) & 0xffu;
+				if (primCount == 0) continue;
+				if (primCount > 64) primCount = 64;
+			}
+			uint32_t idx3[3];
+			auto fetchVertex = [&](uint32_t vi, float pos[3], float norm[3], float uv[2]) -> bool {
+				const size_t base = (size_t(meshletId) * 64 + vi) * 9 * 4;
+				if (base + 9 * 4 > vboBuf->bytes.size()) return false;
+				for (int k = 0; k < 3; ++k) pos[k] = rdF32(vboBuf->bytes, base + size_t(k) * 4);
+				for (int k = 0; k < 3; ++k) norm[k] = rdF32(vboBuf->bytes, base + size_t(3 + k) * 4);
+				uv[0] = rdF32(vboBuf->bytes, base + 6 * 4);
+				uv[1] = rdF32(vboBuf->bytes, base + 7 * 4);
+				return true;
+			};
+			auto worldVertex = [&](uint32_t vi, float outPos[3], float outNorm[3], float outUv[2]) -> bool {
+				if (!isAni) {
+					float vp[3], vn[3];
+					if (!fetchVertex(vi, vp, vn, outUv)) return false;
+					if (isLnd) {
+						for (int k = 0; k < 3; ++k) { outPos[k] = vp[k]; outNorm[k] = vn[k]; }
+					} else {
+						if (!obj.valid) return false;
+						const float px = vp[0], py = vp[1], pz = vp[2];
+						outPos[0] = obj.m[0] * px + obj.m[3] * py + obj.m[6] * pz + obj.m[9];
+						outPos[1] = obj.m[1] * px + obj.m[4] * py + obj.m[7] * pz + obj.m[10];
+						outPos[2] = obj.m[2] * px + obj.m[5] * py + obj.m[8] * pz + obj.m[11];
+						const float nx = obj.m[0] * vn[0] + obj.m[3] * vn[1] + obj.m[6] * vn[2];
+						const float ny = obj.m[1] * vn[0] + obj.m[4] * vn[1] + obj.m[7] * vn[2];
+						const float nz = obj.m[2] * vn[0] + obj.m[5] * vn[1] + obj.m[8] * vn[2];
+						const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+						if (nl > 1e-8f) { outNorm[0] = nx / nl; outNorm[1] = ny / nl; outNorm[2] = nz / nl; }
+						else { outNorm[0] = 0; outNorm[1] = 1; outNorm[2] = 0; }
+						outPos[0] += outNorm[0] * obj.fatness;
+						outPos[1] += outNorm[1] * obj.fatness;
+						outPos[2] += outNorm[2] * obj.fatness;
+					}
+					return true;
+				}
+				// skinned vertex (Resources::VertexA layout, 23 floats)
+				const size_t base = (size_t(meshletId) * 64 + vi) * 23 * 4;
+				if (base + 23 * 4 > vboBuf->bytes.size()) return false;
+				if (!obj.valid) return false;
+				float vn[3];
+				for (int k = 0; k < 3; ++k) vn[k] = rdF32(vboBuf->bytes, base + size_t(k) * 4);
+				outUv[0] = rdF32(vboBuf->bytes, base + 3 * 4);
+				outUv[1] = rdF32(vboBuf->bytes, base + 4 * 4);
+				const float nx = obj.m[0] * vn[0] + obj.m[3] * vn[1] + obj.m[6] * vn[2];
+				const float ny = obj.m[1] * vn[0] + obj.m[4] * vn[1] + obj.m[7] * vn[2];
+				const float nz = obj.m[2] * vn[0] + obj.m[5] * vn[1] + obj.m[8] * vn[2];
+				const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+				if (nl > 1e-8f) { outNorm[0] = nx / nl; outNorm[1] = ny / nl; outNorm[2] = nz / nl; }
+				else { outNorm[0] = 0; outNorm[1] = 1; outNorm[2] = 0; }
+				uint32_t boneWord = rdU32(vboBuf->bytes, base + 18 * 4);
+				uint8_t boneId[4] = {
+					uint8_t(boneWord & 0xff), uint8_t((boneWord >> 8) & 0xff),
+					uint8_t((boneWord >> 16) & 0xff), uint8_t((boneWord >> 24) & 0xff)
+				};
+				float w4[4];
+				for (int k = 0; k < 4; ++k) w4[k] = rdF32(vboBuf->bytes, base + size_t(19 + k) * 4);
+				float sum[3] = {0, 0, 0};
+				for (int k = 0; k < 4; ++k) {
+					if (w4[k] == 0.0f) continue;
+					const uint32_t boneIdx = obj.animPtr + boneId[k];
+					const size_t mo = size_t(boneIdx) * 64;
+					if (mo + 64 > instBuf->bytes.size()) continue;
+					const float p0 = rdF32(vboBuf->bytes, base + size_t(6 + k * 3 + 0) * 4);
+					const float p1 = rdF32(vboBuf->bytes, base + size_t(6 + k * 3 + 1) * 4);
+					const float p2 = rdF32(vboBuf->bytes, base + size_t(6 + k * 3 + 2) * 4);
+					float tx = rdF32(instBuf->bytes, mo + 0 * 4) * p0 + rdF32(instBuf->bytes, mo + 4 * 4) * p1 +
+					           rdF32(instBuf->bytes, mo + 8 * 4) * p2 + rdF32(instBuf->bytes, mo + 12 * 4);
+					float ty = rdF32(instBuf->bytes, mo + 1 * 4) * p0 + rdF32(instBuf->bytes, mo + 5 * 4) * p1 +
+					           rdF32(instBuf->bytes, mo + 9 * 4) * p2 + rdF32(instBuf->bytes, mo + 13 * 4);
+					float tz = rdF32(instBuf->bytes, mo + 2 * 4) * p0 + rdF32(instBuf->bytes, mo + 6 * 4) * p1 +
+					           rdF32(instBuf->bytes, mo + 10 * 4) * p2 + rdF32(instBuf->bytes, mo + 14 * 4);
+					sum[0] += tx * w4[k]; sum[1] += ty * w4[k]; sum[2] += tz * w4[k];
+				}
+				outPos[0] = sum[0] + outNorm[0] * obj.fatness;
+				outPos[1] = sum[1] + outNorm[1] * obj.fatness;
+				outPos[2] = sum[2] + outNorm[2] * obj.fatness;
+				return true;
+			};
+			for (uint32_t p = 0; p < primCount; ++p) {
+				const uint32_t w = rdU32(iboBuf->bytes, iboBase + size_t(p) * 4);
+				idx3[0] = w & 0xffu;
+				idx3[1] = (w >> 8) & 0xffu;
+				idx3[2] = (w >> 16) & 0xffu;
+				g3::gfx::SoftOgVertex svOut[3];
+				for (int k = 0; k < 3; ++k) {
+					float wp[3], wn[3], uv[2];
+					if (!worldVertex(idx3[k], wp, wn, uv)) { svOut[k].clip[3] = 0; continue; }
+					const float* m = scene.viewProj;
+					svOut[k].clip[0] = m[0] * wp[0] + m[4] * wp[1] + m[8] * wp[2] + m[12];
+					// OpenGothic's Vulkan viewport has Y down while gfx_soft maps +Y to
+					// the top row; flip clip-space Y to match the Vulkan image.
+					svOut[k].clip[1] = -(m[1] * wp[0] + m[5] * wp[1] + m[9] * wp[2] + m[13]);
+					svOut[k].clip[2] = m[2] * wp[0] + m[6] * wp[1] + m[10] * wp[2] + m[14];
+					svOut[k].clip[3] = m[3] * wp[0] + m[7] * wp[1] + m[11] * wp[2] + m[15];
+					const float ndl = std::max(0.0f, wn[0] * scene.sunDir[0] + wn[1] * scene.sunDir[1] + wn[2] * scene.sunDir[2]);
+					const float hemi = 0.75f + 0.25f * wn[1];
+					for (int ch = 0; ch < 3; ++ch) {
+						float l = scene.ambCol[ch] * hemi + scene.sunCol[ch] * (0.85f * ndl);
+						l = std::clamp(l, 0.0f, 1.0f);
+						(&svOut[k].r)[ch] = l;
+					}
+					svOut[k].a = 1.0f;
+					svOut[k].u = uv[0];
+					svOut[k].v = uv[1];
+					svOut[k].fog = 1.0f;
+				}
+				if (svOut[0].clip[3] == 0 && svOut[1].clip[3] == 0 && svOut[2].clip[3] == 0) continue;
+				g3::gfx::softOgTriangle(svOut[0], svOut[1], svOut[2]);
+				++g_stats.sceneTriangles;
+			}
+			++g_stats.sceneInstances;
+		}
+		++g_stats.sceneDrawCalls;
+	}
+
+	void startScene(const std::vector<uint8_t>& ubo) {
+		if (ubo.size() < 1140) return;
+		sceneStarted = true;
+		for (int i = 0; i < 16; ++i) scene.viewProj[i] = rdF32(ubo, size_t(i) * 4);
+		for (int i = 0; i < 3; ++i) scene.sunDir[i] = rdF32(ubo, 864 + size_t(i) * 4);
+		const float sdlen = std::sqrt(scene.sunDir[0] * scene.sunDir[0] + scene.sunDir[1] * scene.sunDir[1] +
+		                               scene.sunDir[2] * scene.sunDir[2]);
+		if (sdlen > 1e-8f) {
+			for (int i = 0; i < 3; ++i) scene.sunDir[i] /= sdlen;
+		} else {
+			scene.sunDir[0] = 0; scene.sunDir[1] = 1; scene.sunDir[2] = 0;
+		}
+		float sun[3], amb[3];
+		for (int i = 0; i < 3; ++i) sun[i] = std::max(0.0f, rdF32(ubo, 896 + size_t(i) * 4));
+		for (int i = 0; i < 3; ++i) amb[i] = std::max(0.0f, rdF32(ubo, 880 + size_t(i) * 4));
+		const float sp = std::max({sun[0], sun[1], sun[2], 1e-6f});
+		const float ap = std::max({amb[0], amb[1], amb[2], 1e-6f});
+		for (int i = 0; i < 3; ++i) {
+			scene.sunCol[i] = std::clamp(sun[i] / sp, 0.0f, 1.0f);
+			scene.ambCol[i] = std::clamp(0.42f * amb[i] / ap, 0.0f, 1.0f);
+		}
+		g3::gfx::softOgBegin();
+	}
+
+	void runCompute(size_t gx, size_t gy, size_t gz) {
+		if (curComp == nullptr) return;
+		const std::string& n = curComp->name;
+		if (n == "copy.comp.sprv") {
+			auto* dst = bindBuf[0];
+			auto* src = bindBuf[1];
+			if (!dst || !src) return;
+			const size_t count = std::min(dst->bytes.size(), src->bytes.size());
+			if (count) std::memcpy(dst->bytes.data(), src->bytes.data(), count);
+			return;
+		}
+		if (n == "patch.comp.sprv") {
+			auto* dst = bindBuf[0];
+			auto* src = bindBuf[1];
+			if (!dst || !src) return;
+			const size_t paths = gx;
+			for (size_t g = 0; g < paths; ++g) {
+				const size_t po = g * 12;
+				if (po + 12 > src->bytes.size()) break;
+				const uint32_t dw = rdU32(src->bytes, po + 0);
+				const uint32_t sw = rdU32(src->bytes, po + 4);
+				const uint32_t wc = rdU32(src->bytes, po + 8);
+				if (size_t(dw + wc) * 4 > dst->bytes.size() || size_t(sw + wc) * 4 > src->bytes.size()) continue;
+				if (wc) std::memmove(dst->bytes.data() + size_t(dw) * 4, src->bytes.data() + size_t(sw) * 4, size_t(wc) * 4);
+			}
+			return;
+		}
+		if (n == "cluster_patch.comp.sprv") {
+			auto* dst = bindBuf[0];
+			auto* src = bindBuf[1];
+			auto* idx = bindBuf[2];
+			if (!dst || !src || !idx) return;
+			uint32_t count = 0;
+			if (pushSize >= 4) std::memcpy(&count, push, 4);
+			for (uint32_t i = 0; i < count; ++i) {
+				const uint32_t id = rdU32(idx->bytes, size_t(i) * 4);
+				const size_t so = size_t(i) * 32;
+				const size_t doff = size_t(id) * 32;
+				if (so + 32 > src->bytes.size() || doff + 32 > dst->bytes.size()) continue;
+				std::memcpy(dst->bytes.data() + doff, src->bytes.data() + so, 32);
+			}
+			return;
+		}
+		if (n == "cluster_init.comp.sprv") {
+			auto* ind = bindBuf[4];
+			if (!ind) return;
+			const size_t maxInv = gx * size_t(curComp->groupX);
+			const size_t words = ind->bytes.size() / 4;
+			const size_t count = std::min(words / 5, maxInv);
+			for (size_t i = 0; i < count; ++i) {
+				wrU32(ind->bytes, i * 20 + 0, 192);
+				wrU32(ind->bytes, i * 20 + 4, 0);
+			}
+			return;
+		}
+		if (n == "visibility_pass_hiz.comp.sprv") {
+			runVisibility();
+			return;
+		}
+		(void)gy; (void)gz;
+	}
+
+	void runVisibility() {
+		auto* sceneBuf = bindBuf[0];
+		auto* payload = bindBuf[1];
+		auto* instBuf = bindBuf[2];
+		auto* bucketBuf = bindBuf[3];
+		auto* ind = bindBuf[4];
+		auto* clusters = bindBuf[5];
+		(void)instBuf; (void)bucketBuf;
+		if (!sceneBuf || !payload || !ind || !clusters) return;
+		uint32_t clusterCount = 0;
+		if (pushSize >= 8) std::memcpy(&clusterCount, push + 4, 4);
+		float znear = 0.0f;
+		if (pushSize >= 12) std::memcpy(&znear, push + 8, 4);
+		(void)znear;
+		const size_t maxClusters = std::min<size_t>(clusterCount, clusters->bytes.size() / 32);
+		for (size_t cid = 0; cid < maxClusters; ++cid) {
+			++g_stats.visibilityClusters;
+			const size_t co = cid * 32;
+			const float px = rdF32(clusters->bytes, co + 0);
+			const float py = rdF32(clusters->bytes, co + 4);
+			const float pz = rdF32(clusters->bytes, co + 8);
+			const float r = rdF32(clusters->bytes, co + 12);
+			if (!(r > 0.0f)) continue;
+			bool culled = false;
+			for (int i = 0; i < 6; ++i) {
+				const size_t fo = 912 + size_t(i) * 16;
+				const float a = rdF32(sceneBuf->bytes, fo + 0);
+				const float b = rdF32(sceneBuf->bytes, fo + 4);
+				const float c = rdF32(sceneBuf->bytes, fo + 8);
+				const float d = rdF32(sceneBuf->bytes, fo + 12);
+				if (px * a + py * b + pz * c + d <= -r) { culled = true; break; }
+			}
+			if (culled) continue;
+			const uint32_t word = rdU32(clusters->bytes, co + 16);
+			const uint32_t cmdId = word & 0xffffu;
+			const uint32_t bucketId = word >> 16;
+			const uint32_t firstMesh = rdU32(clusters->bytes, co + 20);
+			const int32_t mcount = int32_t(rdU32(clusters->bytes, co + 24));
+			const uint32_t instId = rdU32(clusters->bytes, co + 28);
+			if (mcount <= 0) continue;
+			const size_t io = size_t(cmdId) * 20;
+			if (io + 20 > ind->bytes.size()) continue;
+			const uint32_t writeOff = rdU32(ind->bytes, io + 16);
+			const uint32_t instCount = rdU32(ind->bytes, io + 4);
+			const size_t base = size_t(writeOff) + instCount;
+			const size_t need = (base + size_t(mcount)) * 16;
+			if (payload->bytes.size() < need) payload->bytes.resize(need, 0);
+			for (int32_t m = 0; m < mcount; ++m) {
+				const size_t po = (base + size_t(m)) * 16;
+				wrU32(payload->bytes, po + 0, instId);
+				wrU32(payload->bytes, po + 4, firstMesh + uint32_t(m));
+				wrU32(payload->bytes, po + 8, bucketId);
+				wrU32(payload->bytes, po + 12, 0);
+			}
+			wrU32(ind->bytes, io + 4, instCount + uint32_t(mcount));
+			++g_stats.visibleClusters;
+		}
+	}
+
+	void dispatch(size_t x, size_t y, size_t z) override { runCompute(x, y, z); }
 	void dispatchIndirect(const AbstractGraphicsApi::Buffer&, size_t) override {}
 };
 
@@ -408,33 +994,65 @@ AccelerationStructure Device::blas(const std::vector<RtGeometry>&) { return Acce
 AccelerationStructure Device::blas(const RtGeometry*, size_t) { return AccelerationStructure(); }
 AccelerationStructure Device::tlas(const std::vector<RtInstance>&) { return AccelerationStructure(); }
 
+static const std::string& shaderNameOfHandler(const AbstractGraphicsApi::Shader* h) {
+	static const std::string empty;
+	if (h == nullptr) return empty;
+	auto* ps = dynamic_cast<const PortShader*>(h);
+	return ps ? ps->name : empty;
+}
+
+static PortPipeline* makePortPipeline(const RenderState& st, const std::string& vsName, const std::string& fsName) {
+	auto* p = new PortPipeline();
+	p->vsName = vsName;
+	p->fsName = fsName;
+	p->cullMode = int(st.cullFaceMode());
+	p->zwrite = st.isZWriteEnabled();
+	return p;
+}
+
 Shader Device::shader(RFile&) { return shader(nullptr, 0); }
 Shader Device::shader(const char*) { return shader(nullptr, 0); }
 Shader Device::shader(const char16_t*) { return shader(nullptr, 0); }
-Shader Device::shader(const void*, const size_t) {
-	AbstractGraphicsApi::PShader p(new PortShader());
+Shader Device::shader(const void* source, const size_t length) {
+	auto* ps = new PortShader();
+	if (source != nullptr && length > 0)
+		ps->name.assign(static_cast<const char*>(source), length);
+	AbstractGraphicsApi::PShader p(ps);
 	return Shader(*this, std::move(p));
 }
 
-RenderPipeline Device::pipeline(Topology, const RenderState&, const Shader&, const Shader&) {
-	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+RenderPipeline Device::pipeline(Topology, const RenderState& st, const Shader& vs, const Shader& fs) {
+	AbstractGraphicsApi::PPipeline p(makePortPipeline(st, shaderNameOfHandler(vs.impl.handler),
+	                                                  shaderNameOfHandler(fs.impl.handler)));
 	return RenderPipeline(std::move(p));
 }
-RenderPipeline Device::pipeline(Topology, const RenderState&, const Shader&, const Shader&, const Shader&, const Shader&) {
-	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+RenderPipeline Device::pipeline(Topology, const RenderState& st, const Shader& vs, const Shader&, const Shader&, const Shader& fs) {
+	AbstractGraphicsApi::PPipeline p(makePortPipeline(st, shaderNameOfHandler(vs.impl.handler),
+	                                                  shaderNameOfHandler(fs.impl.handler)));
 	return RenderPipeline(std::move(p));
 }
-RenderPipeline Device::pipeline(Topology, const RenderState&, const Shader&, const Shader&, const Shader&) {
-	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+RenderPipeline Device::pipeline(Topology, const RenderState& st, const Shader& vs, const Shader&, const Shader& fs) {
+	AbstractGraphicsApi::PPipeline p(makePortPipeline(st, shaderNameOfHandler(vs.impl.handler),
+	                                                  shaderNameOfHandler(fs.impl.handler)));
 	return RenderPipeline(std::move(p));
 }
-RenderPipeline Device::pipeline(const RenderState&, const Shader&, const Shader&, const Shader&) {
-	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+RenderPipeline Device::pipeline(const RenderState& st, const Shader&, const Shader& ms, const Shader& fs) {
+	AbstractGraphicsApi::PPipeline p(makePortPipeline(st, shaderNameOfHandler(ms.impl.handler),
+	                                                  shaderNameOfHandler(fs.impl.handler)));
 	return RenderPipeline(std::move(p));
 }
-ComputePipeline Device::pipeline(const Shader&) {
-	AbstractGraphicsApi::PCompPipeline p(new PortCompPipeline());
-	return ComputePipeline(std::move(p));
+ComputePipeline Device::pipeline(const Shader& comp) {
+	auto* p = new PortCompPipeline();
+	p->name = shaderNameOfHandler(comp.impl.handler);
+	if (p->name == "patch.comp.sprv" || p->name == "cluster_init.comp.sprv")
+		p->groupX = 32;
+	else if (p->name == "copy.comp.sprv" || p->name == "cluster_patch.comp.sprv" ||
+	         p->name.rfind("visibility_pass", 0) == 0)
+		p->groupX = 64;
+	else
+		p->groupX = 64;
+	AbstractGraphicsApi::PCompPipeline pp(p);
+	return ComputePipeline(std::move(pp));
 }
 const Builtin& Device::builtin() const { return builtins; }
 
@@ -617,4 +1235,5 @@ void SoundDevice::setGlobalVolume(float) {}
 namespace PortEngine {
 void setAudioOut(g3::AudioOut* out) { Tempest::g_audioOut = out; }
 g3::AudioOut* audioOut() { return Tempest::g_audioOut; }
+RenderStats renderStats() { return Tempest::g_stats; }
 } // namespace PortEngine

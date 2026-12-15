@@ -15,7 +15,7 @@ if [ ! -f "$BUILD_DIR/build.ninja" ] && [ ! -f "$BUILD_DIR/Makefile" ] && [ ! -f
 	cmake -S "$ROOT" -B "$BUILD_DIR" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release
 fi
 
-cmake --build "$BUILD_DIR" --target test_og_script test_og_backend g3ds-og-host -j "$JOBS"
+cmake --build "$BUILD_DIR" --target test_og_script test_og_backend g3ds-og-host g3ds-og-pack -j "$JOBS"
 
 # Verify the submodule is untouched and report what was compiled from it.
 if [ -d "$ROOT/third_party/OpenGothic/.git" ] || [ -f "$ROOT/third_party/OpenGothic/.git" ]; then
@@ -29,7 +29,7 @@ fi
 if [ -x "$BUILD_DIR/port/opengothic/test_og_script" ] || [ -f "$BUILD_DIR/port/opengothic/test_og_script.exe" ]; then
 	"$BUILD_DIR/port/opengothic/test_og_script"
 	if [ -x "$BUILD_DIR/port/opengothic/test_og_backend" ] || [ -f "$BUILD_DIR/port/opengothic/test_og_backend.exe" ]; then
-		"$BUILD_DIR/port/opengothic/test_og_backend" "$BUILD_DIR/og_backend.png"
+		"$BUILD_DIR/port/opengothic/test_og_backend" "$BUILD_DIR/og_backend.png" -g "$BUILD_DIR/og_pakvfs_root"
 	fi
 	if [ -x "$BUILD_DIR/port/opengothic/g3ds-og-host" ] || [ -f "$BUILD_DIR/port/opengothic/g3ds-og-host.exe" ]; then
 		"$BUILD_DIR/port/opengothic/g3ds-og-host" | tail -1

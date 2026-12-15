@@ -174,8 +174,10 @@ void rasterize(const ScreenVert& a, const ScreenVert& bIn, const ScreenVert& cIn
 			if (texels) {
 				const float u = (a.uw * w0 + b.uw * w1 + c.uw * w2) * w;
 				const float v = (a.vw * w0 + b.vw * w1 + c.vw * w2) * w;
-				int tx = int(floorf(u * float(tw))) & (tw - 1);
-				int ty = int(floorf(v * float(th))) & (th - 1);
+				int tx = int(floorf(u * float(tw))) % tw;
+				int ty = int(floorf(v * float(th))) % th;
+				if (tx < 0) tx += tw;
+				if (ty < 0) ty += th;
 				const u8* t = texels + (ty * tw + tx) * 4;
 				r *= t[0] * (1.0f / 255.0f);
 				g *= t[1] * (1.0f / 255.0f);
@@ -796,6 +798,90 @@ FrameStats frameStats() { return FrameStats {}; }
 
 const u8* softFramebuffer() { return gColor; }
 SoftStats softStats() { return gStats; }
+
+Texture* softOgTextureCreate(u16 w, u16 h, const u8* rgba) {
+	if (!rgba || w == 0 || h == 0 || !fits(u32(w) * h)) return nullptr;
+	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
+	if (!t) return nullptr;
+	t->width = w;
+	t->height = h;
+	t->mipCount = 1;
+	t->level[0] = static_cast<u8*>(malloc(size_t(w) * h * 4));
+	if (!t->level[0]) {
+		free(t);
+		return nullptr;
+	}
+	memcpy(t->level[0], rgba, size_t(w) * h * 4);
+	t->bytes = 0;
+	return t;
+}
+
+void softOgBegin() {
+	gStats = SoftStats {};
+	gTexture = nullptr;
+	gMaterialFlags = 0;
+	gOpacity = 1.0f;
+	gFade = 1.0f;
+	gUvScale = 1.0f;
+	gUvOffset[0] = gUvOffset[1] = 0.0f;
+	gChunk[0] = gChunk[1] = gChunk[2] = 0.0f;
+	gChunk[3] = 1.0f;
+	memset(gAnchor, 0, sizeof(gAnchor));
+	gFx = ChunkFx {};
+	gLamps = LampSet {};
+	gSunDark = 0.0f;
+	gChunkSunDark = 0.0f;
+	gSunOn = false;
+	gCull = true;
+	gTwoSided = false;
+	gOnceOn = false;
+	gPass = PASS_WORLD;
+	gFogA = 1.0f;
+	gFogB = 0.0f;
+	// Dawn/outdoor sky-ish backdrop so the rendered world is easy to tell
+	// apart from the uninitialised pass-through surface.
+	for (int i = 0; i < SCREEN_W * SCREEN_H; ++i) {
+		gColor[i * 4 + 0] = 58;
+		gColor[i * 4 + 1] = 86;
+		gColor[i * 4 + 2] = 128;
+		gColor[i * 4 + 3] = 255;
+		gDepth[i] = 1.0f;
+	}
+}
+
+void softOgSetTexture(Texture* t, bool alphaTest) {
+	gTexture = t;
+	gMaterialFlags = alphaTest ? MATF_ALPHA_TEST : 0;
+	gOpacity = 1.0f;
+	gFade = 1.0f;
+}
+
+void softOgTriangle(const SoftOgVertex& a, const SoftOgVertex& b, const SoftOgVertex& c) {
+	if (gTexture && gTexture->mipCount > 1) {
+		// The bridge path creates single-level RGBA8 textures; this branch is
+		// only a guard for textures built by the fixed-function PICA path.
+	}
+	const SoftOgVertex* in[3] = {&a, &b, &c};
+	ClipVert cv[3];
+	for (int i = 0; i < 3; ++i) {
+		const SoftOgVertex& v = *in[i];
+		cv[i].x = v.clip[0];
+		cv[i].y = v.clip[1];
+		cv[i].z = v.clip[2];
+		cv[i].w = v.clip[3];
+		cv[i].u = v.u;
+		cv[i].v = v.v;
+		cv[i].r = v.r;
+		cv[i].g = v.g;
+		cv[i].b = v.b;
+		cv[i].a = v.a;
+		cv[i].fog = v.fog;
+		cv[i].u2 = 0.0f;
+		cv[i].v2 = 0.0f;
+	}
+	++gStats.trianglesSubmitted;
+	drawTriangle(cv);
+}
 void softSetCulling(bool enabled) { gCull = enabled; }
 void softSetMemoryLimit(u32 bytes) { gMemoryLimit = bytes; }
 

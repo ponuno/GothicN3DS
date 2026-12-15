@@ -21,7 +21,8 @@ if (TARGET g3ds-og-host)
 endif ()
 
 if (TARGET test_og_backend)
-    add_test(NAME opengothic_backend COMMAND test_og_backend ${CMAKE_CURRENT_BINARY_DIR}/og_backend.png)
+    add_test(NAME opengothic_backend COMMAND test_og_backend ${CMAKE_CURRENT_BINARY_DIR}/og_backend.png
+             -g ${CMAKE_CURRENT_BINARY_DIR}/og_pakvfs_root)
 endif ()
 
 # The console backend (platform/3ds/gfx_c3d.cpp) against a stand-in for libctru

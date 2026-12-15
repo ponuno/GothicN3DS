@@ -28,6 +28,23 @@ SoftEyes softEyes();
 // RGBA8, SCREEN_W x SCREEN_H, row 0 at the top.
 const u8* softFramebuffer();
 SoftStats softStats();
+
+// ---- OpenGothic Tempest-adapter bridge --------------------------------
+// OpenGothic's renderer submits clip-space triangles through its Tempest
+// pipeline descriptors.  The port adapter identifies the OpenGothic material
+// pass and feeds the decoded geometry here, so the same software PICA path
+// (clipping, sub-pixel fill rules, depth test, texture sampling, alpha test)
+// draws the world instead of a pass-through blit.
+struct SoftOgVertex {
+	float clip[4];
+	float u, v;
+	float r, g, b, a;
+	float fog;
+};
+Texture* softOgTextureCreate(u16 w, u16 h, const u8* rgba);
+void softOgBegin();
+void softOgSetTexture(Texture* t, bool alphaTest);
+void softOgTriangle(const SoftOgVertex& a, const SoftOgVertex& b, const SoftOgVertex& c);
 // Debug aid for checking the winding of freshly imported data.
 void softSetCulling(bool enabled);
 // Test aid: mesh and texture creation fails once the total would exceed

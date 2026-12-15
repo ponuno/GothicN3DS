@@ -15,6 +15,11 @@ if (TARGET test_og_script)
     add_test(NAME opengothic_script COMMAND test_og_script)
 endif ()
 
+if (TARGET g3ds-og-host)
+    # Skips (exit 0 with SKIP line) when Gothic data is not installed.
+    add_test(NAME opengothic_host COMMAND g3ds-og-host)
+endif ()
+
 # The console backend (platform/3ds/gfx_c3d.cpp) against a stand-in for libctru
 # and citro3d that checks which buffer and which memory the GPU owns when.
 add_executable(test_frames test_frames.cpp mock3ds/mock3ds.cpp ${CMAKE_SOURCE_DIR}/platform/3ds/gfx_c3d.cpp)

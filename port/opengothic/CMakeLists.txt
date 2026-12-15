@@ -84,6 +84,61 @@ elseif (MSVC)
 endif ()
 target_link_libraries(g3og PUBLIC zenkit dmusic og_miniz BulletDynamics BulletCollision LinearMath)
 
+set(TEMPEST_ENGINE "${OG_UPSTREAM}/lib/Tempest/Engine")
+set(TEMPEST_PURE_SOURCES
+    "${TEMPEST_ENGINE}/math/matrix.cpp"
+    "${TEMPEST_ENGINE}/utility/dir.cpp"
+    "${TEMPEST_ENGINE}/utility/textcodec.cpp"
+    "${TEMPEST_ENGINE}/io/idevice.cpp"
+    "${TEMPEST_ENGINE}/io/odevice.cpp"
+    "${TEMPEST_ENGINE}/io/memreader.cpp"
+    "${TEMPEST_ENGINE}/io/memwriter.cpp"
+    "${TEMPEST_ENGINE}/io/rfile.cpp"
+    "${TEMPEST_ENGINE}/io/wfile.cpp"
+    "${TEMPEST_ENGINE}/exceptions/exception.cpp"
+    "${TEMPEST_ENGINE}/gapi/abstractgraphicsapi.cpp"
+    "${TEMPEST_ENGINE}/graphics/texture2d.cpp"
+    "${TEMPEST_ENGINE}/graphics/attachment.cpp"
+    "${TEMPEST_ENGINE}/graphics/commandbuffer.cpp"
+    "${TEMPEST_ENGINE}/graphics/videobuffer.cpp"
+    "${TEMPEST_ENGINE}/graphics/descriptorarray.cpp"
+    "${TEMPEST_ENGINE}/graphics/fence.cpp"
+    "${TEMPEST_ENGINE}/graphics/renderpipeline.cpp"
+    "${TEMPEST_ENGINE}/graphics/computepipeline.cpp"
+    "${TEMPEST_ENGINE}/graphics/swapchain.cpp"
+    "${TEMPEST_ENGINE}/graphics/accelerationstructure.cpp"
+    "${TEMPEST_ENGINE}/graphics/encoder.cpp")
+
+add_executable(g3ds-og-host
+    host_main.cpp
+    src/tempest_headless.cpp
+    src/og_shaders_stub.cpp
+    ${TEMPEST_PURE_SOURCES})
+set_target_properties(g3ds-og-host PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(g3ds-og-host PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/compat"
+    "${OG_SRC}/common"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/game"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/Tempest/Engine/include"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/Tempest/Engine"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/bullet3/src"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/miniz"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/rapidjson/include"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/TinySoundFont"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/dmusic/include"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/dmusic/src"
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/edd-dbg/include")
+target_link_libraries(g3ds-og-host PRIVATE g3og)
+if (WIN32)
+    target_link_libraries(g3ds-og-host PRIVATE shlwapi)
+endif ()
+target_compile_definitions(g3ds-og-host PRIVATE _USE_MATH_DEFINES DM_STATIC=1 MINIZ_NO_STDIO)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(g3ds-og-host PRIVATE -include stdexcept)
+elseif (MSVC)
+    target_compile_options(g3ds-og-host PRIVATE /FI stdexcept)
+endif ()
+
 if (G3DS_BUILD_TESTS)
     add_executable(test_og_script test_og_script.cpp)
     set_target_properties(test_og_script PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)

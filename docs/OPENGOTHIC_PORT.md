@@ -147,14 +147,21 @@ Submodule закреплён на проверенном commit, поэтому 
 - `test_og_script` (CTest `opengothic_script`) проходит на настоящем `GOTHIC.DAT`:
   18 проверок, 0 ошибок; проверяет `zenkit::DaedalusVm`, символы `SELF/OTHER/ITEM/
   VICTIM/HERO`, `SvmDefinitions` и `SpellDefinitions`.
-- `scripts/opengothic_build.sh` собирает `g3og` + `test_og_script`, проверяет чистоту
-  submodule и запускает smoke-тест; `scripts/opengothic_update.sh --build` вызывает его.
+- Добавлен `g3ds-og-host`: реальные `Gothic`/`Resources`/`GameSession`/`GameScript`/
+  `World`/`Npc` из `g3og` слинкованы с портом границы Tempest (`src/tempest_headless.cpp`:
+  headless Device/Pixmap/Sound/UI + настоящие чистые исходники Tempest — math, IO,
+  handles, Encoder; `src/og_shaders_stub.cpp` — рендер-заглушка вместо `shaders.cpp`).
+  На оригинальной установке Gothic запускается `GameSession`, отрабатывают startup-скрипты;
+  проверено на `world.zen`: `world=world.zen npcs=1026 hero=yes` (exit 0). Без данных
+  Gothic тест печатает `SKIP` и завершается с кодом 0.
+- `scripts/opengothic_build.sh` собирает `g3og` + `test_og_script` + `g3ds-og-host`,
+  проверяет чистоту submodule и запускает smoke-тесты; `scripts/opengothic_update.sh --build`
+  вызывает его.
 
 Следующие шаги:
 
-1. Реализовать engine-адаптер (Tempest/Bullet/ZenKit + наши рендер/коллизии/звук/ввод)
-   для линковки реальных `GameScript`/`GameSession`/`World`/`Npc` из `g3og` без
-   изменения их кода; начать с headless host-запуска `GameScript` и startup-скриптов.
+1. Заменить headless-часть адаптера реальным рендером/коллизиями/звуком/вводом порта,
+   перевести загрузку мира/ресурсов с оригинальных файлов на `data.pak`.
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
    `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
    контроль для миграции.

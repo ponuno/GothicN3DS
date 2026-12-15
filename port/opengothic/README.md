@@ -26,6 +26,14 @@
   `zenkit::DaedalusVm` и проверяет символы, `SvmDefinitions`, `SpellDefinitions` и
   загрузку через оба входа (`loadMemory`/`loadFile`). Результат: 18 проверок, 0 ошибок.
 
-Дальше (M1): подключить реальные `GameScript`/`GameSession`/`World`/`Npc` из `g3og` к
-host-рантайму через engine-адаптер (Tempest/Bullet/ZenKit и наши системы рендера,
-коллизий, звука и ввода) — без правок файлов OpenGothic.
+- `g3ds-og-host` — headless host-рантайм: реальные `Gothic`/`Resources`/`GameSession`/
+  `GameScript`/`World`/`Npc` из `g3og` слинкованы с нашим адаптером границы Tempest
+  (`src/tempest_headless.cpp`: headless Device/Pixmap/Sound/UI + настоящие чистые файлы
+  Tempest: math, IO, handles, Encoder). Запуск на оригинальных данных Gothic выполняет
+  `GameSession` и startup-скрипты (`startup_global`, `startup_world`, `init_global`,
+  `init_world`): на `world.zen` создаётся 1026 NPC и герой (`world=world.zen npcs=1026
+  hero=yes`). Шейдерный `common/graphics/shaders.cpp` заменён port-заглушкой
+  `src/og_shaders_stub.cpp` (рендер-бэкенд).
+
+Дальше (M1+): заменить headless-часть адаптера реальным рендером/физикой/звуком порта,
+перенести загрузку данных на `data.pak` и перейти к сверке логики NPC/диалогов/боя.

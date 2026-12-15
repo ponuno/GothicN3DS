@@ -21,6 +21,12 @@ struct PakVfsStats {
 bool dataPakHasVfs(const char* pakPath, uint32_t* entryCount = nullptr);
 bool materializeDataPakVfs(const char* pakPath, const std::string& destDir,
                            PakVfsStats* stats = nullptr, std::string* error = nullptr);
+// Translates baked ASSET_TEXTURE entries (G3TX PICA textures) into plain DDS
+// files under <destDir>/_work/Data/Textures/_compiled/<NAME>.DDS, which the
+// unmodified OpenGothic Resources::loadTexture can read through its normal
+// VFS mount as DDS.
+bool materializeBakedTextures(const char* pakPath, const std::string& destDir,
+                              PakVfsStats* stats = nullptr, std::string* error = nullptr);
 std::string makeUniqueTempDir(const char* tag);
 void removeDirTree(const std::string& dir);
 

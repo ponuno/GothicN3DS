@@ -675,7 +675,7 @@ bool C3D_TexInitWithParams(C3D_Tex* tex, void*, C3D_TexInitParams p) {
 	tex->height = p.height;
 	tex->fmt = p.format;
 	u32 size = 0;
-	for (u32 l = 0; l <= p.maxLevel; ++l) size += (u32(p.width) >> l) * (u32(p.height) >> l) * (p.format == GPU_ETC1 || p.format == GPU_L4 ? 4 : p.format == GPU_RGB565 || p.format == GPU_RGBA4 ? 16 : 8) / 8; // (ETC1A4 and A8: a byte a texel)
+	for (u32 l = 0; l <= p.maxLevel; ++l) size += (u32(p.width) >> l) * (u32(p.height) >> l) * (p.format == GPU_RGBA8 ? 32 : p.format == GPU_ETC1 || p.format == GPU_L4 ? 4 : p.format == GPU_RGB565 || p.format == GPU_RGBA4 ? 16 : 8) / 8; // (ETC1A4 and A8: a byte a texel)
 	tex->data = linearAlloc(size);
 	tex->size = size;
 	return tex->data != nullptr;
@@ -683,7 +683,7 @@ bool C3D_TexInitWithParams(C3D_Tex* tex, void*, C3D_TexInitParams p) {
 void C3D_TexLoadImage(C3D_Tex* tex, const void* data, GPU_TEXFACE, int level) {
 	// As citro3d: the level's bytes copied to its place (fix144: the whole level, so that tests can look at the texels).
 	if (!tex->data || !tex->size || level < 0) return;
-	const u32 bits = tex->fmt == GPU_ETC1 || tex->fmt == GPU_L4 ? 4 : 8;
+	const u32 bits = tex->fmt == GPU_RGBA8 ? 32 : tex->fmt == GPU_ETC1 || tex->fmt == GPU_L4 ? 4 : 8;
 	u32 offset = 0;
 	for (int l = 0; l < level; ++l) offset += (u32(tex->width) >> l) * (u32(tex->height) >> l) * bits / 8;
 	const u32 bytes = (u32(tex->width) >> level) * (u32(tex->height) >> level) * bits / 8;
@@ -914,6 +914,7 @@ void C3D_DrawElements(GPU_Primitive_t, int count, int, const void* indices) {
 		memcpy(call.uniforms, gFloatUniforms, sizeof(call.uniforms));
 		call.bools = gBoolUniforms;
 		call.entry = gBoundEntry;
+		call.tex0 = gBoundTex;
 		call.tex1 = gBoundTex1;
 		gDrawHook(call, gDrawHookUser);
 	}

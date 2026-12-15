@@ -4,7 +4,7 @@
 // sound effects play through the port's g3::AudioOut interface.
 #include "port_engine.h"
 #include "audio.h"
-#include "gfx_soft.h"
+#include "gfx.h"
 
 #include <Tempest/AbstractGraphicsApi>
 #include <Tempest/RenderState>
@@ -45,7 +45,10 @@ struct PortTexture final : AbstractGraphicsApi::Texture {
 	uint32_t w = 1, h = 1, d = 1, mips = 1;
 	TextureFormat frm = TextureFormat::RGBA8;
 	std::vector<uint8_t> bytes;
-	g3::gfx::Texture* softTex = nullptr;
+	g3::gfx::Texture* ogTex = nullptr;
+	~PortTexture() override {
+		if (ogTex != nullptr) g3::gfx::textureDestroy(ogTex);
+	}
 	uint32_t mipCount() const override { return mips; }
 	NonUniqResId syncId() const override { return I_All; }
 };
@@ -218,17 +221,17 @@ static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, u
 	return false;
 }
 
-static g3::gfx::Texture* portSoftTexture(PortTexture* t) {
+static g3::gfx::Texture* portOgTexture(PortTexture* t) {
 	if (t == nullptr) return nullptr;
-	if (t->softTex != nullptr) return t->softTex;
+	if (t->ogTex != nullptr) return t->ogTex;
 	std::vector<uint8_t> rgba;
 	uint32_t w = 0, h = 0;
 	if (!decodePortTexture(*t, rgba, w, h)) {
 		rgba.assign(4, 255);
 		w = h = 1;
 	}
-	t->softTex = g3::gfx::softOgTextureCreate(uint16_t(w), uint16_t(h), rgba.data());
-	return t->softTex;
+	t->ogTex = g3::gfx::ogTextureCreateRGBA(uint16_t(w), uint16_t(h), rgba.data());
+	return t->ogTex;
 }
 
 struct SceneUbo {
@@ -304,7 +307,8 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 		if (colorTargets.empty() || !sceneStarted) return;
 		auto* dst = colorTargets[0];
 		if (dst == nullptr) return;
-		const uint8_t* src = g3::gfx::softFramebuffer();
+		const uint8_t* src = g3::gfx::ogFramebuffer();
+		if (src == nullptr) return;
 		constexpr uint32_t SW = g3::gfx::SCREEN_W, SH = g3::gfx::SCREEN_H;
 		const size_t want = size_t(dst->w) * dst->h * 4;
 		if (dst->bytes.size() < want) dst->bytes.resize(want, 0);
@@ -380,7 +384,7 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 		g_stats = PortEngine::RenderStats {};
 		sceneStarted = false;
 	}
-	void end() override { recording = false; }
+	void end() override { g3::gfx::ogEnd(); recording = false; }
 	void reset() override { recording = false; }
 	void setPipeline(AbstractGraphicsApi::Pipeline& p) override {
 		curPipe = dynamic_cast<PortPipeline*>(&p);
@@ -422,8 +426,9 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 
 	void draw(const AbstractGraphicsApi::Buffer* vbo, size_t, size_t, size_t vertexCount, size_t, size_t) override {
 		if (vbo != nullptr || vertexCount < 3) return;
-		if (curPipe != nullptr && curPipe->fsName.find("tonemapping") != std::string::npos && sceneStarted) {
+		if (curPipe != nullptr && curPipe->fsName.find("tonemapping") != std::string::npos) {
 			copySoftScene();
+			g3::gfx::ogEnd();
 			return;
 		}
 		blitFullscreen();
@@ -459,8 +464,8 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 		if (!isObj) return;
 		const bool alphaTest = pipe.fsName.find("_at") != std::string::npos;
 
-		g3::gfx::Texture* softTex = portSoftTexture(bindTex[6]);
-		g3::gfx::softOgSetTexture(softTex, alphaTest);
+		g3::gfx::Texture* ogTex = portOgTexture(bindTex[6]);
+		g3::gfx::ogSetTexture(ogTex, alphaTest);
 
 		for (uint32_t ii = 0; ii < instanceCount; ++ii) {
 			const size_t po = size_t(payloadBase + ii) * 16;
@@ -569,17 +574,13 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 				idx3[0] = w & 0xffu;
 				idx3[1] = (w >> 8) & 0xffu;
 				idx3[2] = (w >> 16) & 0xffu;
-				g3::gfx::SoftOgVertex svOut[3];
+				g3::gfx::OgVertex svOut[3];
+				bool ok[3] = {false, false, false};
 				for (int k = 0; k < 3; ++k) {
 					float wp[3], wn[3], uv[2];
-					if (!worldVertex(idx3[k], wp, wn, uv)) { svOut[k].clip[3] = 0; continue; }
-					const float* m = scene.viewProj;
-					svOut[k].clip[0] = m[0] * wp[0] + m[4] * wp[1] + m[8] * wp[2] + m[12];
-					// OpenGothic's Vulkan viewport has Y down while gfx_soft maps +Y to
-					// the top row; flip clip-space Y to match the Vulkan image.
-					svOut[k].clip[1] = -(m[1] * wp[0] + m[5] * wp[1] + m[9] * wp[2] + m[13]);
-					svOut[k].clip[2] = m[2] * wp[0] + m[6] * wp[1] + m[10] * wp[2] + m[14];
-					svOut[k].clip[3] = m[3] * wp[0] + m[7] * wp[1] + m[11] * wp[2] + m[15];
+					if (!worldVertex(idx3[k], wp, wn, uv)) continue;
+					ok[k] = true;
+					svOut[k].pos[0] = wp[0]; svOut[k].pos[1] = wp[1]; svOut[k].pos[2] = wp[2];
 					const float ndl = std::max(0.0f, wn[0] * scene.sunDir[0] + wn[1] * scene.sunDir[1] + wn[2] * scene.sunDir[2]);
 					const float hemi = 0.75f + 0.25f * wn[1];
 					for (int ch = 0; ch < 3; ++ch) {
@@ -590,10 +591,9 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 					svOut[k].a = 1.0f;
 					svOut[k].u = uv[0];
 					svOut[k].v = uv[1];
-					svOut[k].fog = 1.0f;
 				}
-				if (svOut[0].clip[3] == 0 && svOut[1].clip[3] == 0 && svOut[2].clip[3] == 0) continue;
-				g3::gfx::softOgTriangle(svOut[0], svOut[1], svOut[2]);
+				if (!ok[0] || !ok[1] || !ok[2]) continue;
+				g3::gfx::ogTriangle(svOut[0], svOut[1], svOut[2]);
 				++g_stats.sceneTriangles;
 			}
 			++g_stats.sceneInstances;
@@ -622,7 +622,7 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 			scene.sunCol[i] = std::clamp(sun[i] / sp, 0.0f, 1.0f);
 			scene.ambCol[i] = std::clamp(0.42f * amb[i] / ap, 0.0f, 1.0f);
 		}
-		g3::gfx::softOgBegin();
+		sceneStarted = g3::gfx::ogBegin(scene.viewProj);
 	}
 
 	void runCompute(size_t gx, size_t gy, size_t gz) {

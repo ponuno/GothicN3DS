@@ -162,4 +162,31 @@ if (G3DS_BUILD_TESTS)
     set_target_properties(test_og_backend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_link_libraries(test_og_backend PRIVATE g3og_port)
     target_compile_options(test_og_backend PRIVATE -Wall -Wextra)
+
+    # Same Tempest adapter, but linked against the console PICA backend and
+    # the mock3ds stand-in instead of the host gfx_soft rasterizer.
+    add_executable(test_og_pica
+        test_og_pica.cpp
+        src/tempest_headless.cpp
+        src/tempest_port_backend.cpp
+        ${TEMPEST_PURE_SOURCES}
+        "${CMAKE_SOURCE_DIR}/platform/3ds/gfx_c3d.cpp"
+        "${CMAKE_SOURCE_DIR}/tests/mock3ds/mock3ds.cpp"
+        "${CMAKE_SOURCE_DIR}/engine/trace.cpp")
+    set_target_properties(test_og_pica PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(test_og_pica PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/compat"
+        "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/Tempest/Engine/include"
+        "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/Tempest/Engine"
+        "${CMAKE_SOURCE_DIR}/third_party/stb"
+        "${CMAKE_SOURCE_DIR}/engine"
+        "${CMAKE_SOURCE_DIR}/core/include"
+        "${CMAKE_SOURCE_DIR}/platform/3ds"
+        "${CMAKE_SOURCE_DIR}/tests/mock3ds")
+    target_compile_definitions(test_og_pica PRIVATE _USE_MATH_DEFINES)
+    target_compile_options(test_og_pica PRIVATE -Wall -Wextra)
+    if (WIN32)
+        target_link_libraries(test_og_pica PRIVATE shlwapi)
+    endif ()
 endif ()

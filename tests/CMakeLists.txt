@@ -25,6 +25,10 @@ if (TARGET test_og_backend)
              -g ${CMAKE_CURRENT_BINARY_DIR}/og_pakvfs_root)
 endif ()
 
+if (TARGET test_og_pica)
+    add_test(NAME opengothic_pica COMMAND test_og_pica)
+endif ()
+
 # The console backend (platform/3ds/gfx_c3d.cpp) against a stand-in for libctru
 # and citro3d that checks which buffer and which memory the GPU owns when.
 add_executable(test_frames test_frames.cpp mock3ds/mock3ds.cpp ${CMAKE_SOURCE_DIR}/platform/3ds/gfx_c3d.cpp)

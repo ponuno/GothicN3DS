@@ -7,6 +7,7 @@
 #include "audio_host.h"
 #include "g3ds/base.h"
 #include "g3ds/pak.h"
+#include "g3ds/tex.h"
 
 #include <Tempest/Attachment>
 #include <Tempest/CommandBuffer>
@@ -222,6 +223,49 @@ int main(int argc, char** argv) {
 			std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 			CHECK(got == "hello-pak-vfs");
 		}
+		// Baked ASSET_TEXTURE -> DDS in the VFS tree -> OpenGothic Resources.
+		const std::string texPakPath = (root / "baked_tex.pak").string();
+		g3::TexHeader texHeader {};
+		uint8_t texData[32] = {};
+		g3::texSolid(200, 100, 50, texHeader, texData);
+		std::vector<uint8_t> texPayload(sizeof(texHeader) + sizeof(texData));
+		std::memcpy(texPayload.data(), &texHeader, sizeof(texHeader));
+		std::memcpy(texPayload.data() + sizeof(texHeader), texData, sizeof(texData));
+		const std::string texEntry = "tex/syn_probe";
+		g3::PakHeader th {};
+		th.magic = g3::PAK_MAGIC;
+		th.version = g3::PAK_VERSION;
+		th.entryCount = 1;
+		th.tableOffset = uint32_t(sizeof(g3::PakHeader) + ((texPayload.size() + 3) & ~size_t(3)));
+		th.namesOffset = th.tableOffset + uint32_t(sizeof(g3::PakEntry));
+		th.namesSize = uint32_t(texEntry.size() + 1);
+		g3::PakEntry te {};
+		te.hash = g3::hashName(texEntry.c_str());
+		te.offset = uint32_t(sizeof(g3::PakHeader));
+		te.packedSize = uint32_t(texPayload.size());
+		te.size = uint32_t(texPayload.size());
+		te.type = g3::ASSET_TEXTURE;
+		te.codec = g3::PAK_RAW;
+		FILE* tf = std::fopen(texPakPath.c_str(), "wb");
+		CHECK(tf != nullptr);
+		if (tf != nullptr) {
+			std::fwrite(&th, sizeof(th), 1, tf);
+			std::fwrite(texPayload.data(), 1, texPayload.size(), tf);
+			const char pad[4] = {};
+			std::fwrite(pad, 1, (4 - (texPayload.size() & 3)) & 3, tf);
+			std::fwrite(&te, sizeof(te), 1, tf);
+			std::fwrite(texEntry.c_str(), 1, texEntry.size() + 1, tf);
+			std::fclose(tf);
+		}
+		PortEngine::PakVfsStats texSt;
+		CHECK(PortEngine::materializeBakedTextures(texPakPath.c_str(), dest, &texSt, &err));
+		CHECK(texSt.entries == 1);
+		{
+			std::ifstream in((root / "_work" / "Data" / "Textures" / "_compiled" / "SYN_PROBE.DDS").string(), std::ios::binary);
+			char sig[4] = {};
+			in.read(sig, 4);
+			CHECK(in.gcount() == 4 && std::memcmp(sig, "DDS ", 4) == 0);
+		}
 		if (!gRoot.empty()) {
 			fs::create_directories(root / "Data", ec);
 			fs::create_directories(root / "_work" / "Data" / "Scripts" / "_compiled", ec);
@@ -234,6 +278,14 @@ int main(int argc, char** argv) {
 			std::vector<uint8_t> dat;
 			CHECK(Resources::getFileData("Probe.TXT", dat));
 			CHECK(std::string(dat.begin(), dat.end()) == "hello-pak-vfs");
+			const Tempest::Texture2d* tex = Resources::loadTexture("SYN_PROBE.DDS");
+			CHECK(tex != nullptr && !tex->isEmpty());
+			if (tex != nullptr && !tex->isEmpty()) {
+				CHECK(tex->w() == 8 && tex->h() == 8);
+				Tempest::Pixmap pm = PortEngine::device().readPixels(*tex);
+				const auto* p = static_cast<const uint8_t*>(pm.data());
+				CHECK(p != nullptr && p[0] > 150 && p[1] > 60 && p[2] < 100);
+			}
 		}
 		fs::remove_all(root, ec);
 	}

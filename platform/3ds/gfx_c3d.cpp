@@ -29,6 +29,7 @@
 #include <3ds.h>
 #include <citro3d.h>
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,6 +54,10 @@ struct Mesh {
 };
 
 namespace {
+
+static void ogReleaseBuffers();
+static void ogReapAllMeshes();
+static void ogReapOtherMeshes(int keep);
 
 C3D_RenderTarget* gTarget = nullptr;
 // Stereo 3D (two renders): the right eye's own target, made at start when asked for (c3dSetStereo), and whether the
@@ -945,6 +950,7 @@ void shutdown() {
 		gReflon = false;
 		gReflStageOn = false;
 		gLocReflon = -1;
+		ogReapAllMeshes();
 		reap();
 		// The command writer still points into one of the buffers freed next.
 		GPUCMD_SetBuffer(nullptr, 0, 0);
@@ -977,6 +983,7 @@ void shutdown() {
 	}
 	if (gUiIndices) linearFree(gUiIndices);
 	gUiIndices = nullptr;
+	ogReleaseBuffers();
 	free(gDeadTextures.items);
 	free(gDeadMeshes.items);
 	gDeadTextures = {};
@@ -1004,6 +1011,7 @@ void releaseDestroyed() {
 	// everything submitted before, and ending a frame without draw calls
 	// submits nothing.
 	if (C3D_FrameBegin(0)) C3D_FrameEnd(GX_CMDLIST_FLUSH);
+	ogReapAllMeshes();
 	reap();
 }
 
@@ -1266,6 +1274,7 @@ void frameBegin(const FrameDesc& f) {
 		gInFrame = frameBeginSynced();
 		if (!gInFrame) return;
 		markSync();
+		ogReapAllMeshes(); // bridge meshes of the previous frame are finished now
 		reap(); // the previous frame is off the GPU now
 		serviceReflection(); // fix232: copy the previous pass's target, clear it for this one
 		C3D_RenderTargetClear(gTarget, C3D_CLEAR_ALL, gClearColor, 0);
@@ -1636,6 +1645,300 @@ void drawSkinned(Mesh* m, u32 firstIndex, u32 indexCount, const SkinDraw& skin) 
 	C3D_DrawElements(GPU_TRIANGLES, int(indexCount), C3D_UNSIGNED_SHORT, m->indices + firstIndex);
 }
 
+// ---- OpenGothic Tempest-adapter bridge ------------------------------------
+// The Tempest adapter decodes OpenGothic meshlets and hand us world-space
+// triangles with per-vertex UV and lighting. We accumulate them into batches,
+// quantise each batch into the existing WorldVertex layout, and submit them
+// through the normal PICA world/fast shader path (using the OpenGothic view-
+// projection matrix with the Vulkan-Y flip). This keeps the final screen path
+// on the console's GPU instead of the host gfx_soft fallback.
+namespace {
+constexpr u32 kOgMaxVerts = 3072; // multiple of 3 (~166 KB of batch buffers)
+struct OgBatchState {
+	bool inited = false;
+	bool active = false;
+	Texture* tex = nullptr;
+	bool alphaTest = false;
+	u32 vcount = 0, icount = 0;
+	OgVertex* verts = nullptr;
+	u16* idx = nullptr;
+	WorldVertex* packed = nullptr;
+	OgStats stats = {};
+};
+OgBatchState gOg;
+struct OgMeshRetire {
+	Mesh** items = nullptr;
+	u32 count = 0, capacity = 0;
+};
+OgMeshRetire gOgRetire[2];
+
+void ogRetireMesh(Mesh* m) {
+	if (m == nullptr) return;
+	if (gBoundMesh == m) gBoundMesh = nullptr;
+	gMem.meshBytes -= m->vertexCount * u32(sizeof(WorldVertex)) + m->indexCount * u32(sizeof(u16));
+	--gMem.meshCount;
+	OgMeshRetire& list = gOgRetire[gOwnIndex & 1];
+	if (list.count == list.capacity) {
+		const u32 cap = list.capacity ? list.capacity * 2 : 32;
+		Mesh** p = static_cast<Mesh**>(realloc(list.items, cap * sizeof(Mesh*)));
+		if (p == nullptr) { freeMesh(m); return; }
+		list.items = p;
+		list.capacity = cap;
+	}
+	list.items[list.count++] = m;
+}
+
+void ogReapOtherMeshes(int keep) {
+	const int idx = keep & 1;
+	OgMeshRetire& list = gOgRetire[idx];
+	for (u32 i = 0; i < list.count; ++i) freeMesh(list.items[i]);
+	list.count = 0;
+}
+
+void ogReapAllMeshes() {
+	ogReapOtherMeshes(0);
+	ogReapOtherMeshes(1);
+}
+
+void ogReleaseBuffers() {
+	for (int i = 0; i < 2; ++i) {
+		free(gOgRetire[i].items);
+		gOgRetire[i] = {};
+	}
+	if (gOg.verts) free(gOg.verts);
+	if (gOg.idx) free(gOg.idx);
+	if (gOg.packed) free(gOg.packed);
+	gOg = {};
+}
+
+bool ogEnsureBuffers() {
+	if (gOg.inited) return true;
+	gOg.verts = static_cast<OgVertex*>(malloc(sizeof(OgVertex) * kOgMaxVerts));
+	gOg.idx = static_cast<u16*>(malloc(sizeof(u16) * kOgMaxVerts));
+	gOg.packed = static_cast<WorldVertex*>(malloc(sizeof(WorldVertex) * kOgMaxVerts));
+	if (!gOg.verts || !gOg.idx || !gOg.packed) {
+		free(gOg.verts); free(gOg.idx); free(gOg.packed);
+		gOg.verts = nullptr; gOg.idx = nullptr; gOg.packed = nullptr;
+		return false;
+	}
+	gOg.inited = true;
+	return true;
+}
+
+i16 ogPackI16(float v) {
+	if (v > 32767.0f) v = 32767.0f;
+	if (v < -32767.0f) v = -32767.0f;
+	return i16(lroundf(v));
+}
+
+u8 ogPackU8(float v) {
+	if (v <= 0.0f) return 0;
+	if (v >= 1.0f) return 255;
+	return u8(v * 255.0f + 0.5f);
+}
+
+void ogFlush() {
+	if (!gOg.active || gOg.vcount == 0) return;
+	if (!gInFrame) { gOg.vcount = gOg.icount = 0; ++gOg.stats.skipped; return; }
+	float lo[3] = {gOg.verts[0].pos[0], gOg.verts[0].pos[1], gOg.verts[0].pos[2]};
+	float hi[3] = {lo[0], lo[1], lo[2]};
+	for (u32 i = 1; i < gOg.vcount; ++i) {
+		for (int a = 0; a < 3; ++a) {
+			const float v = gOg.verts[i].pos[a];
+			if (v < lo[a]) lo[a] = v;
+			if (v > hi[a]) hi[a] = v;
+		}
+	}
+	float origin[3], extent = 0.0f;
+	for (int a = 0; a < 3; ++a) {
+		origin[a] = (lo[a] + hi[a]) * 0.5f;
+		const float e = hi[a] - lo[a];
+		if (e > extent) extent = e;
+	}
+	float scale = extent / 60000.0f; // pack into [-30000, 30000]
+	if (scale < 1.0f / 16384.0f) scale = 1.0f / 16384.0f;
+	const float invScale = 1.0f / scale;
+	for (u32 i = 0; i < gOg.vcount; ++i) {
+		const OgVertex& v = gOg.verts[i];
+		WorldVertex& w = gOg.packed[i];
+		w.x = ogPackI16((v.pos[0] - origin[0]) * invScale);
+		w.y = ogPackI16((v.pos[1] - origin[1]) * invScale);
+		w.z = ogPackI16((v.pos[2] - origin[2]) * invScale);
+		w.w = 1; // no Graphics+ AO/wind flags in the bridge path
+		float u = v.u, vv = v.v;
+		// WorldVertex stores signed 1/1024 fixed-point UVs (+-32 repeats).
+		if (u > 31.5f || u < -31.5f) u = fmodf(u, 32.0f);
+		if (vv > 31.5f || vv < -31.5f) vv = fmodf(vv, 32.0f);
+		w.u = ogPackI16(u * 1024.0f);
+		w.v = ogPackI16(vv * 1024.0f);
+		w.r = ogPackU8(v.r);
+		w.g = ogPackU8(v.g);
+		w.b = ogPackU8(v.b);
+		w.a = 255; // daylight weight (dayDelta is zeroed in ogBegin)
+	}
+
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocChunk, origin[0] - gAnchor[0], origin[1] - gAnchor[1],
+	              origin[2] - gAnchor[2], scale);
+	setMaterial(gOg.tex, gOg.alphaTest ? MATF_ALPHA_TEST : 0, 1.0f, 0.0f, 0.0f);
+	Mesh* m = meshCreate(gOg.packed, gOg.vcount, gOg.idx, gOg.icount);
+	if (m == nullptr) {
+		gOg.vcount = gOg.icount = 0;
+		++gOg.stats.skipped;
+		return;
+	}
+	draw(m, 0, gOg.icount);
+	ogRetireMesh(m);
+	++gOg.stats.batches;
+	++gOg.stats.draws;
+	gOg.vcount = 0;
+	gOg.icount = 0;
+}
+} // namespace
+
+Texture* ogTextureCreateRGBA(u16 w, u16 h, const u8* rgba) {
+	if (!rgba || w == 0 || h == 0) return nullptr;
+	const auto nextPot = [](u32 v) {
+		u32 r = 8;
+		while (r < v && r < 1024) r <<= 1;
+		return r;
+	};
+	const u16 tw = u16(nextPot(w));
+	const u16 th = u16(nextPot(h));
+	if (tw < 8 || th < 8 || tw > 1024 || th > 1024) return nullptr;
+	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
+	if (!t) return nullptr;
+	C3D_TexInitParams p {};
+	p.width = tw;
+	p.height = th;
+	p.maxLevel = 0;
+	p.format = GPU_RGBA8;
+	p.type = GPU_TEX_2D;
+	p.onVram = false;
+	if (!C3D_TexInitWithParams(&t->tex, nullptr, p)) {
+		releaseDestroyed();
+		if (!C3D_TexInitWithParams(&t->tex, nullptr, p)) {
+			free(t);
+			return nullptr;
+		}
+	}
+	u8* dst = static_cast<u8*>(t->tex.data);
+	if (dst != nullptr) {
+		for (u32 y = 0; y < th; ++y) {
+			const u32 sy = u32(th) - 1u - y;
+			const u32 ty = sy & 7u;
+			const u32 srcY = u32(y) * u32(h) / u32(th);
+			for (u32 x = 0; x < tw; ++x) {
+				const u32 srcX = u32(x) * u32(w) / u32(tw);
+				const u32 at = (x & 1u) | ((ty & 1u) << 1) | ((x & 2u) << 1) | ((ty & 2u) << 2) |
+				               ((x & 4u) << 2) | ((ty & 4u) << 3);
+				const u32 di = (((sy >> 3) * (u32(tw) >> 3) + (x >> 3)) * 64u + at) * 4u;
+				const u8* sp = rgba + (size_t(srcY) * w + srcX) * 4u;
+				dst[di + 0] = sp[0]; dst[di + 1] = sp[1]; dst[di + 2] = sp[2]; dst[di + 3] = sp[3];
+			}
+		}
+	}
+	C3D_TexFlush(&t->tex);
+	C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&t->tex, GPU_REPEAT, GPU_REPEAT);
+	t->bytes = u32(tw) * u32(th) * 4u;
+	gMem.textureBytes += t->bytes;
+	++gMem.textureCount;
+	return t;
+}
+
+bool ogBegin(const float viewProject[16]) {
+	if (!gReady || !gInFrame || viewProject == nullptr) return false;
+	if (gOg.active) ogEnd();
+	if (!ogEnsureBuffers()) return false;
+	gOg.active = true;
+	gOg.vcount = gOg.icount = 0;
+	gOg.tex = nullptr;
+	gOg.alphaTest = false;
+	gOg.stats = {};
+	setPass(PASS_WORLD);
+	C3D_CullFace(GPU_CULL_NONE);
+	gLamps = LampSet {};
+	gLampsSent = false;
+	// The classic shader expects projection/modelView; the four-entry shader
+	// uses a combined mvp. Both receive V(flipped Y)*T(anchor), while chunk
+	// carries (origin-anchor, step), so outpos = V(worldPos).
+	const float ax = gAnchor[0], ay = gAnchor[1], az = gAnchor[2];
+	for (int r = 0; r < 4; ++r) {
+		float row[4];
+		for (int c = 0; c < 4; ++c) row[c] = viewProject[c * 4 + r];
+		if (r == 1) for (int c = 0; c < 4; ++c) row[c] = -row[c];
+		const float wcol = row[0] * ax + row[1] * ay + row[2] * az + row[3];
+		if (gMvpShader)
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocMvp + r, row[0], row[1], row[2], wcol);
+		else
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocProjection + r, row[0], row[1], row[2], wcol);
+	}
+	if (!gMvpShader) {
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocModelView + 0, 1.0f, 0.0f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocModelView + 1, 0.0f, 1.0f, 0.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocModelView + 2, 0.0f, 0.0f, 1.0f, 0.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocModelView + 3, 0.0f, 0.0f, 0.0f, 1.0f);
+	}
+	const float params[4] = {1.0f / 1024.0f, 1.0f / 255.0f, 1.0f, 0.0f};
+	memcpy(gParams, params, sizeof(gParams));
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocParams, params[0], params[1], params[2], params[3]);
+	if (gLocDayDelta >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocDayDelta, 0.0f, 0.0f, 0.0f, 0.0f);
+	if (gLocTexOffset >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocTexOffset, 0.0f, 0.0f, 0.0f, 0.0f);
+	if (gLocSkinLight >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocSkinLight, 1.0f, 1.0f, 1.0f, 0.0f);
+	if (gLocFx >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocFx, 0.0f, 0.0f, 0.0f, 0.0f);
+	if (gLocWindy >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocWindy, false);
+	if (gLocSkinned >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocSkinned, false);
+	if (gLocFading >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocFading, false);
+	if (gLocWavy >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocWavy, false);
+	if (gLocReflon >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocReflon, false);
+	if (gMvpShader) {
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocFogRow, 0.0f, 0.0f, 0.0f, 1.0f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocLightK, 0.0f, 0.0f, 0.0f, 0.5f);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocAoK, 0.0f, 0.0f, 0.0f, 0.0f);
+		if (gLocWave >= 0) C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocWave, 0.0f, 0.0f, 0.0f, 0.0f);
+	}
+	gSkinned = false;
+	gWindy = false;
+	gWavy = false;
+	return true;
+}
+
+void ogSetTexture(Texture* t, bool alphaTest) {
+	if (!gOg.active) return;
+	if (gOg.tex == t && gOg.alphaTest == alphaTest) return;
+	ogFlush();
+	gOg.tex = t;
+	gOg.alphaTest = alphaTest;
+}
+
+void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
+	if (!gOg.active) { ++gOg.stats.skipped; return; }
+	if (gOg.vcount + 3 > kOgMaxVerts) ogFlush();
+	if (gOg.vcount + 3 > kOgMaxVerts) { ++gOg.stats.skipped; return; }
+	const OgVertex* in[3] = {&a, &b, &c};
+	for (int k = 0; k < 3; ++k) {
+		const u32 at = gOg.vcount + u32(k);
+		gOg.verts[at] = *in[k];
+		gOg.idx[at] = u16(at);
+	}
+	gOg.vcount += 3;
+	gOg.icount += 3;
+	gOg.stats.trianglesSubmitted += 1;
+	gOg.stats.verticesSubmitted += 3;
+	if (gOg.vcount >= kOgMaxVerts) ogFlush();
+}
+
+void ogEnd() {
+	if (!gOg.active) return;
+	ogFlush();
+	gOg.active = false;
+	gOg.vcount = gOg.icount = 0;
+}
+
+const u8* ogFramebuffer() { return nullptr; }
+
+OgStats ogStats() { return gOg.stats; }
+
 Texture* uiTextureCreate(u16 w, u16 h, const u8* coverage, bool smooth) {
 	const auto pot = [](u32 v) { return v >= 8 && v <= 1024 && (v & (v - 1)) == 0; };
 	if (!coverage || !pot(w) || !pot(h)) return nullptr;
@@ -1858,6 +2161,7 @@ void serviceReflection() {
 
 void frameEnd() {
 	if (!gInFrame) return;
+	if (gOg.active) ogEnd();
 	gInFrame = false;
 	gUiBuffer ^= 1; // the GPU reads this frame's quads; the next frame writes the other buffer
 	osTickCounterUpdate(&gCpuClock);
@@ -1892,6 +2196,7 @@ void frameEnd() {
 	gFrameStats.gpuMs = C3D_GetDrawingTime(); // of the frame the GPU has just finished
 	// The GPU is idle: whatever was destroyed while it drew can go. The frame
 	// about to be submitted was recorded after those were destroyed.
+	ogReapOtherMeshes(gOwnIndex ^ 1);
 	reap();
 	// The GPU has finished the frame that drew the mirror: copy it now, then
 	// prepare the target for this frame's pass. Both are ordered before the

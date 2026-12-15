@@ -799,22 +799,16 @@ FrameStats frameStats() { return FrameStats {}; }
 const u8* softFramebuffer() { return gColor; }
 SoftStats softStats() { return gStats; }
 
-Texture* softOgTextureCreate(u16 w, u16 h, const u8* rgba) {
-	if (!rgba || w == 0 || h == 0 || !fits(u32(w) * h)) return nullptr;
-	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
-	if (!t) return nullptr;
-	t->width = w;
-	t->height = h;
-	t->mipCount = 1;
-	t->level[0] = static_cast<u8*>(malloc(size_t(w) * h * 4));
-	if (!t->level[0]) {
-		free(t);
-		return nullptr;
-	}
-	memcpy(t->level[0], rgba, size_t(w) * h * 4);
-	t->bytes = 0;
-	return t;
-}
+namespace {
+struct SoftOgVertex {
+	float clip[4];
+	float u, v;
+	float r, g, b, a;
+	float fog;
+};
+float gOgViewProj[16] = {};
+OgStats gOgStats = {};
+bool gOgActive = false;
 
 void softOgBegin() {
 	gStats = SoftStats {};
@@ -857,10 +851,6 @@ void softOgSetTexture(Texture* t, bool alphaTest) {
 }
 
 void softOgTriangle(const SoftOgVertex& a, const SoftOgVertex& b, const SoftOgVertex& c) {
-	if (gTexture && gTexture->mipCount > 1) {
-		// The bridge path creates single-level RGBA8 textures; this branch is
-		// only a guard for textures built by the fixed-function PICA path.
-	}
 	const SoftOgVertex* in[3] = {&a, &b, &c};
 	ClipVert cv[3];
 	for (int i = 0; i < 3; ++i) {
@@ -881,6 +871,71 @@ void softOgTriangle(const SoftOgVertex& a, const SoftOgVertex& b, const SoftOgVe
 	}
 	++gStats.trianglesSubmitted;
 	drawTriangle(cv);
+}
+} // namespace
+
+Texture* ogTextureCreateRGBA(u16 w, u16 h, const u8* rgba) {
+	if (!rgba || w == 0 || h == 0 || !fits(u32(w) * h)) return nullptr;
+	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
+	if (!t) return nullptr;
+	t->width = w;
+	t->height = h;
+	t->mipCount = 1;
+	t->level[0] = static_cast<u8*>(malloc(size_t(w) * h * 4));
+	if (!t->level[0]) {
+		free(t);
+		return nullptr;
+	}
+	memcpy(t->level[0], rgba, size_t(w) * h * 4);
+	t->bytes = 0;
+	return t;
+}
+
+bool ogBegin(const float viewProject[16]) {
+	softOgBegin();
+	if (viewProject) memcpy(gOgViewProj, viewProject, sizeof(gOgViewProj));
+	else memset(gOgViewProj, 0, sizeof(gOgViewProj));
+	gOgStats = {};
+	gOgActive = true;
+	return true;
+}
+
+void ogSetTexture(Texture* t, bool alphaTest) {
+	if (!gOgActive) return;
+	softOgSetTexture(t, alphaTest);
+}
+
+void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
+	if (!gOgActive) { ++gOgStats.skipped; return; }
+	const float* m = gOgViewProj;
+	const OgVertex* in[3] = {&a, &b, &c};
+	SoftOgVertex sv[3];
+	for (int k = 0; k < 3; ++k) {
+		const OgVertex& v = *in[k];
+		sv[k].clip[0] = m[0] * v.pos[0] + m[4] * v.pos[1] + m[8] * v.pos[2] + m[12];
+		// OpenGothic's Vulkan viewport has Y down while the software backend
+		// maps +Y to the top row; flip clip-space Y to match the Vulkan image.
+		sv[k].clip[1] = -(m[1] * v.pos[0] + m[5] * v.pos[1] + m[9] * v.pos[2] + m[13]);
+		sv[k].clip[2] = m[2] * v.pos[0] + m[6] * v.pos[1] + m[10] * v.pos[2] + m[14];
+		sv[k].clip[3] = m[3] * v.pos[0] + m[7] * v.pos[1] + m[11] * v.pos[2] + m[15];
+		sv[k].u = v.u; sv[k].v = v.v;
+		sv[k].r = v.r; sv[k].g = v.g; sv[k].b = v.b; sv[k].a = v.a;
+		sv[k].fog = 1.0f;
+	}
+	++gOgStats.trianglesSubmitted;
+	gOgStats.verticesSubmitted += 3;
+	softOgTriangle(sv[0], sv[1], sv[2]);
+}
+
+void ogEnd() { gOgActive = false; }
+
+const u8* ogFramebuffer() { return gColor; }
+
+OgStats ogStats() {
+	OgStats out = gOgStats;
+	out.trianglesRasterised = gStats.trianglesRasterised;
+	out.draws = gStats.trianglesRasterised;
+	return out;
 }
 void softSetCulling(bool enabled) { gCull = enabled; }
 void softSetMemoryLimit(u32 bytes) { gMemoryLimit = bytes; }

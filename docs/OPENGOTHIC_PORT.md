@@ -140,15 +140,19 @@ Submodule закреплён на проверенном commit, поэтому 
   `port/opengothic/compat/shader.h` (замена сгенерированной таблицы шейдеров; port-рендер
   не использует SPIR-V). Отдельной заглушки `Shaders` (`og_shaders_stub.cpp`) больше нет.
 - Реальный `Renderer`/`WorldView`/`Encoder<CommandBuffer>` выполняется на Tempest-адаптере,
-  а геометрия мира OpenGothic реально растеризуется нашим `gfx_soft`-растеризатором:
+  а геометрия мира OpenGothic реально растеризуется через общий мост
+  `g3::gfx::ogBegin`/`ogTriangle`/`ogEnd` (`engine/gfx.h`): на host это
+  `platform/host/gfx_soft.cpp`, на консоли — `platform/3ds/gfx_c3d.cpp`.
   `g3ds-og-host -g <Gothic>` пишет `og_world.png` 400x240
   (`renderer=OpenGothic ... nonblack=95181 distinctColors=108`,
   `raster=soft clusters=19474/25916 draws=1531 instances=41843 tris=1395095
   rasterised=336351 pixelsWritten=148477`). CPU-адаптер эмулирует compute-проходы
   `copy/patch/cluster_patch/cluster_init/visibility_pass_hiz`, декодирует meshlets,
-  instance-матрицы, скининг, DDS DXT1/3/5 и передаёт треугольники в
-  `platform/host/gfx_soft.cpp`; финальный `tonemapping` копирует кадр в результат.
-  На 3DS PICA-бэкенд и игровой цикл это ещё предстоит перенести.
+  instance-матрицы, скининг, DDS DXT1/3/5. На PICA-пути (`test_og_pica`, mock3ds)
+  треугольники батчатся в `WorldVertex`, трансформируются существующим PICA-шейдером
+  и рисуются через citro3d с отложенным освобождением mesh-буферов под overlapped
+  цикл; RGBA8-текстуры раскладываются в PICA-tile. Встраивание полного OpenGothic
+  цикла в `platform/3ds/main.cpp` (сборка `g3og` под devkitARM) ещё впереди.
 - Библиотеки OpenGothic собраны из их же submodule-исходников без правок: ZenKit,
   Bullet3 (`BulletDynamics`/`BulletCollision`/`LinearMath`), `dmusic` и `miniz`;
   `g3og` линкует их. Остаток неразрешённых символов для полного host-бинаря — это
@@ -167,8 +171,10 @@ Submodule закреплён на проверенном commit, поэтому 
 - `src/tempest_port_backend.cpp`: headless-заглушки Tempest заменены адаптером порта —
   CPU-`Device`/`Texture2d`/`Attachment`/`CommandBuffer`, реальный `Pixmap` (DDS-загрузка,
   PNG-запись), `Sound` (WAV 8/16 бит) + `SoundEffect` через `g3::AudioOut`; CPU-эмуляция
-  compute-проходов OpenGothic и растеризация G-buffer-геометрии через `gfx_soft`. В
-  `test_og_backend` — 34 проверки, 0 ошибок.
+  compute-проходов OpenGothic и растеризация G-buffer-геометрии через `gfx_soft`
+  (host) или `gfx_c3d` (3DS). В `test_og_backend` — 41 проверка, 0 ошибок; отдельный
+  `test_og_pica` — 9 проверок реального PICA draw call через байткод шейдера mock3ds,
+  0 ошибок.
 - `g3ds-og-host --pak data.pak`: загрузка нашего `data.pak` через `g3::Pak`/`g3::App`,
   рендер кадра `gfx_soft` (400x240) и сохранение PNG через `Tempest::Pixmap`. Проверено:
   `data.pak=...synth.pak entries=416 script=yes ... frame=...png size=400x240
@@ -180,23 +186,33 @@ Submodule закреплён на проверенном commit, поэтому 
   `build-og/gothic_vfs.pak` (17 записей `vfs/`, 252 МБ): `world=world.zen npcs=1026
   hero=yes`, кадр побитово совпадает с кадром из оригинальной установки
   (`D311FED2F2C7AB471BFFF4C775EBDECBB63B56FEED9812FBF595356871C4C0F3`). Пока это
-  OpenGothic-совместимое дерево внутри G3PK; трансляция baked-ассетов
+  OpenGothic-совместимое дерево внутри G3PK. Начата трансляция baked-ассетов:
+  `materializeBakedTextures` декодирует `ASSET_TEXTURE` (G3TX ETC1) в DDS в
+  `_work/Data/Textures/_compiled/<NAME>.DDS`, и `Resources::loadTexture` OpenGothic
+  читает такую текстуру через штатный VFS (проверяется в `test_og_backend`). Трансляция
   `ASSET_WORLD`/`ASSET_CHUNK`/`ASSET_MODEL`/`ASSET_SCRIPT` в объекты OpenGothic —
   следующий шаг.
-- `test_og_backend` (CTest `opengothic_backend`): 34 проверки, 0 ошибок (включая
+- `test_og_backend` (CTest `opengothic_backend`): 41 проверка, 0 ошибок (включая
   синтетический OpenGothic material draw через `gfx_soft`, материализацию `vfs/` из
-  G3PK и чтение файла через немодифицированный `Resources` OpenGothic).
+  G3PK, чтение файла и baked-текстуры через немодифицированный `Resources` OpenGothic).
+- `test_og_pica` (CTest `opengothic_pica`): тот же Tempest-адаптер и material draw,
+  слинкованный с `platform/3ds/gfx_c3d.cpp` + `tests/mock3ds`; проверяет PICA draw call,
+  `WorldVertex`-упаковку, матрицу `mvp` с Y-flip, цвет/UV через байткод PICA-шейдера,
+  tiling RGBA8-текстуры и правила памяти GPU: 9 проверок, 0 ошибок.
 - `scripts/opengothic_build.sh` собирает `g3og` + `test_og_script` + `test_og_backend` +
-  `g3ds-og-host` + `g3ds-og-pack`, проверяет чистоту submodule и запускает smoke-тесты;
-  обновление — `scripts/opengothic_update.sh --build`.
+  `test_og_pica` + `g3ds-og-host` + `g3ds-og-pack`, проверяет чистоту submodule и
+  запускает smoke-тесты; обновление — `scripts/opengothic_update.sh --build`.
 
 Следующие шаги:
 
-1. Перенести Tempest-адаптер на 3DS PICA-бэкенд и игровой цикл; расширить рендер
-   OpenGothic (тени, прозрачность, вода, небо) поверх `gfx_soft`/PICA.
+1. Встроить OpenGothic-цикл в `platform/3ds/main.cpp` (нужна сборка `g3og` под
+   devkitARM) и расширить рендер OpenGothic (тени, прозрачность, вода, небо) поверх
+   `gfx_soft`/PICA.
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
    `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
    контроль для миграции.
-3. Зафиксировать формат обмена между `data.pak` и объектами `World`/`Npc` OpenGothic.
+3. Транслировать `ASSET_WORLD`/`ASSET_CHUNK`/`ASSET_MODEL`/`ASSET_SCRIPT` из `data.pak`
+   в загрузчики `World`/`Resources` OpenGothic; зафиксировать формат обмена между
+   `data.pak` и объектами `World`/`Npc` OpenGothic.
 4. После M1 — переносить NPC/диалоги/бой по одному модулю, сверяя поведение на
    `g3ds-host` и OpenGothic.

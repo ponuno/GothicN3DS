@@ -73,6 +73,7 @@ struct DrawCall {
 	float uniforms[96][4]; // float registers c0..c95: x y z w
 	uint16_t bools;        // bool registers b0..b15
 	int entry;             // the DVLE (entry point of the shader binary) of the program bound for the draw
+	const C3D_Tex* tex0 = nullptr; // what texture unit 0 holds for the draw
 	const C3D_Tex* tex1 = nullptr; // what texture unit 1 holds for the draw
 };
 typedef void (*DrawHook)(const DrawCall& call, void* user);

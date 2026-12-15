@@ -331,5 +331,39 @@ void releaseDestroyed();
 MemStats memStats();
 FrameStats frameStats();
 
+// ---- OpenGothic/streaming geometry bridge --------------------------------
+// The Tempest port adapter submits OpenGothic world triangles in world space
+// with per-vertex UV and lighting. The host software backend rasterises them
+// directly; the PICA backend batches them into its existing world shader.
+struct OgVertex {
+	float pos[3];
+	float u, v;
+	float r, g, b, a;
+};
+
+struct OgStats {
+	u32 trianglesSubmitted;
+	u32 trianglesRasterised;
+	u32 verticesSubmitted;
+	u32 draws;
+	u32 batches;
+	u32 skipped;
+};
+
+// Creates a PICA/RGBA8 texture from top-down RGBA8 pixels (POT textures are
+// resampled to the allowed 8..1024 range). Freed with textureDestroy.
+Texture* ogTextureCreateRGBA(u16 w, u16 h, const u8* rgba);
+// viewProject is in Tempest's column-major storage: element (row r, col c) is
+// viewProject[c * 4 + r]. Must run inside frameBegin..frameEnd on the PICA
+// backend; the host software backend starts immediately.
+bool ogBegin(const float viewProject[16]);
+void ogSetTexture(Texture* t, bool alphaTest);
+void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c);
+void ogEnd();
+// Host software backend: 400x240 RGBA8 image, row 0 at the top. PICA: null
+// (the frame goes straight to the screen).
+const u8* ogFramebuffer();
+OgStats ogStats();
+
 } // namespace gfx
 } // namespace g3

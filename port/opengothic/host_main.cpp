@@ -210,8 +210,10 @@ int main(int argc, const char** argv) {
 			PortEngine::removeDirTree(tmpDir);
 			return 1;
 		}
-		std::printf("data.pak=%s vfs_entries=%u vfs_bytes=%llu vfs_root=%s\n", ogPak, st.entries,
-		            (unsigned long long)st.bytes, tmpDir.c_str());
+		PortEngine::PakVfsStats texStats;
+		PortEngine::materializeBakedTextures(ogPak, tmpDir, &texStats, nullptr);
+		std::printf("data.pak=%s vfs_entries=%u vfs_bytes=%llu baked_textures=%u vfs_root=%s\n", ogPak, st.entries,
+		            (unsigned long long)st.bytes, texStats.entries, tmpDir.c_str());
 		std::string worldArg;
 		for (int i = 1; i + 1 < argc; ++i)
 			if (std::strcmp(argv[i], "-w") == 0) worldArg = argv[i + 1];

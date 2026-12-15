@@ -50,7 +50,9 @@ bool materializeBakedWorlds(const char* pakPath, const std::string& destDir,
 // mover visual names such as "<visual>.3DS".
 bool materializeBakedModels(const char* pakPath, const std::string& destDir,
                             PakVfsStats* stats = nullptr, std::string* error = nullptr);
-std::string makeUniqueTempDir(const char* tag);
+// Creates a fresh unique directory under `parent` (or the system temp
+// directory when null/empty). On the 3DS the caller passes an SD-card path.
+std::string makeUniqueTempDir(const char* tag, const char* parent = nullptr);
 void removeDirTree(const std::string& dir);
 
 } // namespace PortEngine

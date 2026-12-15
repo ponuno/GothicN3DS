@@ -175,6 +175,19 @@ Submodule закреплён на проверенном commit, поэтому 
   (host) или `gfx_c3d` (3DS). В `test_og_backend` — 261 проверка, 0 ошибок; отдельный
   `test_og_pica` — 9 проверок реального PICA draw call через байткод шейдера mock3ds,
   0 ошибок.
+- Общий цикл `PortEngine::OpenGothicRuntime` (`src/og_runtime.{h,cpp}`) объединяет
+  `CommandLine`/`Resources`/`Shaders`/`Gothic`/`GameMusic`/`GameSession`/`Renderer`
+  для host и консоли: `start` монтирует `data.pak` (или готовый VFS-корень, на 3DS —
+  с временным деревом на SD), `tick` вызывает `Gothic::tick`/`updateAnimation` и
+  обновляет камеру по вводу, `render` выполняет кадр через `gfx::frameBegin`/`og*`
+  bridge. `g3ds-og-host` переведён на этот цикл; на `combined_synth_noscript.pak`
+  проверен многошаговый прогон `--frames 3` (`world=world.zen npcs=1 hero=yes`,
+  `renderer=OpenGothic ... nonblack=96000 distinctColors=26`). В
+  `platform/3ds/main.cpp` добавлен вход `runOpenGothic3ds()` (под
+  `G3DS_OPENGOTHIC_RUNTIME`): инициализация PICA/OpenDSP, `runtime.start` из
+  `sdmc:/3ds/gothic3ds/data.pak`, цикл `aptMainLoop` с `hidCircleRead`/`hidCstickRead`
+  -> `tick`/`render`. Для сборки этого входа под devkitARM ещё нужны правила
+  компиляции `g3og`/порта (C++20, STL, исключения/RTTI) в Makefile.
 - `g3ds-og-host --pak data.pak`: загрузка нашего `data.pak` через `g3::Pak`/`g3::App`,
   рендер кадра `gfx_soft` (400x240) и сохранение PNG через `Tempest::Pixmap`. Проверено:
   `data.pak=...synth.pak entries=416 script=yes ... frame=...png size=400x240
@@ -246,9 +259,10 @@ Submodule закреплён на проверенном commit, поэтому 
 
 Следующие шаги:
 
-1. Встроить OpenGothic-цикл в `platform/3ds/main.cpp` (нужна сборка `g3og` под
-   devkitARM) и расширить рендер OpenGothic (тени, прозрачность, вода, небо) поверх
-   `gfx_soft`/PICA.
+1. Добавить в Makefile сборку `g3og`/`port/opengothic` под devkitARM (C++20,
+   исключения/RTTI, ZenKit/Bullet) и включить `G3DS_OPENGOTHIC_RUNTIME` в
+   `platform/3ds/main.cpp`; расширить рендер OpenGothic (тени, прозрачность, вода,
+   небо) поверх `gfx_soft`/PICA.
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
    `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
    контроль для миграции.

@@ -10,22 +10,19 @@
 //     Tempest::Pixmap PNG writer.
 #include "port_engine.h"
 #include "pak_vfs.h"
+#include "og_runtime.h"
 
 #include "audio_host.h"
 #include "app.h"
 #include "gfx_soft.h"
 #include "g3ds/pak.h"
 
-#include "commandline.h"
-#include "gothic.h"
-#include "resources.h"
-#include "gamemusic.h"
 #include "game/gamesession.h"
 #include "world/world.h"
 #include "world/objects/npc.h"
 #include "graphics/shaders.h"
-#include "graphics/renderer.h"
 
+#include <Tempest/Attachment>
 #include <Tempest/Pixmap>
 
 #include <cstdio>
@@ -111,41 +108,47 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 		args.push_back(a);
 	}
 
-	CommandLine cmd(int(args.size()), args.data());
-	if (vfsSource != nullptr && *vfsSource)
-		std::printf("data.pak=%s vfs=yes\n", vfsSource);
-	Tempest::Device& device = PortEngine::device();
-
 	g3::HostAudio audio;
 	PortEngine::setAudioOut(&audio);
 
-	Resources resources(device);
-	Shaders shaders;
-	shaders.waitCompiler();
+	PortEngine::OpenGothicConfig cfg;
+	cfg.world = world.empty() ? nullptr : world.c_str();
+	cfg.width = 400;
+	cfg.height = 240;
+	cfg.argc = int(args.size());
+	cfg.argv = args.data();
+	cfg.tempParent = nullptr;
+	PortEngine::OpenGothicRuntime runtime;
+	std::string err;
+	if (!runtime.start(cfg, &err)) {
+		std::fprintf(stderr, "error: %s\n", err.c_str());
+		return 1;
+	}
+	if (vfsSource != nullptr && *vfsSource)
+		std::printf("data.pak=%s vfs=yes\n", vfsSource);
 	std::printf("shaders=real options=%d\n", int(Shaders::options().doShadows));
-	Gothic gothic;
-	gothic.setupGlobalScripts();
-	GameMusic music;
+	Tempest::Device& device = runtime.device();
 
-	if (world.empty()) world = std::string(gothic.defaultWorld());
-	auto session = std::make_unique<GameSession>(world);
-	auto* w = session->world();
-	auto* pl = session->player();
+	auto* session = runtime.session();
+	auto* w = runtime.world();
+	auto* pl = runtime.player();
 	std::printf("world=%s npcs=%u hero=%s\n", w ? std::string(w->name()).c_str() : "(null)",
 	            w ? w->npcCount() : 0u, pl ? "yes" : "no");
 
-	if (outPath && *outPath && session->view() != nullptr) {
-		Renderer renderer;
-		constexpr int W = 400, H = 240;
-		session->camera().setViewport(W, H);
-		Tempest::Attachment result = device.attachment(Tempest::TextureFormat::RGBA8, W, H, false);
-		Tempest::CommandBuffer cb = device.commandBuffer();
-		{
-			auto enc = cb.startEncoding(device);
-			renderer.draw(result, enc, 0, *session->view(), session->camera(), session->time(), session->tickCount());
-			enc.setDebugMarker("openGothic-frame");
+	// Optional multi-frame host smoke test (the 3DS main drives the same
+	// tick/render loop continuously). A single frame keeps the old static
+	// harness output bit-for-bit.
+	int frames = 1;
+	for (int i = 1; i + 1 < argc; ++i)
+		if (std::strcmp(argv[i], "--frames") == 0) frames = std::atoi(argv[i + 1]);
+	for (int i = 1; i < frames; ++i) runtime.tick(33, PortEngine::OpenGothicInput {});
+
+	if (outPath && *outPath && session != nullptr && session->view() != nullptr) {
+		if (!runtime.render(0)) {
+			std::fprintf(stderr, "error: OpenGothic renderer produced no frame\n");
+			return 3;
 		}
-		Tempest::Pixmap frame = device.readPixels(result);
+		Tempest::Pixmap frame = device.readPixels(*runtime.target());
 		unsigned nonBlack = 0, distinctBuckets = 0;
 		unsigned buckets[256] = {};
 		if (const auto* px = static_cast<const uint8_t*>(frame.data())) {
@@ -170,9 +173,11 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 		            (unsigned long long)rs.fullscreenPasses);
 		if (rs.visibleClusters == 0 || rs.sceneTriangles == 0 || nonBlack == 0 || distinctBuckets < 8) {
 			std::fprintf(stderr, "error: OpenGothic renderer produced no rasterized geometry\n");
+			runtime.stop();
 			return 3;
 		}
 	}
+	runtime.stop();
 	return 0;
 }
 
@@ -243,6 +248,10 @@ int main(int argc, const char** argv) {
 		}
 		childArgs.push_back("--out");
 		childArgs.push_back(outPath);
+		if (frames > 1) {
+			childArgs.push_back("--frames");
+			childArgs.push_back(std::to_string(frames));
+		}
 		childArgs.push_back("--vfs-pak");
 		childArgs.push_back(ogPak ? ogPak : "");
 		int code = 1;

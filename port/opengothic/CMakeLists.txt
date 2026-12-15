@@ -115,6 +115,7 @@ add_library(g3og_port OBJECT
     src/pak_vfs.cpp
     src/baked_world.cpp
     src/baked_model.cpp
+    src/og_runtime.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(g3og_port PUBLIC

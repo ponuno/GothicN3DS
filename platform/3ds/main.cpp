@@ -75,6 +75,10 @@
 #include <math.h>
 #include "sys.h"
 #include "trace.h"
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+#include "og_runtime.h"
+#include "port_engine.h"
+#endif
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -454,7 +458,97 @@ static void waitForStart() {
 	}
 }
 
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+// OpenGothic-driven console entry: unmodified Gothic/Resources/GameSession/
+// Renderer from g3og, with the port's PICA backend (gfx_c3d) behind the
+// Tempest adapter. data.pak supplies the materialized VFS root (packed
+// alongside the baked G3 assets) or a temporary tree is extracted to the SD.
+static int runOpenGothic3ds() {
+	osSetSpeedupEnable(true);
+	gfxInitDefault();
+	gfxSet3D(false);
+	consoleInit(GFX_BOTTOM, nullptr);
+	printf("Gothic 3DS - OpenGothic runtime\n");
+
+	g3::Audio3ds audio;
+	audio.open();
+	PortEngine::setAudioOut(&audio);
+	if (!g3::gfx::init()) {
+		printf("gfx init failed\n");
+		audio.close();
+		osSetSpeedupEnable(false);
+		gfxExit();
+		return 1;
+	}
+
+	PortEngine::OpenGothicConfig cfg;
+	cfg.pakPath = kPakPath;
+	cfg.tempParent = "sdmc:/3ds/gothic3ds";
+	cfg.width = g3::gfx::SCREEN_W;
+	cfg.height = g3::gfx::SCREEN_H;
+	cfg.forceG1 = true;
+	PortEngine::OpenGothicRuntime runtime;
+	std::string error;
+	if (!runtime.start(cfg, &error)) {
+		printf("%s\nexpected at %s\n\nPress START to exit.\n", error.c_str(), kPakPath);
+		waitForStart();
+		audio.close();
+		g3::gfx::shutdown();
+		osSetSpeedupEnable(false);
+		gfxExit();
+		return 1;
+	}
+	printf("world: %s\n", runtime.world() ? std::string(runtime.world()->name()).c_str() : "(loading)");
+	printf("RUNNING OpenGothic (tick/render loop)\n");
+
+	const float dead = 18.0f;
+	auto axis = [dead](int v) {
+		float f = float(v);
+		if (f > -dead && f < dead) return 0.0f;
+		f = (f > 0 ? f - dead : f + dead) / (140.0f - dead);
+		return clamp(f, -1.0f, 1.0f);
+	};
+	uint64_t last = g3::sys::timeMs();
+	uint8_t frameId = 0;
+	while (aptMainLoop()) {
+		hidScanInput();
+		const u32 held = hidKeysHeld();
+		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) break;
+
+		const uint64_t now = g3::sys::timeMs();
+		uint64_t dt = now >= last ? now - last : 0;
+		last = now;
+		if (dt == 0) dt = 1000 / 60;
+
+		circlePosition pad {}, cpad {};
+		hidCircleRead(&pad);
+		hidCstickRead(&cpad);
+		PortEngine::OpenGothicInput in;
+		in.lookX = axis(cpad.dx != 0 ? cpad.dx : pad.dx);
+		in.lookY = axis(cpad.dy != 0 ? cpad.dy : pad.dy);
+		if (held & KEY_DUP) in.moveY = 1.0f;
+		if (held & KEY_DDOWN) in.moveY = -1.0f;
+		if (held & KEY_DRIGHT) in.moveX = 1.0f;
+		if (held & KEY_DLEFT) in.moveX = -1.0f;
+
+		runtime.tick(uint32_t(dt > 50 ? 50 : dt), in);
+		if (!runtime.render(frameId)) break;
+		++frameId;
+	}
+
+	runtime.stop();
+	audio.close();
+	g3::gfx::shutdown();
+	osSetSpeedupEnable(false);
+	gfxExit();
+	return 0;
+}
+#endif
+
 int main(int, char**) {
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+	return runOpenGothic3ds();
+#else
 	// New 3DS: 804 MHz + L2 cache. Without this the app runs at Old 3DS speed.
 	osSetSpeedupEnable(true);
 
@@ -1606,4 +1700,5 @@ int main(int, char**) {
 	exitStep("exit 4/4: done");
 	gfxExit();
 	return 0;
+#endif
 }

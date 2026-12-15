@@ -453,9 +453,16 @@ bool materializeBakedTextures(const char* pakPath, const std::string& destDir,
 	return true;
 }
 
-std::string makeUniqueTempDir(const char* tag) {
+std::string makeUniqueTempDir(const char* tag, const char* parent) {
 	std::error_code ec;
-	fs::path base = fs::temp_directory_path(ec);
+	fs::path base;
+	if (parent != nullptr && *parent) {
+		base = fs::path(parent);
+		fs::create_directories(base, ec);
+		ec.clear();
+	} else {
+		base = fs::temp_directory_path(ec);
+	}
 	if (ec || base.empty()) base = fs::path(".");
 	const auto ticks = std::chrono::high_resolution_clock::now().time_since_epoch().count();
 	const uint64_t salt = uint64_t(reinterpret_cast<uintptr_t>(&base)) ^ uint64_t(ticks);

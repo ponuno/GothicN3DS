@@ -50,6 +50,16 @@
   `raster=soft clusters=19474/25916 draws=1531 instances=41843 tris=1395095 ...
   rasterised=336351 pixelsWritten=148477 fullscreen=1`; PNG `build-og/og_world.png`
   содержит настоящий кадр мира (герой, NPC, рельеф, скалы, лес, небо).
+- `src/og_runtime.{h,cpp}` — общий цикл `OpenGothicRuntime` для host-харнесса и
+  консольного входа: материалзация `data.pak` в VFS-корень (на 3DS с родителем
+  `sdmc:/3ds/gothic3ds`), `CommandLine`/`Resources`/`Shaders`/`Gothic`/`GameMusic`/
+  `GameSession`/`Renderer`, `tick(dt, input)` (`Gothic::tick`, `updateAnimation`,
+  камера, `frameBegin`/`frameEnd` вокруг кадра) и `render(frameId)`. `g3ds-og-host`
+  переведён на этот цикл; `--frames 3` на `combined_synth_noscript.pak` даёт
+  `world=world.zen npcs=1 hero=yes`, `nonblack=96000 distinctColors=26`. В
+  `platform/3ds/main.cpp` добавлен `runOpenGothic3ds()` под
+  `G3DS_OPENGOTHIC_RUNTIME` (PICA + OpenDSP + `aptMainLoop`/ввод 3DS); правила
+  Makefile для сборки `g3og` под devkitARM ещё впереди.
 - `src/pak_vfs.cpp` + `src/baked_world.cpp` + `tools/pak_pack.cpp` (`g3ds-og-pack`):
   мост `data.pak` -> OpenGothic `Resources`/`World`. Записи `vfs/...` из G3PK
   материализуются во временное дерево, которое монтируется штатным `zenkit::Vfs`
@@ -129,8 +139,9 @@
   `ModelAnimation`/`ModelMesh`/`MorphMesh` и OpenGothic `Resources`/`Skeleton`/
   `Animation`/`Pose`/`ProtoMesh`.
 
-Дальше (M1+): встроить OpenGothic-цикл в `platform/3ds/main.cpp` (сборка `g3og` под
-devkitARM ещё впереди), добавить тени/прозрачность/освещение OpenGothic в адаптер, затем
+Дальше (M1+): добавить в Makefile сборку `g3og`/`port/opengothic` под devkitARM
+(C++20, исключения/RTTI, ZenKit/Bullet) и включить `G3DS_OPENGOTHIC_RUNTIME` в
+`platform/3ds/main.cpp`, добавить тени/прозрачность/освещение OpenGothic в адаптер, затем
 перебейкать старый `data.pak` текущим `g3ds-bake` (имена символов в G3SC, `MODELF_NAMES`,
 `meta/looknames`/`heronames`/`formnames`, имена объектов мира) и перейти к сверке логики
 NPC/диалогов/боя.

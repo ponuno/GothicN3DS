@@ -1,4 +1,5 @@
 /build*/
+/build-og*/
 /out/
 *.pak
 *.3dsx

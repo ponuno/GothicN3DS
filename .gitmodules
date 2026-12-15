@@ -1,0 +1,3 @@
+[submodule "third_party/OpenGothic"]
+	path = third_party/OpenGothic
+	url = https://github.com/Try/OpenGothic.git

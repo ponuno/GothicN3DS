@@ -11,6 +11,14 @@
 ZenKit (MIT) в репозиторий не входит: CMake скачивает закреплённую ревизию при настройке сборки.
 На консоль он не попадает, им пользуется только конвертер.
 
+## OpenGothic (новая логика игры)
+
+`third_party/OpenGothic/` — git submodule с [Try/OpenGothic](https://github.com/Try/OpenGothic)
+(лицензия MIT, Copyright (c) 2019 Try; текст в `third_party/OpenGothic/LICENSE`). Каталог
+используется как read-only upstream: локальные адаптеры и замены лежат в `port/`, обновление
+и проверка пересечений — `scripts/opengothic_update.sh`, описание архитектуры —
+`docs/OPENGOTHIC_PORT.md`.
+
 ## Сторонние изображения
 
 `scripts/ui_icons/` — иконки кнопок нижнего экрана (swap-bag, book-cover, breastplate)

@@ -52,6 +52,7 @@ struct SrcClip {
 	// ClipFight), in frames of this clip.
 	std::vector<int> hits, hitEnds, windows, parry;
 	int fightModeFrame = -1;
+	int fightModeValue = -1; // MdsFightMode at fightModeFrame, -1 if not known
 	// The model script's sound tags (*eventSFX, *eventSFXGrnd), in frames of this clip.
 	struct Sfx {
 		int frame = 0;
@@ -74,6 +75,9 @@ struct SrcAniBlend {
 
 struct SrcModel {
 	std::string name; // asset name: stored as "model/<name>"
+	// fix233: original OpenGothic visual names (lower-case stems without an
+	// extension) for models baked whole: the hero, creature forms, and pieces.
+	std::string scriptName, bodyName, headName, armorName;
 	std::vector<SrcNode> nodes;
 	std::vector<SrcModelPart> parts;
 	std::vector<SrcClip> clips;

@@ -50,6 +50,19 @@ std::string upper(std::string s) {
 	return s;
 }
 
+// fix233: NUL-separated string pool for the character-name sidecars; offset 0
+// is the empty string.
+struct NamePool {
+	std::vector<u8> bytes {0};
+	u32 add(const std::string& s) {
+		if (s.empty()) return 0;
+		const u32 at = u32(bytes.size());
+		bytes.insert(bytes.end(), s.begin(), s.end());
+		bytes.push_back(0);
+		return at;
+	}
+};
+
 bool findPoint(void* user, const char* name, float pos[3], float& yaw) {
 	const SrcScene& scene = *static_cast<const SrcScene*>(user);
 	const auto it = scene.points.find(upper(name));
@@ -1126,6 +1139,11 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	std::map<u32, size_t> meshSize;      // mesh entry -> bytes
 	size_t meshModels = 0;               // models that use a shared mesh
 	std::vector<LookEntry> entries;
+	struct LookNamesRaw {
+		u32 key;
+		std::string script, body, head, armor;
+	};
+	std::vector<LookNamesRaw> lookNameRows;
 	size_t heroBodies = 0, heroHeads = 0; // fix202: of `bodies` / `heads`, the player's armour looks'
 	size_t bodies = 0, heads = 0, triangles = 0, fullBodyTriangles = 0, textures = 0, clipCount = 0;
 	std::set<std::string> missingTextures;
@@ -1272,6 +1290,7 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 			heroHeads += heads - headsBefore;
 		}
 		entries.push_back(LookEntry {key, rig.hash, body, head, low});
+		lookNameRows.push_back(LookNamesRaw {key, l.script, l.body, l.head, l.armor});
 	}
 
 	std::sort(entries.begin(), entries.end(), [](const LookEntry& a, const LookEntry& b) { return a.key < b.key; });
@@ -1280,6 +1299,20 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	std::memcpy(blob.data(), &lh, sizeof(lh));
 	if (!entries.empty()) std::memcpy(blob.data() + sizeof(lh), entries.data(), entries.size() * sizeof(LookEntry));
 	pak.add("meta/looks", ASSET_META, blob);
+	if (!entries.empty()) {
+		std::sort(lookNameRows.begin(), lookNameRows.end(), [](const LookNamesRaw& a, const LookNamesRaw& b) { return a.key < b.key; });
+		NamePool pool;
+		std::vector<LookNameEntry> rows;
+		rows.reserve(lookNameRows.size());
+		for (const LookNamesRaw& r : lookNameRows)
+			rows.push_back(LookNameEntry {r.key, pool.add(r.script), pool.add(r.body), pool.add(r.head), pool.add(r.armor)});
+		std::vector<u8> names(sizeof(LookNamesHeader) + rows.size() * sizeof(LookNameEntry));
+		const LookNamesHeader nh {LOOKNAMES_MAGIC, LOOKNAMES_VERSION, u32(rows.size()), u32(pool.bytes.size())};
+		std::memcpy(names.data(), &nh, sizeof(nh));
+		std::memcpy(names.data() + sizeof(nh), rows.data(), rows.size() * sizeof(LookNameEntry));
+		names.insert(names.end(), pool.bytes.begin(), pool.bytes.end());
+		pak.add("meta/looknames", ASSET_META, names);
+	}
 
 	// The meshes most of the people wear (fix88): the engine reads them when a world is entered and keeps them, so that
 	// whoever comes into range wears a mesh that is already in memory. By the characters that wear them, most first, as
@@ -1398,6 +1431,11 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 		std::string list, failed;
 		size_t forms = 0, formClips = 0;
 		std::vector<FormEntry> formEntries;
+		struct FormNamesRaw {
+			u32 instance, model;
+			std::string script, body, head, armor;
+		};
+		std::vector<FormNamesRaw> formNameRows;
 		const u64 formBytes = pak.rawBytes(ASSET_MODEL) + pak.rawBytes(ASSET_CLIP) + pak.rawBytes(ASSET_TEXTURE);
 		for (u32 sym : formSyms) {
 			const GameNpc* who = nullptr;
@@ -1406,14 +1444,18 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 			const std::string name = script.symbols[sym].name;
 			if (!who) continue; // (a number that is no character: Npc_SetActiveSpellInfo is given other things too)
 			const GameLook& gl = who->look;
-			const std::string mesh = gl.armor ? game.text(gl.armor) : game.text(gl.body);
+			const std::string glScript = game.text(gl.script);
+			const std::string glBody = game.text(gl.body);
+			const std::string glHead = game.text(gl.head);
+			const std::string glArmor = game.text(gl.armor);
+			const std::string mesh = gl.armor ? glArmor : glBody;
 			if (!gl.script || mesh.empty()) {
 				failed += (failed.empty() ? "" : ", ") + name + " (no look)";
 				continue;
 			}
 			SrcModel m;
 			try {
-				if (!scripts.looks.form(game.text(gl.script), mesh, gl.bodyTex, gl.skin, m)) {
+				if (!scripts.looks.form(glScript, mesh, gl.bodyTex, gl.skin, m)) {
 					failed += (failed.empty() ? "" : ", ") + name + " (" + (m.notes.empty() ? std::string("not found") : m.notes.back()) + ")";
 					continue;
 				}
@@ -1423,7 +1465,9 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 				BakeOptions formOpt = opt; // (as the hero is baked: a mesh of its own, not a shared one)
 				formOpt.quiet = true;
 				const ModelBakeResult mr = bakeModel(m, formOpt, pak);
-				formEntries.push_back(FormEntry {hashName(name.c_str()), hashName(("model/" + m.name).c_str())});
+				const u32 instanceHash = hashName(name.c_str()), modelHash = hashName(("model/" + m.name).c_str());
+				formEntries.push_back(FormEntry {instanceHash, modelHash});
+				formNameRows.push_back(FormNamesRaw {instanceHash, modelHash, glScript, glBody, glHead, glArmor});
 				++forms;
 				formClips += mr.clips;
 				list += format("%s%s %zu", list.empty() ? "" : ", ", name.c_str(), mr.clips);
@@ -1437,6 +1481,18 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 			std::memcpy(blob.data(), &fh, sizeof(fh));
 			std::memcpy(blob.data() + sizeof(fh), formEntries.data(), formEntries.size() * sizeof(FormEntry));
 			pak.add("meta/forms", ASSET_META, blob);
+			NamePool pool;
+			std::vector<FormNameEntry> rows;
+			rows.reserve(formNameRows.size());
+			for (const FormNamesRaw& r : formNameRows)
+				rows.push_back(FormNameEntry {r.instance, r.model, pool.add(r.script), pool.add(r.body), pool.add(r.head),
+				                              pool.add(r.armor)});
+			std::vector<u8> names(sizeof(FormNamesHeader) + rows.size() * sizeof(FormNameEntry));
+			const FormNamesHeader nh {FORMNAMES_MAGIC, FORMNAMES_VERSION, u32(rows.size()), u32(pool.bytes.size())};
+			std::memcpy(names.data(), &nh, sizeof(nh));
+			std::memcpy(names.data() + sizeof(nh), rows.data(), rows.size() * sizeof(FormNameEntry));
+			names.insert(names.end(), pool.bytes.begin(), pool.bytes.end());
+			pak.add("meta/formnames", ASSET_META, names);
 		}
 		const u64 after = pak.rawBytes(ASSET_MODEL) + pak.rawBytes(ASSET_CLIP) + pak.rawBytes(ASSET_TEXTURE);
 		line(format("transformations: %zu creatures baked whole for the player (%zu animations, %.2f MB): ", forms, formClips,

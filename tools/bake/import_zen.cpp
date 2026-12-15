@@ -3045,6 +3045,10 @@ bool isHeroTransition(const std::string& name) {
 bool importZenActor(std::shared_ptr<const ZenGame> game, const ZenActorOptions& opt, SrcModel& model) {
 	model = SrcModel {};
 	model.name = opt.name;
+	model.scriptName = lower(stripExtension(opt.script));
+	model.bodyName = lower(stripExtension(opt.body));
+	model.headName = lower(stripExtension(opt.head));
+	model.armorName.clear();
 	model.loadTexture = textureLoader(game);
 	const zenkit::Vfs& vfs = game->vfs;
 	const std::string scriptBase = stripExtension(upper(opt.script));
@@ -3362,7 +3366,7 @@ bool importZenActor(std::shared_ptr<const ZenGame> game, const ZenActorOptions& 
 		zenkit::ModelAnimation ani;
 		// The event tags of a fight (ClipFight), in frames of the clip.
 		std::vector<int> hits, hitEnds, windows, parry;
-		int fightMode = -1;
+		int fightMode = -1, fightModeValue = -1;
 		int mdsFirst = -1, mdsLast = -1; // the frames of the file the animation is cut from
 		std::vector<SrcClip::Sfx> sfx; // the sound tags (*eventSFX, *eventSFXGrnd)
 	};
@@ -3462,7 +3466,10 @@ bool importZenActor(std::shared_ptr<const ZenGame> game, const ZenActorOptions& 
 					for (int f : ev.frames) lc.parry.push_back(relFrame(f));
 					break;
 				case zenkit::MdsEventType::SET_FIGHT_MODE:
-					if (lc.fightMode < 0) lc.fightMode = ownFrame(ev.frame);
+					if (lc.fightMode < 0) {
+						lc.fightMode = ownFrame(ev.frame);
+						lc.fightModeValue = int(ev.fight_mode);
+					}
 					break;
 				case zenkit::MdsEventType::ITEM_CREATE:
 				case zenkit::MdsEventType::ITEM_INSERT:
@@ -3620,6 +3627,7 @@ bool importZenActor(std::shared_ptr<const ZenGame> game, const ZenActorOptions& 
 		clip.windows = lc.windows;
 		clip.parry = lc.parry;
 		clip.fightModeFrame = lc.fightMode;
+		clip.fightModeValue = lc.fightModeValue;
 		clip.sfx = lc.sfx;
 		for (uint32_t idx : lc.ani.node_indices) clip.nodes.push_back(int(idx));
 		const uint32_t frames = lc.ani.frame_count, tracks = lc.ani.node_count;

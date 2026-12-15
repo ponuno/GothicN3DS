@@ -1880,6 +1880,26 @@ BakeResult bakeWorlds(std::vector<BakeWorld>& worlds, const std::vector<SrcModel
 	if (heroBaked) {
 		const std::string hero = lower(models[0].name);
 		pak.add("meta/hero", ASSET_META, std::vector<u8>(hero.begin(), hero.end()));
+		std::vector<u8> pool(1, 0);
+		const auto addName = [&](const std::string& s) -> u32 {
+			if (s.empty()) return 0;
+			const u32 at = u32(pool.size());
+			pool.insert(pool.end(), s.begin(), s.end());
+			pool.push_back(0);
+			return at;
+		};
+		HeroNamesHeader nh {};
+		nh.magic = HERONAMES_MAGIC;
+		nh.version = HERONAMES_VERSION;
+		nh.script = addName(lower(models[0].scriptName));
+		nh.body = addName(lower(models[0].bodyName));
+		nh.head = addName(lower(models[0].headName));
+		nh.armor = addName(lower(models[0].armorName));
+		nh.stringBytes = u32(pool.size());
+		std::vector<u8> names(sizeof(nh));
+		std::memcpy(names.data(), &nh, sizeof(nh));
+		names.insert(names.end(), pool.begin(), pool.end());
+		pak.add("meta/heronames", ASSET_META, names);
 	}
 
 	lap("hero");

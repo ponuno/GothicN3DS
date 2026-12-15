@@ -8,6 +8,36 @@
 
 namespace g3 {
 
+namespace {
+
+bool modelNamesValid(const u8* blob, size_t size, const ModelHeader& h) {
+	const size_t base = modelBlobSize(h);
+	const size_t at = (base + 3u) & ~size_t(3);
+	if (base > size || at > size || at - base >= 4u || size - at < sizeof(ModelNamesHeader)) return false;
+	ModelNamesHeader nh {};
+	memcpy(&nh, blob + at, sizeof(nh));
+	if (nh.magic != MODEL_NAMES_MAGIC || nh.version != MODEL_NAMES_VERSION || nh.nodeCount != h.nodeCount ||
+	    nh.clipCount != h.clipCount || nh.blendCount != h.blendCount || nh.stringBytes == 0)
+		return false;
+	const size_t words = size_t(nh.nodeCount) + nh.clipCount + 2u * size_t(nh.blendCount);
+	if (words > (1u << 20)) return false;
+	const size_t end = at + sizeof(nh) + words * 4u + nh.stringBytes;
+	if (end != size) return false;
+	const u8* pool = blob + at + sizeof(nh) + words * 4u;
+	if (pool[0] != 0) return false;
+	for (size_t i = 0; i < words; ++i) {
+		u32 off = 0;
+		memcpy(&off, blob + at + sizeof(nh) + i * 4u, sizeof(off));
+		if (off >= nh.stringBytes) return false;
+		size_t p = off;
+		while (p < nh.stringBytes && pool[p] != 0) ++p;
+		if (p >= nh.stringBytes) return false;
+	}
+	return true;
+}
+
+} // namespace
+
 // ---- Clip ----
 
 bool Clip::load(Pak& pak, u32 entryHash, u32 nodeCount) {
@@ -431,9 +461,14 @@ bool Model::loadEntry(Pak& pak, u32 entryHash, TexturePool* pool, bool lazyClips
 	if (!blob) return false;
 
 	memcpy(&_h, blob, sizeof(_h));
+	const u64 baseSize = _h.magic == MODEL_MAGIC && _h.version == MODEL_VERSION ? modelBlobSize(_h) : 0u;
+	const bool hasNames = (_h.flags & MODELF_NAMES) != 0;
+	const bool sizeOk = baseSize == 0 ? false
+	                                  : hasNames ? (e->size >= baseSize && modelNamesValid(blob, e->size, _h))
+	                                             : e->size == baseSize;
 	bool ok = _h.magic == MODEL_MAGIC && _h.version == MODEL_VERSION && _h.nodeCount > 0 &&
 	          _h.nodeCount <= MODEL_MAX_NODES && _h.vertexCount <= 65535 && _h.indexCount % 3 == 0 &&
-	          _h.blendCount <= 4096 && e->size == modelBlobSize(_h) &&
+	          _h.blendCount <= 4096 && sizeOk &&
 	          // Without a mesh there are no parts either, but then there are clips.
 	          (_h.vertexCount > 0 ? _h.indexCount > 0 : (_h.partCount == 0 && _h.indexCount == 0 && _h.clipCount > 0)) &&
 	          // (a shared mesh needs its entry named, and the model has no mesh of its own)

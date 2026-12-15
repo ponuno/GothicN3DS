@@ -46,6 +46,10 @@ constexpr u32 MODEL_MAGIC = fourcc('G', '3', 'M', 'D');
 constexpr u32 CLIP_MAGIC = fourcc('G', '3', 'A', 'N');
 constexpr u32 MODEL_VERSION = 2;
 constexpr u16 MODELF_SHARED_MESH = 1; // ModelHeader::flags: the mesh is the entry ModelHeader::reserved names
+// fix233: the model blob carries a trailing ModelNames block with the original
+// node, clip and blend names.  The block follows the classic tables (padded to
+// 4 bytes); archives baked before it simply have no flag and no block.
+constexpr u16 MODELF_NAMES = 1 << 1;
 constexpr u32 MESH_MAGIC = fourcc('G', '3', 'M', 'S');
 constexpr u32 MESH_VERSION = 1;
 // "meta/hotmeshes" (ASSET_META): the meshes most inhabitants wear, most worn first; the engine keeps them in memory.
@@ -183,7 +187,7 @@ struct ClipFight {
 	u16 window[CLIP_FIGHT_BLOWS * 2];
 	u16 parry[2];
 	u16 fightMode;
-	u16 reserved;
+	u16 reserved; // MdsFightMode of fightMode (0..6), 0xFFFF when the archive did not keep it
 	u32 reserved2;
 };
 static_assert(sizeof(ClipFight) == 64, "ClipFight layout");
@@ -235,6 +239,28 @@ inline u32 modelBlobSize(const ModelHeader& h) {
 	return u32(sizeof(ModelHeader)) + h.nodeCount * u32(sizeof(ModelNode)) + h.partCount * u32(sizeof(ModelPart)) +
 	       h.clipCount * u32(sizeof(ModelClipRef)) + h.blendCount * u32(sizeof(ModelBlend)) +
 	       ((h.flags & MODELF_SHARED_MESH) ? 0u : h.vertexCount * 16u + ((h.indexCount * 2u + 3u) & ~3u));
+}
+
+// The optional name table at the end of a G3MD blob (MODELF_NAMES):
+//   ModelNamesHeader | u32 node[c] | u32 clip[c] | u32 blend[c] | u32 blendNext[c] | char strings[bytes]
+// Every offset points into `strings`; offset 0 is always the empty string.
+constexpr u32 MODEL_NAMES_MAGIC = fourcc('G', '3', 'N', 'M');
+constexpr u16 MODEL_NAMES_VERSION = 1;
+struct ModelNamesHeader {
+	u32 magic;
+	u16 version;
+	u16 nodeCount;
+	u16 clipCount;
+	u16 blendCount;
+	u32 stringBytes;
+	u32 reserved;
+};
+static_assert(sizeof(ModelNamesHeader) == 20, "ModelNamesHeader layout");
+
+inline u32 modelNamesOffset(const ModelHeader& h) { return (modelBlobSize(h) + 3u) & ~3u; }
+inline u32 modelNamesTableWords(const ModelNamesHeader& h) { return h.nodeCount + h.clipCount + 2u * h.blendCount; }
+inline u32 modelNamesBlobSize(const ModelNamesHeader& h) {
+	return u32(sizeof(ModelNamesHeader)) + modelNamesTableWords(h) * 4u + h.stringBytes;
 }
 
 // "meta/camera": the game's own camera set-ups (its CAMERA.DAT), baked so the

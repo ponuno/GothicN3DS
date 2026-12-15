@@ -267,4 +267,74 @@ struct FormEntry {
 };
 static_assert(sizeof(FormEntry) == 8, "FormEntry layout");
 
+// fix233: the original visual names the OpenGothic port needs to put baked
+// models back under the names its scripts request.  They live in sidecar
+// assets beside the old-runtime tables, so archives without them (including
+// every archive baked before this change) stay readable by the old runtime.
+//
+// "meta/looknames" (one entry per "meta/looks" entry, same key):
+//   LookNamesHeader | LookNameEntry[count] | char strings[stringBytes]
+// Offsets are into `strings`; offset 0 is always the empty string.
+constexpr u32 LOOKNAMES_MAGIC = fourcc('G', '3', 'L', 'N');
+constexpr u32 LOOKNAMES_VERSION = 1;
+
+struct LookNamesHeader {
+	u32 magic;
+	u32 version;
+	u32 count;
+	u32 stringBytes;
+};
+static_assert(sizeof(LookNamesHeader) == 16, "LookNamesHeader layout");
+
+struct LookNameEntry {
+	u32 key;    // LookEntry::key
+	u32 script; // model script stem without extension, lower case ("humans")
+	u32 body;   // body mesh stem ("hum_body_naked0")
+	u32 head;   // head mesh stem ("hum_head_pony"), 0/empty for none
+	u32 armor;  // armour mesh stem worn instead of the bare body, 0/empty for none
+};
+static_assert(sizeof(LookNameEntry) == 20, "LookNameEntry layout");
+
+// "meta/heronames": the player's character names ("meta/hero" still holds the
+// lower-case baked model name for the old runtime).
+//   HeroNamesHeader | char strings[stringBytes]
+constexpr u32 HERONAMES_MAGIC = fourcc('G', '3', 'H', 'N');
+constexpr u32 HERONAMES_VERSION = 1;
+
+struct HeroNamesHeader {
+	u32 magic;
+	u32 version;
+	u32 script; // offsets into the string pool below
+	u32 body;
+	u32 head;
+	u32 armor;
+	u32 stringBytes;
+	u32 reserved;
+};
+static_assert(sizeof(HeroNamesHeader) == 32, "HeroNamesHeader layout");
+
+// "meta/formnames": original names of each creature of "meta/forms" (aligned
+// by instance/model).
+//   FormNamesHeader | FormNameEntry[count] | char strings[stringBytes]
+constexpr u32 FORMNAMES_MAGIC = fourcc('G', '3', 'F', 'N');
+constexpr u32 FORMNAMES_VERSION = 1;
+
+struct FormNamesHeader {
+	u32 magic;
+	u32 version;
+	u32 count;
+	u32 stringBytes;
+};
+static_assert(sizeof(FormNamesHeader) == 16, "FormNamesHeader layout");
+
+struct FormNameEntry {
+	u32 instance; // FormEntry::instance
+	u32 model;    // FormEntry::model
+	u32 script;   // model script stem
+	u32 body;     // body mesh stem
+	u32 head;     // head mesh stem, empty for creatures
+	u32 armor;    // armour mesh stem, empty for none
+};
+static_assert(sizeof(FormNameEntry) == 24, "FormNameEntry layout");
+
 } // namespace g3

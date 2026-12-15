@@ -4,7 +4,12 @@
 #include "pak_vfs.h"
 #include "commandline.h"
 #include "graphics/mesh/protomesh.h"
+#include "graphics/mesh/skeleton.h"
+#include "graphics/mesh/animation.h"
+#include "graphics/mesh/pose.h"
+#include "graphics/mesh/animationsolver.h"
 #include "graphics/shaders.h"
+#include "gothic.h"
 #include "resources.h"
 #include "audio_host.h"
 #include "daedalus.h"
@@ -12,6 +17,7 @@
 #include "og_script.h"
 #include "g3ds/base.h"
 #include "g3ds/game.h"
+#include "g3ds/math.h"
 #include "g3ds/model.h"
 #include "g3ds/pak.h"
 #include "g3ds/tex.h"
@@ -33,7 +39,13 @@
 #include <Tempest/ZBuffer>
 
 #include <zenkit/DaedalusVm.hh>
+#include <zenkit/ModelAnimation.hh>
+#include <zenkit/ModelHierarchy.hh>
+#include <zenkit/ModelMesh.hh>
+#include <zenkit/ModelScript.hh>
+#include <zenkit/MorphMesh.hh>
 #include <zenkit/MultiResolutionMesh.hh>
+#include <zenkit/SoftSkinMesh.hh>
 #include <zenkit/Stream.hh>
 #include <zenkit/World.hh>
 #include <zenkit/vobs/Misc.hh>
@@ -42,6 +54,7 @@
 #include <zenkit/vobs/VirtualObject.hh>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -112,6 +125,192 @@ static bool writeSingleEntryPak(const std::string& path, const std::string& entr
                                 const std::vector<uint8_t>& payload) {
 	return writePak(path, {TestPakItem {entryName, assetType, payload}});
 }
+
+template <class T> static void putPod(std::vector<uint8_t>& b, const T& v) {
+	const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+	b.insert(b.end(), p, p + sizeof(T));
+}
+
+static void pad4(std::vector<uint8_t>& b) {
+	while (b.size() & 3u) b.push_back(0);
+}
+
+static std::vector<uint8_t> readAllFile(const std::filesystem::path& p) {
+	std::ifstream in(p, std::ios::binary);
+	return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+static void appendModelNameTable(std::vector<uint8_t>& blob, const std::vector<std::string>& nodes,
+                                 const std::vector<std::string>& clips,
+                                 const std::vector<std::pair<std::string, std::string>>& blends) {
+	pad4(blob);
+	std::vector<uint8_t> pool(1, 0);
+	auto add = [&](const std::string& s) -> uint32_t {
+		if (s.empty()) return 0;
+		const uint32_t at = uint32_t(pool.size());
+		pool.insert(pool.end(), s.begin(), s.end());
+		pool.push_back(0);
+		return at;
+	};
+	std::vector<uint32_t> offs;
+	for (const auto& s : nodes) offs.push_back(add(s));
+	for (const auto& s : clips) offs.push_back(add(s));
+	for (const auto& b : blends) {
+		offs.push_back(add(b.first));
+		offs.push_back(add(b.second));
+	}
+	g3::ModelNamesHeader nh {};
+	nh.magic = g3::MODEL_NAMES_MAGIC;
+	nh.version = g3::MODEL_NAMES_VERSION;
+	nh.nodeCount = uint16_t(nodes.size());
+	nh.clipCount = uint16_t(clips.size());
+	nh.blendCount = uint16_t(blends.size());
+	nh.stringBytes = uint32_t(pool.size());
+	putPod(blob, nh);
+	for (uint32_t o : offs) putPod(blob, o);
+	blob.insert(blob.end(), pool.begin(), pool.end());
+}
+
+static std::vector<uint8_t> makeModelBlob(const g3::ModelHeader& mh, const std::vector<g3::ModelNode>& nodes,
+                                          const std::vector<g3::ModelPart>& parts,
+                                          const std::vector<g3::ModelClipRef>& clips, const std::vector<g3::ModelBlend>& blends,
+                                          const std::vector<g3::WorldVertex>& verts, const std::vector<uint16_t>& indices,
+                                          const std::vector<std::string>& nodeNames, const std::vector<std::string>& clipNames,
+                                          const std::vector<std::pair<std::string, std::string>>& blendNames) {
+	std::vector<uint8_t> blob;
+	putPod(blob, mh);
+	for (const auto& n : nodes) putPod(blob, n);
+	for (const auto& p : parts) putPod(blob, p);
+	for (const auto& c : clips) putPod(blob, c);
+	for (const auto& b : blends) putPod(blob, b);
+	if (!(mh.flags & g3::MODELF_SHARED_MESH)) {
+		for (const auto& v : verts) putPod(blob, v);
+		for (uint16_t i : indices) putPod(blob, i);
+		pad4(blob);
+	}
+	if (mh.flags & g3::MODELF_NAMES) appendModelNameTable(blob, nodeNames, clipNames, blendNames);
+	return blob;
+}
+
+static g3::Quat synthRestRot(int i) {
+	if (i == 0) return g3::quatFromYaw(0.6f);
+	if (i == 1) return g3::quatFromYaw(0.25f);
+	if (i == 2) return g3::quatFromYaw(-0.15f);
+	return g3::quatIdentity();
+}
+
+static const char* const kSynthNodes[4] = {"BIP01", "BIP01 SPINE", "BIP01 HEAD", "BIP01 L FOOT"};
+
+static std::vector<g3::ModelNode> makeSynthNodes(std::vector<g3::Mat34>* outWorld = nullptr) {
+	const int parent[4] = {-1, 0, 1, 0};
+	const float pos[4][3] = {{0, 90, 0}, {12, 0, 0}, {0, 18, 0}, {0, -80, 10}};
+	std::vector<g3::ModelNode> nodes(4);
+	std::vector<g3::Mat34> world(4);
+	for (int i = 0; i < 4; ++i) {
+		const g3::Quat q = g3::quatNormalize(synthRestRot(i));
+		const g3::Mat34 local = g3::mat34From(q, {pos[i][0], pos[i][1], pos[i][2]});
+		world[size_t(i)] = parent[i] < 0 ? local : g3::mul(world[size_t(parent[i])], local);
+		g3::ModelNode& n = nodes[size_t(i)];
+		n = g3::ModelNode {};
+		n.parent = int16_t(parent[i]);
+		n.nameHash = g3::hashName(kSynthNodes[i]);
+		for (int a = 0; a < 3; ++a) n.restPos[a] = pos[i][a];
+		n.restRot[0] = q.x;
+		n.restRot[1] = q.y;
+		n.restRot[2] = q.z;
+		n.restRot[3] = q.w;
+		const g3::Mat34 inv = g3::invertRigid(world[size_t(i)]);
+		std::memcpy(n.invBind, inv.m, sizeof(n.invBind));
+	}
+	if (outWorld) *outWorld = world;
+	return nodes;
+}
+
+static g3::ModelHeader makeHeader(uint16_t nodeCount, uint16_t partCount, uint16_t clipCount, uint32_t blendCount,
+                                  uint16_t flags, uint32_t vertexCount, uint32_t indexCount, float posScale = 0.01f,
+                                  float uvScale = 1.0f / 1024.0f) {
+	g3::ModelHeader h {};
+	h.magic = g3::MODEL_MAGIC;
+	h.version = g3::MODEL_VERSION;
+	h.nodeCount = nodeCount;
+	h.partCount = partCount;
+	h.clipCount = clipCount;
+	h.flags = flags;
+	h.vertexCount = vertexCount;
+	h.indexCount = indexCount;
+	h.posScale = posScale;
+	h.uvScale = uvScale;
+	h.bbMin[0] = -40.0f; h.bbMin[1] = 0.0f; h.bbMin[2] = -40.0f;
+	h.bbMax[0] = 40.0f; h.bbMax[1] = 180.0f; h.bbMax[2] = 40.0f;
+	h.blendCount = blendCount;
+	return h;
+}
+
+static g3::WorldVertex makeWV(float x, float y, float z, float u, float v, uint8_t r, uint8_t g, uint8_t b,
+                              float posScale = 0.01f, float uvScale = 1.0f / 1024.0f) {
+	g3::WorldVertex o {};
+	o.x = int16_t(std::lround(x / posScale));
+	o.y = int16_t(std::lround(y / posScale));
+	o.z = int16_t(std::lround(z / posScale));
+	o.w = 1;
+	o.u = int16_t(std::lround(u / uvScale));
+	o.v = int16_t(std::lround(v / uvScale));
+	o.r = r;
+	o.g = g;
+	o.b = b;
+	o.a = 255;
+	return o;
+}
+
+static std::vector<uint8_t> makeClipBlob(g3::ClipHeader h, const std::vector<uint8_t>& tracks,
+                                         const std::vector<std::array<float, 3>>& pos,
+                                         const std::vector<std::array<float, 4>>& rot,
+                                         const std::vector<std::array<float, 3>>& motion, const g3::ClipFight* fight,
+                                         const std::vector<g3::ClipSfxEvent>& sfx) {
+	h.magic = g3::CLIP_MAGIC;
+	h.version = g3::CLIP_VERSION;
+	h.trackCount = uint16_t(tracks.size());
+	h.frameCount = uint16_t(pos.size() / tracks.size());
+	h.posScale = 1.0f;
+	h.motionScale = 1.0f;
+	h.reserved = 0;
+	if (!motion.empty()) h.flags |= g3::CLIPF_MOVES;
+	else h.flags &= ~g3::CLIPF_MOVES;
+	if (fight) h.flags |= g3::CLIPF_FIGHT;
+	else h.flags &= ~g3::CLIPF_FIGHT;
+	if (!sfx.empty()) h.flags |= g3::CLIPF_SOUND;
+	else h.flags &= ~g3::CLIPF_SOUND;
+	std::vector<uint8_t> blob;
+	putPod(blob, h);
+	for (uint8_t t : tracks) putPod(blob, t);
+	pad4(blob);
+	const size_t n = pos.size();
+	for (size_t i = 0; i < n; ++i) {
+		g3::ClipSample s {};
+		for (int a = 0; a < 3; ++a) s.pos[a] = int16_t(std::lround(pos[i][size_t(a)]));
+		g3::Quat q = g3::quatNormalize({rot[i][0], rot[i][1], rot[i][2], rot[i][3]});
+		s.rot[0] = int16_t(std::lround(q.x * 32767.0f));
+		s.rot[1] = int16_t(std::lround(q.y * 32767.0f));
+		s.rot[2] = int16_t(std::lround(q.z * 32767.0f));
+		s.rot[3] = int16_t(std::lround(q.w * 32767.0f));
+		putPod(blob, s);
+	}
+	pad4(blob);
+	if (h.flags & g3::CLIPF_MOVES) {
+		for (const auto& m : motion) {
+			for (int a = 0; a < 3; ++a) putPod(blob, int16_t(std::lround(m[size_t(a)])));
+		}
+		pad4(blob);
+	}
+	if (fight) putPod(blob, *fight);
+	if (!sfx.empty()) {
+		putPod(blob, uint32_t(sfx.size()));
+		for (const auto& e : sfx) putPod(blob, e);
+	}
+	return blob;
+}
+
+static std::array<float, 4> quatArray(g3::Quat q) { return {q.x, q.y, q.z, q.w}; }
 
 int main(int argc, char** argv) {
 	Tempest::Device& dev = PortEngine::device();
@@ -478,6 +677,491 @@ int main(int argc, char** argv) {
 					CHECK(sub.wedges[0].normal.x < -0.6f && sub.wedges[0].normal.y > 0.4f);
 				}
 			}
+		}
+		// Baked animated character models + clips -> ZenKit MDH/MDM/MMB/MAN/MDS,
+		// materialized under the original look, hero, overlay and form names.
+		{
+			std::vector<TestPakItem> items;
+			auto addTex = [&](const char* entry, uint8_t r, uint8_t g, uint8_t b) {
+				g3::TexHeader th {};
+				uint8_t data[32] = {};
+				g3::texSolid(r, g, b, th, data);
+				std::vector<uint8_t> p(sizeof(th) + sizeof(data));
+				std::memcpy(p.data(), &th, sizeof(th));
+				std::memcpy(p.data() + sizeof(th), data, sizeof(data));
+				items.push_back(TestPakItem {entry, g3::ASSET_TEXTURE, p});
+			};
+			addTex("tex/hum_body_look_v4_c1", 180, 80, 50);
+			addTex("tex/hum_head_bald_v4_c2", 200, 160, 120);
+			addTex("tex/hum_teeth_v2_c1", 230, 220, 200);
+			addTex("tex/hum_body_naked0_v4_c1", 170, 70, 45);
+			addTex("tex/hum_head_pony_v9_c1", 210, 170, 130);
+			addTex("tex/sca_body", 120, 130, 90);
+
+			std::vector<g3::Mat34> world;
+			const std::vector<g3::ModelNode> nodes = makeSynthNodes(&world);
+			const std::vector<std::string> nodeNames(kSynthNodes, kSynthNodes + 4);
+			const auto headPoint = [&](float x, float y, float z) {
+				const g3::Vec3 p = g3::transformPoint(world[2], {x, y, z});
+				return std::array<float, 3> {p.x, p.y, p.z};
+			};
+			const auto makeHeadVert = [&](float x, float y, float z, float u, float v) {
+				const auto p = headPoint(x, y, z);
+				return makeWV(p[0], p[1], p[2], u, v, 0, 0, 0);
+			};
+
+			// Shared body mesh + "model/npc.body0" (body texture variant 4/1).
+			const uint32_t bodyTex = g3::hashName("tex/hum_body_look_v4_c1");
+			std::vector<g3::WorldVertex> bodyVerts = {
+			    makeWV(0, 130, 5, 0, 0, 3, 0, 128),    // bone1=SPINE (slot1), bone0=ROOT (slot0)
+			    makeWV(-15, 95, 0, 0, 1, 0, 6, 64),   // ROOT + FOOT
+			    makeWV(15, 95, 0, 1, 1, 0, 0, 0),     // ROOT
+			    makeWV(0, 20, 0, 1, 0, 6, 6, 0),      // FOOT
+			};
+			const std::vector<uint16_t> bodyIdx = {0, 1, 2, 0, 2, 3};
+			{
+				std::vector<uint8_t> meshBlob;
+				g3::MeshHeader sh {g3::MESH_MAGIC, g3::MESH_VERSION, 4, 6};
+				putPod(meshBlob, sh);
+				for (const auto& v : bodyVerts) putPod(meshBlob, v);
+				for (uint16_t i : bodyIdx) putPod(meshBlob, i);
+				pad4(meshBlob);
+				CHECK(meshBlob.size() == g3::meshBlobSize(4, 6));
+				items.push_back(TestPakItem {"mesh/bodytest", g3::ASSET_MODEL, meshBlob});
+			}
+			g3::ModelHeader bh = makeHeader(4, 1, 0, 0, g3::MODELF_SHARED_MESH | g3::MODELF_NAMES, 4, 6);
+			bh.reserved = g3::hashName("mesh/bodytest");
+			g3::ModelPart bp {};
+			bp.texture = bodyTex;
+			bp.boneCount = 3;
+			bp.firstIndex = 0;
+			bp.indexCount = 6;
+			bp.bones[0] = 0; bp.bones[1] = 1; bp.bones[2] = 3;
+			const std::string bodyModelName = "model/npc.body0";
+			const uint32_t bodyHash = g3::hashName(bodyModelName.c_str());
+			items.push_back(TestPakItem {bodyModelName, g3::ASSET_MODEL,
+			                             makeModelBlob(bh, nodes, {bp}, {}, {}, {}, {}, nodeNames, {}, {})});
+
+			// "model/npc.head0": face and teeth parts, all on BIP01 HEAD.
+			std::vector<g3::WorldVertex> headVerts = {
+			    makeHeadVert(0, 25, 0, 0, 0), makeHeadVert(-8, 20, 5, 0, 1), makeHeadVert(8, 20, 5, 1, 1),
+			    makeHeadVert(0, 12, 10, 0, 0), makeHeadVert(-3, 10, 12, 0, 1), makeHeadVert(3, 10, 12, 1, 1),
+			};
+			const std::vector<uint16_t> headIdx = {0, 1, 2, 3, 4, 5};
+			g3::ModelHeader hh = makeHeader(4, 2, 0, 0, g3::MODELF_NAMES, 6, 6);
+			g3::ModelPart hp[2] {};
+			hp[0].texture = g3::hashName("tex/hum_head_bald_v4_c2");
+			hp[0].boneCount = 1; hp[0].bones[0] = 2; hp[0].firstIndex = 0; hp[0].indexCount = 3;
+			hp[1].texture = g3::hashName("tex/hum_teeth_v2_c1");
+			hp[1].boneCount = 1; hp[1].bones[0] = 2; hp[1].firstIndex = 3; hp[1].indexCount = 3;
+			const std::string headModelName = "model/npc.head0";
+			const uint32_t headHash = g3::hashName(headModelName.c_str());
+			items.push_back(TestPakItem {headModelName, g3::ASSET_MODEL,
+			                             makeModelBlob(hh, nodes, {hp[0], hp[1]}, {}, {}, headVerts, headIdx, nodeNames, {}, {})});
+
+			// Clips.  S_RUNL carries root motion, combat tags and sound events.
+			const auto restRotArray = [&](int i) { return quatArray(synthRestRot(i)); };
+			g3::ClipHeader runH {};
+			runH.layer = 1; runH.fps = 10.0f; runH.blendIn = 0.1f; runH.blendOut = 0.2f;
+			runH.flags = g3::CLIPF_LOOP; runH.next = g3::hashName("S_RUNL"); runH.moveSpeed = 1000.0f;
+			std::vector<std::array<float, 3>> runPos;
+			std::vector<std::array<float, 4>> runRot;
+			for (int f = 0; f < 3; ++f) {
+				runPos.push_back({0, 90.0f + float(f), 0});
+				runPos.push_back({12, 0, 0});
+				runPos.push_back({0, 18, 0});
+				runRot.push_back(quatArray(g3::quatFromYaw(0.6f + 0.1f * float(f))));
+				runRot.push_back(quatArray(g3::quatFromYaw(0.25f + 0.05f * float(f))));
+				runRot.push_back(quatArray(g3::quatFromYaw(-0.15f + 0.05f * float(f))));
+			}
+			std::vector<std::array<float, 3>> runMotion = {{0, 0, 0}, {0, 0, 100}, {0, 0, 200}};
+			g3::ClipFight runFight;
+			std::memset(&runFight, 0xFF, sizeof(runFight));
+			runFight.pad = 0; runFight.reserved = 1; runFight.reserved2 = 0;
+			runFight.hits = 1; runFight.hit[0] = 1;
+			runFight.hitEnds = 1; runFight.hitEnd[0] = 2;
+			runFight.windows = 1; runFight.window[0] = 0; runFight.window[1] = 2;
+			runFight.parry[0] = 0; runFight.parry[1] = 1;
+			runFight.fightMode = 1;
+			std::vector<g3::ClipSfxEvent> runSfx(3);
+			runSfx[0].frame = 1; runSfx[0].kind = g3::CLIP_SFX_PLAIN; runSfx[0].flags = 1; runSfx[0].range = 500.0f;
+			std::strncpy(runSfx[0].name, "STEP", sizeof(runSfx[0].name) - 1);
+			runSfx[1].frame = 2; runSfx[1].kind = g3::CLIP_SFX_GROUND;
+			std::strncpy(runSfx[1].name, "RUN", sizeof(runSfx[1].name) - 1);
+			runSfx[2].frame = 1; runSfx[2].kind = g3::CLIP_ITEM_CREATE;
+			std::strncpy(runSfx[2].name, "ITFO_TESTITEM", sizeof(runSfx[2].name) - 1);
+			const uint32_t runClipEntry = g3::hashName("anim/npc.rig0/s_runl");
+			items.push_back(TestPakItem {"anim/npc.rig0/s_runl", g3::ASSET_CLIP,
+			                             makeClipBlob(runH, {0, 1, 2}, runPos, runRot, runMotion, &runFight, runSfx)});
+
+			g3::ClipHeader drawH {};
+			drawH.layer = 1; drawH.fps = 20.0f; drawH.blendIn = 0.05f; drawH.blendOut = 0.05f;
+			drawH.next = g3::hashName("S_RUNL");
+			std::vector<std::array<float, 3>> drawPos;
+			std::vector<std::array<float, 4>> drawRot;
+			for (int f = 0; f < 2; ++f) {
+				drawPos.push_back({0, 90, 0});
+				drawPos.push_back({12, 0, 0});
+				drawRot.push_back(restRotArray(0));
+				drawRot.push_back(restRotArray(1));
+			}
+			g3::ClipFight drawFight;
+			std::memset(&drawFight, 0xFF, sizeof(drawFight));
+			drawFight.pad = 0; drawFight.reserved = 1; drawFight.reserved2 = 0;
+			drawFight.hits = 0; drawFight.hitEnds = 0; drawFight.windows = 0;
+			drawFight.fightMode = 1;
+			const uint32_t drawClipEntry = g3::hashName("anim/npc.rig0/t_draw");
+			items.push_back(TestPakItem {"anim/npc.rig0/t_draw", g3::ASSET_CLIP,
+			                             makeClipBlob(drawH, {0, 1}, drawPos, drawRot, {}, &drawFight, {})});
+
+			const std::string rigModelName = "model/npc.rig0";
+			const uint32_t rigHash = g3::hashName(rigModelName.c_str());
+			g3::ModelHeader rh = makeHeader(4, 0, 2, 1, g3::MODELF_NAMES, 0, 0, 1.0f, 1.0f);
+			const g3::ModelClipRef rigClips[2] = {{g3::hashName("S_RUNL"), runClipEntry},
+			                                      {g3::hashName("T_DRAW"), drawClipEntry}};
+			const g3::ModelBlend rigBlend {g3::hashName("T_RUNL_2_WALK"), g3::hashName("S_RUNL"), 0.25f, 0};
+			items.push_back(TestPakItem {rigModelName, g3::ASSET_MODEL,
+			                             makeModelBlob(rh, nodes, {}, {rigClips[0], rigClips[1]}, {rigBlend}, {}, {},
+			                                           nodeNames, {"S_RUNL", "T_DRAW"}, {{"T_RUNL_2_WALK", "S_RUNL"}})});
+
+			// Overlay: same skeleton, its own S_RUN at half speed.
+			g3::ClipHeader ovlH {};
+			ovlH.layer = 1; ovlH.fps = 5.0f; ovlH.blendIn = 0.1f; ovlH.blendOut = 0.1f;
+			ovlH.flags = g3::CLIPF_LOOP; ovlH.next = g3::hashName("S_RUN"); ovlH.moveSpeed = 50.0f;
+			std::vector<std::array<float, 3>> ovlPos;
+			std::vector<std::array<float, 4>> ovlRot;
+			for (int f = 0; f < 2; ++f) {
+				ovlPos.push_back({0, 90, 0});
+				ovlPos.push_back({12, 0, 0});
+				ovlPos.push_back({0, 18, 0});
+				ovlRot.push_back(restRotArray(0));
+				ovlRot.push_back(restRotArray(1));
+				ovlRot.push_back(restRotArray(2));
+			}
+			const uint32_t ovlClipEntry = g3::hashName("anim/ovl.humans_militia/s_run");
+			items.push_back(TestPakItem {"anim/ovl.humans_militia/s_run", g3::ASSET_CLIP,
+			                             makeClipBlob(ovlH, {0, 1, 2}, ovlPos, ovlRot, {{0, 0, 0}, {0, 0, 10}}, nullptr, {})});
+			const std::string ovlModelName = "model/ovl.humans_militia";
+			g3::ModelHeader oh = makeHeader(4, 0, 1, 0, g3::MODELF_NAMES, 0, 0, 1.0f, 1.0f);
+			const g3::ModelClipRef ovlRef {g3::hashName("S_RUN"), ovlClipEntry};
+			items.push_back(TestPakItem {ovlModelName, g3::ASSET_MODEL,
+			                             makeModelBlob(oh, nodes, {}, {ovlRef}, {}, {}, {}, nodeNames, {"S_RUN"}, {})});
+
+			// Hero: combined body+head mesh and S_WALK.  The head triangles are
+			// split into HUM_HEAD_PONY.MMB; the body triangles into
+			// HUM_BODY_NAKED0.MDM.
+			std::vector<g3::WorldVertex> heroVerts = {
+			    makeWV(0, 130, 5, 0, 0, 3, 0, 128), makeWV(-15, 95, 0, 0, 1, 0, 6, 64),
+			    makeWV(15, 95, 0, 1, 1, 0, 0, 0), makeWV(0, 20, 0, 1, 0, 6, 6, 0),
+			    makeHeadVert(0, 25, 0, 0, 0), makeHeadVert(-8, 20, 5, 0, 1), makeHeadVert(8, 20, 5, 1, 1),
+			};
+			const std::vector<uint16_t> heroIdx = {0, 1, 2, 0, 2, 3, 4, 5, 6};
+			g3::ModelHeader heroH = makeHeader(4, 2, 1, 0, g3::MODELF_NAMES, 7, 9);
+			g3::ModelPart heroParts[2] {};
+			heroParts[0].texture = g3::hashName("tex/hum_body_naked0_v4_c1");
+			heroParts[0].boneCount = 3; heroParts[0].firstIndex = 0; heroParts[0].indexCount = 6;
+			heroParts[0].bones[0] = 0; heroParts[0].bones[1] = 1; heroParts[0].bones[2] = 3;
+			heroParts[1].texture = g3::hashName("tex/hum_head_pony_v9_c1");
+			heroParts[1].boneCount = 1; heroParts[1].bones[0] = 2; heroParts[1].firstIndex = 6; heroParts[1].indexCount = 3;
+			g3::ClipHeader walkH {};
+			walkH.layer = 1; walkH.fps = 10.0f; walkH.blendIn = 0.1f; walkH.blendOut = 0.1f;
+			walkH.next = g3::hashName("S_RUNL");
+			std::vector<std::array<float, 3>> walkPos;
+			std::vector<std::array<float, 4>> walkRot;
+			for (int f = 0; f < 2; ++f) {
+				walkPos.push_back({0, 90, 0});
+				walkPos.push_back({12, 0, 0});
+				walkRot.push_back(restRotArray(0));
+				walkRot.push_back(restRotArray(1));
+			}
+			const uint32_t walkClipEntry = g3::hashName("anim/hero/s_walk");
+			items.push_back(TestPakItem {"anim/hero/s_walk", g3::ASSET_CLIP,
+			                             makeClipBlob(walkH, {0, 1}, walkPos, walkRot, {}, nullptr, {})});
+			const g3::ModelClipRef heroClip {g3::hashName("S_WALK"), walkClipEntry};
+			items.push_back(TestPakItem {"model/hero", g3::ASSET_MODEL,
+			                             makeModelBlob(heroH, nodes, {heroParts[0], heroParts[1]}, {heroClip}, {}, heroVerts,
+			                                           heroIdx, nodeNames, {"S_WALK"}, {})});
+
+			// Creature form: whole scavenger.
+			g3::ClipHeader formH {};
+			formH.layer = 1; formH.fps = 10.0f; formH.blendIn = 0.1f; formH.blendOut = 0.1f;
+			formH.flags = g3::CLIPF_LOOP; formH.next = g3::hashName("S_FISTRUN"); formH.moveSpeed = 400.0f;
+			const uint32_t formClipEntry = g3::hashName("anim/form.scavenger/s_fistrun");
+			items.push_back(TestPakItem {"anim/form.scavenger/s_fistrun", g3::ASSET_CLIP,
+			                             makeClipBlob(formH, {0}, {{0, 90, 0}, {0, 92, 0}}, {restRotArray(0), restRotArray(0)},
+			                                          {{0, 0, 0}, {0, 0, 40}}, nullptr, {})});
+			g3::ModelHeader fh = makeHeader(4, 1, 1, 0, g3::MODELF_NAMES, 3, 3);
+			g3::ModelPart fp {};
+			fp.texture = g3::hashName("tex/sca_body");
+			fp.boneCount = 1; fp.bones[0] = 0; fp.firstIndex = 0; fp.indexCount = 3;
+			const std::vector<g3::WorldVertex> formVerts = {
+			    makeWV(0, 120, 20, 0, 0, 0, 0, 0), makeWV(-20, 0, 20, 0, 1, 0, 0, 0), makeWV(20, 0, 20, 1, 1, 0, 0, 0)};
+			const g3::ModelClipRef formRef {g3::hashName("S_FISTRUN"), formClipEntry};
+			const uint32_t formHash = g3::hashName("model/form.scavenger");
+			items.push_back(TestPakItem {"model/form.scavenger", g3::ASSET_MODEL,
+			                             makeModelBlob(fh, nodes, {fp}, {formRef}, {}, formVerts, {0, 1, 2}, nodeNames,
+			                                           {"S_FISTRUN"}, {})});
+
+			// Metadata sidecars: looks, look names, hero names, forms, form names.
+			{
+				const g3::LookEntry le[2] = {{101, rigHash, bodyHash, headHash, 0},
+				                             {202, rigHash, bodyHash, headHash, 0}};
+				std::vector<uint8_t> lb;
+				const g3::LooksHeader lhdr {g3::LOOKS_MAGIC, g3::LOOKS_VERSION, 2, 0};
+				putPod(lb, lhdr);
+				for (const auto& e : le) putPod(lb, e);
+				items.push_back(TestPakItem {"meta/looks", g3::ASSET_META, lb});
+
+				std::vector<uint8_t> pool(1, 0);
+				auto addName = [&](const std::string& s) -> uint32_t {
+					if (s.empty()) return 0;
+					const uint32_t at = uint32_t(pool.size());
+					pool.insert(pool.end(), s.begin(), s.end());
+					pool.push_back(0);
+					return at;
+				};
+				std::vector<g3::LookNameEntry> rows;
+				rows.push_back({101, addName("humans"), addName("hum_body_look"), addName("hum_head_bald"), 0});
+				rows.push_back({202, addName("humans"), addName("hum_body_look"), addName("hum_head_bald"),
+				                addName("hum_grdm_armor")});
+				std::vector<uint8_t> nb;
+				const g3::LookNamesHeader nhdr {g3::LOOKNAMES_MAGIC, g3::LOOKNAMES_VERSION, 2, uint32_t(pool.size())};
+				putPod(nb, nhdr);
+				for (const auto& r : rows) putPod(nb, r);
+				nb.insert(nb.end(), pool.begin(), pool.end());
+				items.push_back(TestPakItem {"meta/looknames", g3::ASSET_META, nb});
+			}
+			{
+				items.push_back(TestPakItem {"meta/hero", g3::ASSET_META, {'h', 'e', 'r', 'o'}});
+				std::vector<uint8_t> pool(1, 0);
+				auto addName = [&](const std::string& s) -> uint32_t {
+					if (s.empty()) return 0;
+					const uint32_t at = uint32_t(pool.size());
+					pool.insert(pool.end(), s.begin(), s.end());
+					pool.push_back(0);
+					return at;
+				};
+				g3::HeroNamesHeader nh {};
+				nh.magic = g3::HERONAMES_MAGIC;
+				nh.version = g3::HERONAMES_VERSION;
+				nh.script = addName("humans");
+				nh.body = addName("hum_body_naked0");
+				nh.head = addName("hum_head_pony");
+				nh.stringBytes = uint32_t(pool.size());
+				std::vector<uint8_t> nb;
+				putPod(nb, nh);
+				nb.insert(nb.end(), pool.begin(), pool.end());
+				items.push_back(TestPakItem {"meta/heronames", g3::ASSET_META, nb});
+			}
+			{
+				const g3::FormsHeader fhdr {g3::FORMS_MAGIC, g3::FORMS_VERSION, 1, 0};
+				const g3::FormEntry fe {g3::hashName("SCAVENGER"), formHash};
+				std::vector<uint8_t> fb;
+				putPod(fb, fhdr);
+				putPod(fb, fe);
+				items.push_back(TestPakItem {"meta/forms", g3::ASSET_META, fb});
+				std::vector<uint8_t> pool(1, 0);
+				auto addName = [&](const std::string& s) -> uint32_t {
+					if (s.empty()) return 0;
+					const uint32_t at = uint32_t(pool.size());
+					pool.insert(pool.end(), s.begin(), s.end());
+					pool.push_back(0);
+					return at;
+				};
+				const g3::FormNameEntry row {fe.instance, fe.model, addName("scavenger"), addName("sca_body"), 0, 0};
+				std::vector<uint8_t> nb;
+				const g3::FormNamesHeader nhdr {g3::FORMNAMES_MAGIC, g3::FORMNAMES_VERSION, 1, uint32_t(pool.size())};
+				putPod(nb, nhdr);
+				putPod(nb, row);
+				nb.insert(nb.end(), pool.begin(), pool.end());
+				items.push_back(TestPakItem {"meta/formnames", g3::ASSET_META, nb});
+			}
+
+			const std::string animPak = (root / "baked_anim.pak").string();
+			CHECK(writePak(animPak, items));
+			PortEngine::PakVfsStats animTexSt, animModelSt;
+			CHECK(PortEngine::materializeBakedTextures(animPak.c_str(), dest, &animTexSt, &err));
+			CHECK(PortEngine::materializeBakedModels(animPak.c_str(), dest, &animModelSt, &err));
+			CHECK(animTexSt.entries == 13); // 6 DDS + 4 canonical DDS + 3 teeth TGA aliases
+			CHECK(animModelSt.entries == 17);
+			const fs::path meshDir = root / "_work" / "Data" / "Meshes" / "_compiled";
+			const fs::path animDir = root / "_work" / "Data" / "Anims";
+			const fs::path animCompiled = animDir / "_compiled";
+			for (const char* f : {"HUMANS.MDS", "HUMANS_MILITIA.MDS", "SCAVENGER.MDS"})
+				CHECK(fs::exists(animDir / f));
+			for (const char* f : {"HUMANS.MDH", "HUMANS-S_RUNL.MAN", "HUMANS-T_DRAW.MAN", "HUMANS-S_WALK.MAN",
+			                      "HUMANS_MILITIA.MDH", "HUMANS_MILITIA-S_RUN.MAN", "SCAVENGER.MDH",
+			                      "SCAVENGER-S_FISTRUN.MAN"})
+				CHECK(fs::exists(animCompiled / f));
+			for (const char* f : {"HUM_BODY_LOOK.MDM", "HUM_GRDM_ARMOR.MDM", "HUM_BODY_NAKED0.MDM", "HUM_HEAD_BALD.MMB",
+			                      "HUM_HEAD_PONY.MMB", "SCA_BODY.MDM"})
+				CHECK(fs::exists(meshDir / f));
+
+			// Direct ZenKit reads of every generated kind.
+			{
+				zenkit::ModelHierarchy mdh;
+				const auto b = readAllFile(animCompiled / "HUMANS.MDH");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					mdh.load(r.get());
+					CHECK(mdh.nodes.size() == 4);
+					if (mdh.nodes.size() == 4) {
+						CHECK(mdh.nodes[0].name == "BIP01" && mdh.nodes[0].parent_index == -1);
+						CHECK(mdh.nodes[2].name == "BIP01 HEAD" && mdh.nodes[2].parent_index == 1);
+						CHECK(std::fabs(mdh.nodes[0].transform.columns[3].y - 90.0f) < 1e-4f);
+					}
+				}
+			}
+			{
+				zenkit::ModelAnimation man;
+				const auto b = readAllFile(animCompiled / "HUMANS-S_RUNL.MAN");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					man.load(r.get());
+					CHECK(man.name == "S_RUNL" && man.next == "S_RUNL" && man.frame_count == 3 && man.node_count == 3);
+					CHECK(man.layer == 1 && std::fabs(man.fps - 10.0f) < 1e-4f);
+					CHECK(man.node_indices.size() == 3 && man.node_indices[0] == 0 && man.node_indices[1] == 1 &&
+					      man.node_indices[2] == 2);
+					CHECK(man.samples.size() == 9);
+					if (man.samples.size() == 9) {
+						CHECK(std::fabs(man.samples[0].position.y - 90.0f) < 0.02f);
+						CHECK(std::fabs(man.samples[3].position.y - 91.0f) < 0.02f);
+						CHECK(std::fabs(man.samples[3].position.z - 100.0f) < 0.02f);
+						CHECK(std::fabs(man.samples[6].position.z - 200.0f) < 0.02f);
+						// Samples are stored conjugated relative to the skeleton matrix rest pose.
+						const g3::Quat q0 = g3::quatFromYaw(0.6f);
+						const float d = std::fabs(man.samples[0].rotation.x * q0.x + man.samples[0].rotation.y * q0.y +
+						                          man.samples[0].rotation.z * q0.z - man.samples[0].rotation.w * q0.w);
+						CHECK(d > 0.999f); // dot(q_file, -xyz conj(q_baked)) = -dot(conj(q),conj(q)) ~ -1
+					}
+				}
+			}
+			{
+				zenkit::ModelMesh mdm;
+				const auto b = readAllFile(meshDir / "HUM_BODY_LOOK.MDM");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					mdm.load(r.get());
+					CHECK(mdm.attachments.empty() && mdm.meshes.size() == 1);
+					if (mdm.meshes.size() == 1) {
+						const zenkit::SoftSkinMesh& sm = mdm.meshes[0];
+						CHECK(sm.mesh.positions.size() == 4 && sm.weights.size() == 4 && sm.mesh.sub_meshes.size() == 1);
+						CHECK(sm.mesh.sub_meshes.size() == 1 && sm.mesh.sub_meshes[0].mat.texture == "HUM_BODY_LOOK_V0_C0.DDS");
+						CHECK(std::fabs(sm.mesh.positions[0].y - 130.0f) < 0.02f);
+						if (sm.weights.size() == 4) {
+							CHECK(sm.weights[0].size() == 2);
+							CHECK(sm.weights[0][0].node_index == 1 && sm.weights[0][1].node_index == 0);
+							CHECK(std::fabs(sm.weights[0][1].weight - 128.0f / 255.0f) < 0.01f);
+						}
+					}
+				}
+			}
+			{
+				zenkit::ModelMesh armor;
+				const auto b = readAllFile(meshDir / "HUM_GRDM_ARMOR.MDM");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					armor.load(r.get());
+					CHECK(armor.meshes.size() == 1 && armor.meshes[0].mesh.positions.size() == 4);
+				}
+			}
+			{
+				zenkit::MorphMesh mm;
+				const auto b = readAllFile(meshDir / "HUM_HEAD_BALD.MMB");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					mm.load(r.get());
+					CHECK(mm.mesh.positions.size() == 6 && mm.mesh.sub_meshes.size() == 2 && mm.animations.empty());
+					CHECK(mm.mesh.sub_meshes.size() == 2 && mm.mesh.sub_meshes[0].mat.texture == "HUM_HEAD_BALD_V0_C0.DDS");
+					CHECK(mm.mesh.sub_meshes.size() == 2 && mm.mesh.sub_meshes[1].mat.texture == "HUM_TEETH_V0.TGA");
+					// The morph mesh is in BIP01 HEAD local space, so the first
+					// head point is just its head-local offset.
+					CHECK(std::fabs(mm.mesh.positions[0].x - 0.0f) < 0.02f &&
+					      std::fabs(mm.mesh.positions[0].y - 25.0f) < 0.02f &&
+					      std::fabs(mm.mesh.positions[0].z - 0.0f) < 0.02f);
+				}
+			}
+			{
+				zenkit::MorphMesh mm;
+				const auto b = readAllFile(meshDir / "HUM_HEAD_PONY.MMB");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					mm.load(r.get());
+					CHECK(mm.mesh.positions.size() == 3 && mm.mesh.sub_meshes.size() == 1);
+					CHECK(mm.mesh.sub_meshes.size() == 1 && mm.mesh.sub_meshes[0].mat.texture == "HUM_HEAD_PONY_V0_C0.DDS");
+				}
+			}
+			{
+				zenkit::ModelMesh heroBody;
+				const auto b = readAllFile(meshDir / "HUM_BODY_NAKED0.MDM");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					heroBody.load(r.get());
+					CHECK(heroBody.meshes.size() == 1 && heroBody.meshes[0].mesh.positions.size() == 4 &&
+					      heroBody.meshes[0].mesh.positions.size() > 0);
+					CHECK(heroBody.meshes.size() == 1 && heroBody.meshes[0].mesh.sub_meshes.size() == 1 &&
+					      heroBody.meshes[0].mesh.sub_meshes[0].mat.texture == "HUM_BODY_NAKED0_V0_C0.DDS");
+				}
+			}
+			{
+				zenkit::ModelScript script;
+				const auto b = readAllFile(animDir / "HUMANS.MDS");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					script.load(r.get());
+					CHECK(script.skeleton.disable_mesh);
+					CHECK(script.animations.size() == 3 && script.blends.size() == 1);
+					const zenkit::MdsAnimation* run = nullptr;
+					const zenkit::MdsAnimation* draw = nullptr;
+					for (const auto& a : script.animations) {
+						if (a.name == "S_RUNL") run = &a;
+						if (a.name == "T_DRAW") draw = &a;
+					}
+					CHECK(run && draw);
+					if (run) {
+						CHECK(run->layer == 1 && run->next == "S_RUNL");
+						CHECK(std::fabs(run->blend_in - 0.1f) < 1e-4f && std::fabs(run->blend_out - 0.2f) < 1e-4f);
+						CHECK(bool(run->flags & zenkit::AnimationFlags::MOVE));
+						CHECK(run->first_frame == 0 && run->last_frame == 2);
+						CHECK(run->events.size() == 6); // OPT, HIT_END, WINDOW, PAR_FRAME, FIGHTMODE + CREATE_ITEM eventTag
+						CHECK(run->sfx.size() == 1 && run->sfx_ground.size() == 1);
+					}
+					if (draw) CHECK(draw->next == "S_RUNL");
+				}
+			}
+			{
+				zenkit::ModelAnimation man;
+				const auto b = readAllFile(animCompiled / "HUMANS_MILITIA-S_RUN.MAN");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					man.load(r.get());
+					CHECK(man.name == "S_RUN" && man.frame_count == 2 && std::fabs(man.fps - 5.0f) < 1e-4f);
+					CHECK(man.samples.size() == 6 && std::fabs(man.samples[3].position.z - 10.0f) < 0.02f);
+				}
+			}
+			{
+				zenkit::ModelAnimation man;
+				const auto b = readAllFile(animCompiled / "SCAVENGER-S_FISTRUN.MAN");
+				auto r = zenkit::Read::from(reinterpret_cast<const std::byte*>(b.data()), b.size());
+				CHECK(r != nullptr);
+				if (r) {
+					man.load(r.get());
+					CHECK(man.name == "S_FISTRUN" && man.frame_count == 2 && man.node_count == 1);
+					CHECK(man.samples.size() == 2 && std::fabs(man.samples[1].position.z - 40.0f) < 0.02f);
+				}
+			}
+			CHECK(fs::exists(root / "_work" / "Data" / "Textures" / "_compiled" / "HUM_BODY_LOOK_V4_C1.DDS"));
+			CHECK(fs::exists(root / "_work" / "Data" / "Textures" / "_compiled" / "HUM_TEETH_V2.TGA"));
+			CHECK(fs::exists(root / "_work" / "Data" / "Textures" / "_compiled" / "HUM_TEETH_V2_C1.TGA"));
 		}
 		// Baked ASSET_WORLD + ASSET_CHUNK (+ waynet) -> ZenGin .ZEN -> ZenKit World.
 		{
@@ -910,10 +1594,12 @@ int main(int argc, char** argv) {
 			fs::create_directories(root / "_work" / "Data" / "Scripts" / "_compiled", ec);
 			std::vector<const char*> cmdArgs;
 			for (int i = 0; i < argc; ++i) cmdArgs.push_back(argv[i]);
-			CommandLine cmdLine(argc, cmdArgs.data());
+			cmdArgs.push_back("-g1"); // baked visual names use the Gothic 1 .MDS convention
+			CommandLine cmdLine(int(cmdArgs.size()), cmdArgs.data());
 			Resources resources(PortEngine::device());
 			Shaders shaders;
 			shaders.waitCompiler();
+			Gothic gothic;
 			Resources::mountWork(root / "_work");
 			CHECK(Resources::hasFile("Probe.TXT"));
 			std::vector<uint8_t> dat;
@@ -930,6 +1616,68 @@ int main(int argc, char** argv) {
 			const ProtoMesh* itemMesh = Resources::loadMesh("TESTITEM.3DS");
 			CHECK(itemMesh != nullptr);
 			if (itemMesh != nullptr) CHECK(itemMesh->bbox() != nullptr);
+
+			// Animated characters / overlays / forms through unmodified OpenGothic.
+			const Skeleton* sk = Resources::loadSkeleton("HUMANS.MDS");
+			CHECK(sk != nullptr);
+			if (sk != nullptr) {
+				CHECK(sk->nodes.size() == 4);
+				CHECK(sk->findNode("BIP01 HEAD") == 2);
+				const Animation* anim = sk->animation();
+				CHECK(anim != nullptr);
+				if (anim != nullptr) {
+					const Animation::Sequence* run = anim->sequence("S_RUNL");
+					CHECK(run != nullptr);
+					CHECK(anim->sequence("T_DRAW") != nullptr && anim->sequence("S_WALK") != nullptr);
+					if (run != nullptr) {
+						CHECK(run->isMove() && !run->isFly());
+						CHECK(run->data && run->data->numFrames == 3 && run->data->fpsRate == 10.0f);
+						CHECK(run->data->nodeIndex.size() == 3 && run->data->nodeIndex[0] == 0);
+						CHECK(std::fabs(run->totalTime() - 300.0f) < 1.0f);
+						CHECK(run->isAttackAnim());
+						CHECK(run->data->defHitEnd.size() == 1 && run->data->defWindow.size() == 2 &&
+						      run->data->defParFrame.size() == 2);
+						CHECK(run->data->sfx.size() == 1 && run->data->gfx.size() == 1);
+						CHECK(run->data->events.size() >= 5);
+						CHECK(run->speed(0, 100).z > 50.0f);
+						AnimationSolver solver;
+						solver.setSkeleton(sk);
+						Pose pose;
+						pose.setSkeleton(sk);
+						CHECK(pose.startAnim(solver, run, 0, BS_STAND, Pose::Force, 0));
+						pose.update(100, true);
+						CHECK(pose.boneCount() == 4);
+						const Tempest::Matrix4x4& root = pose.bone(0);
+						CHECK(std::isfinite(root.at(3, 0)) && std::isfinite(root.at(3, 1)) && std::isfinite(root.at(3, 2)));
+					}
+				}
+			}
+			const ProtoMesh* ovl = Resources::loadMesh("HUMANS_MILITIA.MDS");
+			CHECK(ovl != nullptr && ovl->skeleton != nullptr);
+			if (ovl != nullptr && ovl->skeleton != nullptr) {
+				CHECK(ovl->skeleton->nodes.size() == 4);
+				const Animation* oa = ovl->skeleton->animation();
+				CHECK(oa != nullptr && oa->sequence("S_RUN") != nullptr);
+			}
+			const ProtoMesh* sca = Resources::loadMesh("SCAVENGER.MDS");
+			CHECK(sca != nullptr && sca->skeleton != nullptr);
+			if (sca != nullptr && sca->skeleton != nullptr) {
+				const Animation* fa = sca->skeleton->animation();
+				CHECK(fa != nullptr && fa->sequence("S_FISTRUN") != nullptr);
+			}
+			const ProtoMesh* bodyMesh = Resources::loadMesh("HUM_BODY_LOOK.ASC");
+			CHECK(bodyMesh != nullptr && !bodyMesh->skined.empty());
+			const ProtoMesh* armorMesh = Resources::loadMesh("HUM_GRDM_ARMOR.ASC");
+			CHECK(armorMesh != nullptr && !armorMesh->skined.empty());
+			const ProtoMesh* scaBody = Resources::loadMesh("SCA_BODY.ASC");
+			CHECK(scaBody != nullptr && !scaBody->skined.empty());
+			const ProtoMesh* headBald = Resources::loadMesh("HUM_HEAD_BALD.MMB");
+			CHECK(headBald != nullptr && !headBald->attach.empty() && headBald->attach[0].sub.size() == 2);
+			const ProtoMesh* headPony = Resources::loadMesh("HUM_HEAD_PONY.MMB");
+			CHECK(headPony != nullptr && !headPony->attach.empty() && headPony->attach[0].sub.size() == 1);
+			CHECK(Resources::loadTexture("HUM_BODY_LOOK_V0_C0.DDS", 4, 1) != nullptr);
+			CHECK(Resources::loadTexture("HUM_HEAD_BALD_V0_C0.DDS", 4, 2) != nullptr);
+			CHECK(Resources::loadTexture("HUM_TEETH_V0.TGA", 2, 1) != nullptr);
 		}
 		fs::remove_all(root, ec);
 	}

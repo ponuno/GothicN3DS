@@ -60,7 +60,9 @@
   установки (`D311FED2...C0F3`).
 - Трансляция baked-ассетов `data.pak` в штатные загрузчики OpenGothic:
   - `materializeBakedTextures` — `ASSET_TEXTURE` (G3TX ETC1) -> `_work/Data/Textures/
-    _compiled/<NAME>.DDS` для `Resources::loadTexture`;
+    _compiled/<NAME>.DDS` для `Resources::loadTexture`, плюс канонические алиасы
+    `V0/C0` (до подстановки варианта по облику) и `.TGA`-алиасы для
+    `HUM_TEETH*`/`HUM_MOUTH*` с точным `HUM_TEETH_V0.TGA`/`HUM_MOUTH_V0.TGA`;
   - `bakedScriptToDat` / `materializeBakedScripts` — `ASSET_SCRIPT` (G3SC) обратно в
     компилированный Daedalus `*.DAT` для `zenkit::DaedalusVm`. Бейкер теперь кладёт
     имена символов в конец строкового пула G3SC (`ScriptHeader::reserved[0..1]`);
@@ -71,7 +73,16 @@
     (`model/item.<visual>`, общий `G3MS`-mesh) -> `<VISUAL>.MRM` в
     `_work/Data/Meshes/_compiled/`, который OpenGothic читает для предметов и
     движущихся объектов (`<visual>.3DS` -> `.MRM`); материалы ссылаются на
-    baked DDS-текстуры;
+    baked DDS-текстуры; анимированные `ASSET_MODEL`/`ASSET_CLIP` -> `.MDH`, текстовый
+    `.MDS` (флаги, переходы, боевые/звуковые/item-события), `.MAN` (корневая дорожка
+    первой, корневое движение из `CLIPF_MOVES`, кватернионы в конвенции ZenGin),
+    `.MDM` (soft-skin меш с двумя костями на вершину и палитрой) и `.MMB` (головы в
+    локальном пространстве `BIP01 HEAD`, у героя голова отделяется от тела). Имена
+    выхода берутся из `meta/looknames`/`meta/heronames`/`meta/formnames` и
+    `model/ovl.*`; старые архивы без этих побочных ассетов оставляют оригинальные
+    ассеты нетронутыми. Слот item-события в G3AN не хранится и приближён
+    `ZS_RIGHTHAND`; восстановление корневого движения считает горизонталь корня кадра
+    0 нулевой;
   - `materializeBakedWorlds` — `ASSET_WORLD` + `ASSET_CHUNK` + G3WN waynet ->
     `_work/Data/Worlds/<NAME>.ZEN` (ZenKit `World`: mesh/vertex features/normals,
     материалы с DDS-именами, BSP-лист, waypoints/edges/free points). Туда же
@@ -85,9 +96,15 @@
     треугольников, 98 текстур) в связке с базовым `vfs/` деревом получено:
     `baked_textures=98 baked_models=376 baked_worlds=1`, `world=oldmine.zen npcs=96
     hero=yes`, `renderer=OpenGothic ... nonblack=95894 distinctColors=130`,
-    `raster=soft clusters=612/5873 draws=136 instances=820 tris=35756 ...`. Пока не
-    транслируются `ASSET_CLIP`/анимированные модели персонажей (look-таблица и имена
-    костей) и часть VOB (NPC-spawn идёт из скриптов OpenGothic).
+    `raster=soft clusters=612/5873 draws=136 instances=820 tris=35756 ...`. Архив
+    испечён до появления имён, поэтому из него материализуются только статические
+    модели; для анимированных персонажей нужна перепейка текущим `g3ds-bake` (имена
+    костей/клипов в `MODELF_NAMES`, `meta/looknames`/`heronames`/`formnames`).
+    Свежая синтетическая выпечка `build-og/synth_new.pak` (герой 16 костей/156
+    треугольников/91 клип, 3 скелета/113 анимаций, 6 тел, 4 головы, оверлей и форма)
+    в связке с базовыми VDF даёт `baked_models=187`, `world=world.zen npcs=1 hero=yes`,
+    `renderer=OpenGothic ... nonblack=96000 distinctColors=26`,
+    `raster=soft clusters=12/4609 draws=6 instances=23 tris=564`.
 
 - `g3ds-og-host --pak data.pak [--world N] [--frames N] [--out frame.png]` по-прежнему
   грузит наш `data.pak` через `g3::Pak`/`g3::App` и рендерит синтетический мир нашим
@@ -97,20 +114,23 @@
   `gfx_soft`. Проверяет реальный PICA draw call, упаковку `WorldVertex`, матрицу
   `mvp`/Y-flip, цвета/UV через байткод PICA-шейдера (`mock3ds::shadeVertex`), tiling
   RGBA8-текстуры и правила памяти GPU: 9 проверок, 0 ошибок.
-- `test_og_backend` (CTest `opengothic_backend`): 151 проверка, 0 ошибок, включая
+- `test_og_backend` (CTest `opengothic_backend`): 261 проверка, 0 ошибок, включая
   синтетический OpenGothic material draw (named shaders + storage buffers -> visibility
   payload -> `gfx_soft` треугольник -> tonemap result), материализацию `vfs/` из G3PK,
   чтение файла через немодифицированный `Resources` OpenGothic, трансляцию
-  `ASSET_TEXTURE` -> DDS -> `Resources::loadTexture`, `ASSET_SCRIPT` -> DAT ->
-  `g3::og::Script` (с вызовом функций и external), `ASSET_MODEL` -> `.MRM` ->
-  `zenkit::MultiResolutionMesh`/`Resources::loadMesh`, а также
+  `ASSET_TEXTURE` -> DDS -> `Resources::loadTexture` (включая `V0/C0` и teeth-алиасы),
+  `ASSET_SCRIPT` -> DAT -> `g3::og::Script` (с вызовом функций и external),
+  `ASSET_MODEL` -> `.MRM` -> `zenkit::MultiResolutionMesh`/`Resources::loadMesh`,
   `ASSET_WORLD`/`ASSET_CHUNK`/waynet/items/mobs/chests/triggers -> `.ZEN` ->
-  `zenkit::World` (проверяются предметы, кровати-«двери», сундуки с ключом/содержимым,
-  script/mover/door триггеры).
+  `zenkit::World` (предметы, кровати-«двери», сундуки с ключом/содержимым,
+  script/mover/door триггеры), а также синтетический анимированный архив:
+  `.MDH`/`.MDS`/`.MAN`/`.MDM`/`.MMB`, общий skinned-меш, разделение героя на тело и
+  голову, оверлей, форму, sidecar-имена и загрузку через `zenkit::ModelHierarchy`/
+  `ModelAnimation`/`ModelMesh`/`MorphMesh` и OpenGothic `Resources`/`Skeleton`/
+  `Animation`/`Pose`/`ProtoMesh`.
 
 Дальше (M1+): встроить OpenGothic-цикл в `platform/3ds/main.cpp` (сборка `g3og` под
 devkitARM ещё впереди), добавить тени/прозрачность/освещение OpenGothic в адаптер, затем
-перевести оставшиеся baked-ассеты `data.pak` (`ASSET_CLIP`/анимированные модели
-персонажей и их look-таблицу) на загрузчики OpenGothic и перейти к сверке логики
-NPC/диалогов/боя. Для `ASSET_SCRIPT` и имён объектов мира нужен `data.pak`, перебейканный
-текущим `g3ds-bake` (с именами символов в G3SC).
+перебейкать старый `data.pak` текущим `g3ds-bake` (имена символов в G3SC, `MODELF_NAMES`,
+`meta/looknames`/`heronames`/`formnames`, имена объектов мира) и перейти к сверке логики
+NPC/диалогов/боя.

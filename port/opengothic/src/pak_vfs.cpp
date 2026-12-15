@@ -211,9 +211,9 @@ bool bakedScriptToDat(const uint8_t* blob, size_t size, std::vector<uint8_t>& ou
 			vary = s.extra <= g3::SCRIPT_INSTANCE ? s.extra : uint32_t(g3::SCRIPT_VOID);
 		}
 
-		if (type == g3::SCRIPT_INT || type == g3::SCRIPT_FLOAT) {
+		if (!member && (type == g3::SCRIPT_INT || type == g3::SCRIPT_FLOAT)) {
 			if (uint64_t(s.value) + count > h.dataCount) return fail("G3SC symbol value is outside the data table");
-		} else if (type == g3::SCRIPT_STRING) {
+		} else if (!member && type == g3::SCRIPT_STRING) {
 			if (uint64_t(s.value) + count > h.stringCount) return fail("G3SC string symbol is outside the string table");
 			for (uint32_t k = 0; k < count; ++k) {
 				const uint32_t off = stringOffsets[uint64_t(s.value) + k];
@@ -397,6 +397,57 @@ bool materializeBakedTextures(const char* pakPath, const std::string& destDir,
 		if (!out) return fail("cannot write " + dst.string());
 		++st.entries;
 		st.bytes += dds.size();
+		// fix233: OpenGothic's animated renderer resolves a material's V/C
+		// variant tags from the actor's look at load time.  Proto meshes also
+		// load a default texture under the canonical V0/C0 (or exact
+		// HUM_TEETH_V0.TGA) name first, so materialize those aliases beside the
+		// baked variants (Pixmap detects DDS by its magic, not by the suffix).
+		const auto writeAlias = [&](const std::string& fileName) -> bool {
+			const fs::path aliasPath = outDir / fileName;
+			if (fs::exists(aliasPath)) return true;
+			std::ofstream ao(aliasPath, std::ios::binary | std::ios::trunc);
+			if (!ao) return fail("cannot create " + aliasPath.string());
+			ao.write(reinterpret_cast<const char*>(dds.data()), std::streamsize(dds.size()));
+			ao.close();
+			if (!ao) return fail("cannot write " + aliasPath.string());
+			++st.entries;
+			st.bytes += dds.size();
+			return true;
+		};
+		const bool teeth = base.rfind("HUM_TEETH", 0) == 0 || base.rfind("HUM_MOUTH", 0) == 0;
+		if (teeth) {
+			if (!writeAlias(base + ".TGA")) return false;
+			std::string noColor = base;
+			for (size_t at = 0; at + 2 < noColor.size();) {
+				if (noColor[at] == '_' && noColor[at + 1] == 'C' &&
+				    std::isdigit(static_cast<unsigned char>(noColor[at + 2]))) {
+					size_t end = at + 2;
+					while (end < noColor.size() && std::isdigit(static_cast<unsigned char>(noColor[end]))) ++end;
+					noColor.erase(at, end - at);
+				} else {
+					++at;
+				}
+			}
+			if (noColor != base && !writeAlias(noColor + ".TGA")) return false;
+			const std::string canonical = base.rfind("HUM_TEETH", 0) == 0 ? "HUM_TEETH_V0.TGA" : "HUM_MOUTH_V0.TGA";
+			if (!writeAlias(canonical)) return false;
+		} else {
+			std::string zeroed = base;
+			bool tagged = false;
+			for (size_t at = 0; at + 2 < zeroed.size();) {
+				if (zeroed[at] == '_' && (zeroed[at + 1] == 'V' || zeroed[at + 1] == 'C') &&
+				    std::isdigit(static_cast<unsigned char>(zeroed[at + 2]))) {
+					size_t end = at + 2;
+					while (end < zeroed.size() && std::isdigit(static_cast<unsigned char>(zeroed[end]))) ++end;
+					zeroed.replace(at + 2, end - (at + 2), "0");
+					at += 3;
+					tagged = true;
+				} else {
+					++at;
+				}
+			}
+			if (tagged && zeroed != base && !writeAlias(zeroed + ".DDS")) return false;
+		}
 	}
 	if (stats) *stats = st;
 	return true;

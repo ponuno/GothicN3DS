@@ -89,9 +89,11 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 	if (order.size() != n) throw std::runtime_error("model '" + model.name + "': the node hierarchy has a cycle");
 
 	std::vector<ModelNode> nodes(n);
+	std::vector<std::string> nodeNames(n);
 	std::vector<Mat34> restWorld(n);
 	for (size_t k = 0; k < n; ++k) {
 		const SrcNode& src = model.nodes[size_t(order[k])];
+		nodeNames[k] = src.name;
 		ModelNode& dst = nodes[k];
 		dst = ModelNode {};
 		dst.parent = i16(src.parent < 0 ? -1 : newIndex[size_t(src.parent)]);
@@ -325,6 +327,7 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 
 	// ---- clips ----
 	std::vector<ModelClipRef> clipRefs;
+	std::vector<std::string> clipNamesList;
 	std::vector<std::string> clipNotes;
 	std::vector<std::string> threatNotes;
 	std::set<u32> clipNames;
@@ -453,7 +456,7 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 			ClipFight cf;
 			std::memset(&cf, 0xFF, sizeof(cf));
 			cf.pad = 0;
-			cf.reserved = 0;
+			cf.reserved = u16(clip.fightModeValue >= 0 ? std::min(clip.fightModeValue, 6) : 0xFFFF);
 			cf.reserved2 = 0;
 			const auto frame = [&](int f) { return u16(std::clamp(f, 0, int(frames) - 1)); };
 			cf.hits = u8(std::min<size_t>(clip.hits.size(), CLIP_FIGHT_BLOWS));
@@ -478,6 +481,7 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 		pak.add(entry, ASSET_CLIP, blob);
 		clipBytes += blob.size();
 		clipRefs.push_back({hashName(clip.name.c_str()), hashName(entry.c_str())});
+		clipNamesList.push_back(clip.name);
 		std::string fightNote;
 		if (!clip.hits.empty()) fightNote += format(" %zu blow%s", clip.hits.size(), clip.hits.size() == 1 ? "" : "s");
 		if (clip.parry.size() >= 2) fightNote += " parry";
@@ -488,6 +492,7 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 
 	// ---- blends ----
 	std::vector<ModelBlend> blends;
+	std::vector<std::string> blendNamesList, blendNextList;
 	std::string blendList;
 	for (const SrcAniBlend& b : model.blends) {
 		if (b.name.empty() || b.next.empty()) continue;
@@ -501,6 +506,8 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 		e.nextHash = hashName(b.next.c_str());
 		e.time = std::clamp(std::max(b.blendIn, b.blendOut), 0.0f, 5.0f);
 		blends.push_back(e);
+		blendNamesList.push_back(b.name);
+		blendNextList.push_back(b.next);
 		blendList += (blendList.empty() ? "" : ", ") + format("%s %.2fs", b.name.c_str(), double(e.time));
 	}
 
@@ -553,6 +560,7 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 		result.meshBytes = meshBlobSize(mh.vertexCount, mh.indexCount);
 	}
 	const bool sharedMesh = (mh.flags & MODELF_SHARED_MESH) != 0;
+	mh.flags |= MODELF_NAMES;
 	std::vector<u8> blob;
 	append(blob, mh);
 	for (const ModelNode& node : nodes) append(blob, node);
@@ -563,8 +571,41 @@ ModelBakeResult bakeModel(const SrcModel& model, const BakeOptions& opt, PakWrit
 		for (const WorldVertex& v : vertices) append(blob, v);
 		for (u16 i : indices) append(blob, i);
 	}
+	const u32 baseSize = modelBlobSize(mh);
+	if (blob.size() < baseSize || blob.size() >= baseSize + 4) throw std::logic_error("model layout");
 	while (blob.size() % 4) blob.push_back(0);
-	if (blob.size() != modelBlobSize(mh)) throw std::logic_error("model layout");
+	// fix233: preserve the names OpenGothic needs alongside the hashes the
+	// compact runtime tables carry.
+	if (nodeNames.size() != nodes.size() || clipNamesList.size() != clipRefs.size() ||
+	    blendNamesList.size() != blends.size() || blendNextList.size() != blends.size())
+		throw std::logic_error("model names layout");
+	std::vector<u8> pool(1, 0); // offset 0 is the empty string
+	std::vector<u32> nameOffsets;
+	nameOffsets.reserve(nodeNames.size() + clipNamesList.size() + 2 * blendNamesList.size());
+	const auto addName = [&](const std::string& s) -> u32 {
+		if (s.empty()) return 0;
+		const u32 at = u32(pool.size());
+		pool.insert(pool.end(), s.begin(), s.end());
+		pool.push_back(0);
+		return at;
+	};
+	for (const std::string& s : nodeNames) nameOffsets.push_back(addName(s));
+	for (const std::string& s : clipNamesList) nameOffsets.push_back(addName(s));
+	for (size_t i = 0; i < blendNamesList.size(); ++i) {
+		nameOffsets.push_back(addName(blendNamesList[i]));
+		nameOffsets.push_back(addName(blendNextList[i]));
+	}
+	ModelNamesHeader nh {};
+	nh.magic = MODEL_NAMES_MAGIC;
+	nh.version = MODEL_NAMES_VERSION;
+	nh.nodeCount = u16(nodeNames.size());
+	nh.clipCount = u16(clipNamesList.size());
+	nh.blendCount = u16(blendNamesList.size());
+	nh.stringBytes = u32(pool.size());
+	append(blob, nh);
+	for (u32 off : nameOffsets) append(blob, off);
+	blob.insert(blob.end(), pool.begin(), pool.end());
+	if (blob.size() != modelNamesOffset(mh) + modelNamesBlobSize(nh)) throw std::logic_error("model names layout");
 	pak.add("model/" + lowerName(model.name), ASSET_MODEL, blob);
 
 	result.parts = parts.size();

@@ -380,6 +380,9 @@ void addFightClips(SrcModel& model) {
 void buildSyntheticActor(SrcModel& model) {
 	model = SrcModel {};
 	model.name = "hero";
+	model.scriptName = "humans";
+	model.bodyName = "hum_body_naked0";
+	model.headName = "hum_head_pony";
 	model.nodes.resize(NODES);
 	for (int i = 0; i < NODES; ++i) {
 		model.nodes[size_t(i)].name = kRest[i].name;
@@ -1043,6 +1046,10 @@ bool buildSyntheticRig(const std::string& script, bool, const std::set<std::stri
 		model.notes.push_back("the synthetic scene has no '" + script + "'");
 		return false;
 	}
+	model.scriptName = script;
+	model.bodyName.clear();
+	model.headName.clear();
+	model.armorName.clear();
 	for (const SrcClip& clip : model.clips)
 		for (const std::string& prefix : families)
 			if (clip.name.compare(0, prefix.size(), prefix) == 0) keep.insert(clip.name);
@@ -1070,6 +1077,10 @@ bool buildSyntheticBody(const std::string& script, const std::string& mesh, int 
 		model.notes.push_back("the synthetic scene has no '" + script + "'");
 		return false;
 	}
+	model.scriptName = script;
+	model.bodyName = mesh;
+	model.headName.clear();
+	model.armorName.clear();
 	model.parts[0].material.name = mesh;
 	model.loadTexture = paintLook;
 	model.clips.clear();
@@ -1085,6 +1096,10 @@ bool buildSyntheticForm(const std::string& script, const std::string& mesh, int,
 		return false;
 	}
 	buildCreature(script, model);
+	model.scriptName = script;
+	model.bodyName = mesh;
+	model.headName.clear();
+	model.armorName.clear();
 	model.parts[0].material.texture = upperName(mesh);
 	model.parts[0].material.name = mesh;
 	model.loadTexture = paintLook;
@@ -1157,6 +1172,10 @@ bool buildSyntheticHead(const std::string& script, const std::string& head, int 
 	}
 	buildSyntheticActor(model);
 	model.parts.erase(model.parts.begin());
+	model.scriptName = script;
+	model.bodyName.clear();
+	model.headName = head;
+	model.armorName.clear();
 	model.parts[0].material.name = head;
 	model.parts[0].material.texture = upperName(head) + "_V" + std::to_string(tex) + "_C" + std::to_string(skin);
 	model.loadTexture = paintLook;
@@ -1174,6 +1193,10 @@ bool buildSyntheticOverlay(const std::string& base, const std::string& overlay, 
 	model.clips.erase(std::remove_if(model.clips.begin(), model.clips.end(), [&](const SrcClip& c) { return own.count(c.name) == 0; }),
 	                  model.clips.end());
 	for (SrcClip& c : model.clips) c.fps *= 0.5f;
+	model.scriptName = overlay;
+	model.bodyName.clear();
+	model.headName.clear();
+	model.armorName.clear();
 	return !model.clips.empty();
 }
 

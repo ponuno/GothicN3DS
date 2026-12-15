@@ -34,23 +34,21 @@ upstream. Никаких локальных правок внутри submodule 
 
 ## 3. Как устроена совместимость с upstream
 
-### 3.1. Out-of-tree overlay, а не правка submodule
+### 3.1. OpenGothic не меняем: адаптируем порт вокруг него
 
-При сборке исходники OpenGothic копируются в `build-og/opengothic-src/`, затем поверх
-кладётся содержимое `port/overlay/` (файлы с теми же относительными путями заменяют
-upstream-файлы), затем при необходимости применяются патчи из `port/patches/`. Сам
-`third_party/OpenGothic` при этом не меняется.
+**Исходники, заголовки и логика OpenGothic остаются нетронутыми.** Нельзя подменять
+`npc.h`, `world.h`, `gamescript.cpp`, `game.cpp` и другие файлы логики OpenGothic
+«упрощёнными заголовками» или форками: именно это снова превратило бы порт в переписывание
+и сломало бы совместимость с обновлениями. Наша задача — подстроить под OpenGothic наш
+рендер, платформу, загрузку данных и engine-сервисы.
 
-Почему так:
-
-- обновление upstream — это `git submodule update`, а не ручной merge сотен правок;
-- если upstream изменил файл, который мы заменяем/патчим, `scripts/opengothic_update.sh`
-  сразу показывает это до сборки;
-- наш код (адаптеры рендера, физики, звука, UI) живёт в `port/` и обновляется независимо;
-- всегда видно, что именно мы изменили относительно OpenGothic: `port/` + `port/patches/`.
-
-Правило: файл попадает в `overlay/` только если без замены нельзя; всё, что можно сделать
-через отдельный адаптер/заголовок/линковку, делается в `port/opengothic/`.
+При сборке исходники OpenGothic копируются в out-of-tree каталог сборки; сам
+`third_party/OpenGothic` не меняется. Всё, что не относится к логике OpenGothic
+(совместимый слой Tempest/движка, рендер PICA200, ввод, звук, файлы, платформенные
+обёртки), живёт в `port/opengothic/`. Каталоги `port/overlay/` и `port/patches/` — только
+аварийный механизм для точек, которые физически нельзя обойти снаружи; для файлов игровой
+логики OpenGothic они использоваться не должны. Любое пересечение с upstream показывает
+`scripts/opengothic_update.sh`.
 
 ### 3.2. Границы адаптера
 
@@ -129,12 +127,37 @@ scripts/opengothic_update.sh --build
 Submodule закреплён на проверенном commit, поэтому у пользователей и в CI всегда
 воспроизводимая версия. `--accept` нужен только для подготовки следующего обновления.
 
-## 6. Ближайшие практические шаги
+## 6. Сделано и ближайшие шаги
 
-1. Добавить CMake-цель `g3ds-og` (host) и собрать минимальный `GameScript` + ZenKit
-   `DaedalusVm` без рендера/физики/full World.
+Сделано (M0/M1, начальная точка):
+
+- `third_party/OpenGothic` поднят как submodule (`3b571ef`, read-only), вложенные
+  зависимости (ZenKit, Tempest, Bullet3, dmusic, TinySoundFont, rapidjson) инициализированы
+  без правок.
+- CMake-цель `g3og` компилирует **все** исходники `third_party/OpenGothic/common/`
+  (156 файлов: game, world, graphics, physics, sound, ui, utils, dmusic, bink, gothic,
+  resources, compatibility) без изменений исходного кода; в out-of-tree копии
+  подключается только `port/opengothic/compat/Tempest/Log` (граница движка Tempest).
+  Исключён только `common/graphics/shaders.cpp`: ему нужен сгенерированный
+  `glslangValidator`-ом `shader.h` (рендер-бэкенд, который заменит наш слой).
+- Библиотеки OpenGothic собраны из их же submodule-исходников без правок: ZenKit,
+  Bullet3 (`BulletDynamics`/`BulletCollision`/`LinearMath`), `dmusic` и `miniz`;
+  `g3og` линкует их. Остаток неразрешённых символов для полного host-бинаря — это
+  граница Tempest (рендер/UI/звук/система), которую реализует наш порт.
+- `test_og_script` (CTest `opengothic_script`) проходит на настоящем `GOTHIC.DAT`:
+  18 проверок, 0 ошибок; проверяет `zenkit::DaedalusVm`, символы `SELF/OTHER/ITEM/
+  VICTIM/HERO`, `SvmDefinitions` и `SpellDefinitions`.
+- `scripts/opengothic_build.sh` собирает `g3og` + `test_og_script`, проверяет чистоту
+  submodule и запускает smoke-тест; `scripts/opengothic_update.sh --build` вызывает его.
+
+Следующие шаги:
+
+1. Реализовать engine-адаптер (Tempest/Bullet/ZenKit + наши рендер/коллизии/звук/ввод)
+   для линковки реальных `GameScript`/`GameSession`/`World`/`Npc` из `g3og` без
+   изменения их кода; начать с headless host-запуска `GameScript` и startup-скриптов.
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
-   `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует».
+   `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
+   контроль для миграции.
 3. Зафиксировать формат обмена между `data.pak` и объектами `World`/`Npc` OpenGothic.
-4. После M1 — начать переносить NPC/диалоги по одному модулю, сверяя поведение на
-   `g3ds-host` с OpenGothic.
+4. После M1 — переносить NPC/диалоги/бой по одному модулю, сверяя поведение на
+   `g3ds-host` и OpenGothic.

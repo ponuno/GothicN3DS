@@ -1,0 +1,47 @@
+// Minimal Tempest::Log compatibility header for OpenGothic logic code.
+// Upstream sources use Tempest's logging in a few places; the port redirects
+// those calls to its own logger instead of pulling in the whole Tempest engine.
+#pragma once
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+namespace Tempest {
+
+struct Log {
+	template <class... A> static void d(const A&... a) { write("D", a...); }
+	template <class... A> static void w(const A&... a) { write("W", a...); }
+	template <class... A> static void e(const A&... a) { write("E", a...); }
+	template <class... A> static void i(const A&... a) { write("I", a...); }
+
+	template <class... A> static void write(const char* level, const A&... a) {
+		std::fputs("[og:", stderr);
+		std::fputs(level, stderr);
+		std::fputs("] ", stderr);
+		(writeOne(a), ...);
+		std::fputc('\n', stderr);
+	}
+
+private:
+	template <class T> static void writeOne(const T& v) {
+		if constexpr (std::is_convertible_v<const T&, std::string_view>) {
+			const std::string_view s = std::string_view(v);
+			if (const void* p = s.data()) std::fwrite(p, 1, s.size(), stderr);
+		} else if constexpr (std::is_arithmetic_v<T>) {
+			char buf[64];
+			if constexpr (std::is_integral_v<T>)
+				std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
+			else
+				std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
+			std::fputs(buf, stderr);
+		} else {
+			(void)v;
+			std::fputs("<?>", stderr);
+		}
+	}
+};
+
+} // namespace Tempest

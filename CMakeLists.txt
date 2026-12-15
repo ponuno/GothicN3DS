@@ -16,6 +16,7 @@ if (NOT CMAKE_BUILD_TYPE)
 endif ()
 
 option(G3DS_WITH_ZENKIT "Build the ZenGin importer (fetches ZenKit)" ON)
+option(G3DS_OPENGOTHIC "Build the OpenGothic-based logic core (host port)" ON)
 option(G3DS_BAKER_ONLY "Build only g3ds-bake (no runtime, no tests): for Windows, see windows/README.md" OFF)
 if (G3DS_BAKER_ONLY)
     set(G3DS_BUILD_TESTS OFF)
@@ -166,6 +167,10 @@ if (WIN32 AND G3DS_BAKER_ONLY)
     target_link_libraries(Gothic3DS-Baker PRIVATE comctl32 ole32 shell32 uuid)
     add_subdirectory(tools/dmrender)
     target_link_options(dmrender PRIVATE -static)
+endif ()
+
+if (G3DS_OPENGOTHIC AND G3DS_WITH_ZENKIT AND NOT G3DS_BAKER_ONLY)
+    add_subdirectory(port/opengothic)
 endif ()
 
 if (G3DS_BUILD_TESTS)

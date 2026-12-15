@@ -17,7 +17,7 @@ endif ()
 
 if (TARGET g3ds-og-host)
     # Skips (exit 0 with SKIP line) when Gothic data is not installed.
-    add_test(NAME opengothic_host COMMAND g3ds-og-host)
+    add_test(NAME opengothic_host COMMAND g3ds-og-host --out ${CMAKE_CURRENT_BINARY_DIR}/og_world.png)
 endif ()
 
 if (TARGET test_og_backend)

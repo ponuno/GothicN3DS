@@ -22,6 +22,8 @@
 #include "game/gamesession.h"
 #include "world/world.h"
 #include "world/objects/npc.h"
+#include "graphics/shaders.h"
+#include "graphics/renderer.h"
 
 #include <Tempest/Pixmap>
 
@@ -89,7 +91,7 @@ int runDataPak(const char* pakPath, const char* world, int frames, const char* o
 	return 0;
 }
 
-int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool hasG, std::string world) {
+int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool hasG, std::string world, const char* outPath) {
 	std::vector<const char*> args;
 	args.reserve(size_t(argc) + 2);
 	args.push_back(argv[0]);
@@ -97,7 +99,15 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 		args.push_back("-g");
 		args.push_back(defaultG);
 	}
-	for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
+	for (int i = 1; i < argc; ++i) {
+		const char* a = argv[i];
+		if (std::strcmp(a, "--pak") == 0 || std::strcmp(a, "--world") == 0 || std::strcmp(a, "--frames") == 0 ||
+		    std::strcmp(a, "--out") == 0) {
+			++i; // skip port option and its value
+			continue;
+		}
+		args.push_back(a);
+	}
 
 	CommandLine cmd(int(args.size()), args.data());
 	Tempest::Device& device = PortEngine::device();
@@ -106,6 +116,9 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	PortEngine::setAudioOut(&audio);
 
 	Resources resources(device);
+	Shaders shaders;
+	shaders.waitCompiler();
+	std::printf("shaders=real options=%d\n", int(Shaders::options().doShadows));
 	Gothic gothic;
 	gothic.setupGlobalScripts();
 	GameMusic music;
@@ -116,6 +129,26 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	auto* pl = session->player();
 	std::printf("world=%s npcs=%u hero=%s\n", w ? std::string(w->name()).c_str() : "(null)",
 	            w ? w->npcCount() : 0u, pl ? "yes" : "no");
+
+	if (outPath && *outPath && session->view() != nullptr) {
+		Renderer renderer;
+		constexpr int W = 400, H = 240;
+		Tempest::Attachment result = device.attachment(Tempest::TextureFormat::RGBA8, W, H, false);
+		Tempest::CommandBuffer cb = device.commandBuffer();
+		{
+			auto enc = cb.startEncoding(device);
+			renderer.draw(result, enc, 0, *session->view(), session->camera(), session->time(), session->tickCount());
+			enc.setDebugMarker("openGothic-frame");
+		}
+		Tempest::Pixmap frame = device.readPixels(result);
+		unsigned nonBlack = 0;
+		if (const auto* px = static_cast<const uint8_t*>(frame.data())) {
+			for (size_t i = 0; i + 3 < frame.dataSize(); i += 4)
+				if (px[i] || px[i + 1] || px[i + 2]) ++nonBlack;
+		}
+		frame.save(outPath, "png");
+		std::printf("renderer=OpenGothic frame=%s size=%ux%u nonblack=%u\n", outPath, frame.w(), frame.h(), nonBlack);
+	}
 	return 0;
 }
 
@@ -190,5 +223,8 @@ int main(int argc, const char** argv) {
 	std::string world;
 	for (int i = 1; i + 1 < argc; ++i)
 		if (std::strcmp(argv[i], "-w") == 0) world = argv[i + 1];
-	return runOpengothicHost(argc, argv, defaultG.c_str(), hasG, world);
+	std::string ogOut = "og_world.png";
+	for (int i = 1; i + 1 < argc; ++i)
+		if (std::strcmp(argv[i], "--out") == 0) ogOut = argv[i + 1];
+	return runOpengothicHost(argc, argv, defaultG.c_str(), hasG, world, ogOut.c_str());
 }

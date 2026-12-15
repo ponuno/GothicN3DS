@@ -56,7 +56,6 @@ target_compile_definitions(og_miniz PUBLIC MINIZ_NO_STDIO)
 
 # Upstream logic is compiled as it is (no edits, no replacements).
 file(GLOB_RECURSE OG_SOURCES "${OG_SRC}/common/*.cpp")
-list(FILTER OG_SOURCES EXCLUDE REGEX "/graphics/shaders\\.cpp$")
 
 add_library(g3og STATIC
     ${OG_SOURCES}
@@ -97,6 +96,7 @@ set(TEMPEST_PURE_SOURCES
     "${TEMPEST_ENGINE}/io/wfile.cpp"
     "${TEMPEST_ENGINE}/exceptions/exception.cpp"
     "${TEMPEST_ENGINE}/gapi/abstractgraphicsapi.cpp"
+    "${TEMPEST_ENGINE}/graphics/shader.cpp"
     "${TEMPEST_ENGINE}/graphics/texture2d.cpp"
     "${TEMPEST_ENGINE}/graphics/attachment.cpp"
     "${TEMPEST_ENGINE}/graphics/commandbuffer.cpp"
@@ -112,7 +112,6 @@ set(TEMPEST_PURE_SOURCES
 add_library(g3og_port OBJECT
     src/tempest_headless.cpp
     src/tempest_port_backend.cpp
-    src/og_shaders_stub.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(g3og_port PUBLIC

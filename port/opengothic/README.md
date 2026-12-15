@@ -32,8 +32,14 @@
   Tempest: math, IO, handles, Encoder). Запуск на оригинальных данных Gothic выполняет
   `GameSession` и startup-скрипты (`startup_global`, `startup_world`, `init_global`,
   `init_world`): на `world.zen` создаётся 1026 NPC и герой (`world=world.zen npcs=1026
-  hero=yes`). Шейдерный `common/graphics/shaders.cpp` заменён port-заглушкой
-  `src/og_shaders_stub.cpp` (рендер-бэкенд).
+  hero=yes`).
+- `common/graphics/shaders.cpp` теперь компилируется **без изменений** в составе `g3og`
+  (вместо заглушки `og_shaders_stub.cpp`, которая удалена); для сгенерированного upstream
+  `shader.h` используется тонкий port-заголовок `compat/shader.h`. Реальный
+  `Renderer`/`WorldView`/`Encoder<CommandBuffer>` выполняется на нашем Tempest-адаптере
+  и пишет кадр `400x240` (`renderer=OpenGothic ... nonblack=96000`); полноэкранные
+  проходы в CPU-адаптере выполняются как pass-through blit, геометрия сцены пока не
+  растеризуется нашим gfx_soft-бэкендом.
 
 - `src/tempest_port_backend.cpp` заменяет headless-заглушки реальным адаптером порта:
   - `Device`/`Texture2d`/`Attachment`/`ZBuffer`/`StorageImage`/`CommandBuffer` работают

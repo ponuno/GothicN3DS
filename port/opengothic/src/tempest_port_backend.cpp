@@ -17,6 +17,7 @@
 #include <Tempest/Sound>
 #include <Tempest/SoundDevice>
 #include <Tempest/SoundEffect>
+#include <Tempest/Shader>
 #include <Tempest/StorageImage>
 #include <Tempest/Swapchain>
 #include <Tempest/Texture2d>
@@ -44,6 +45,17 @@ struct PortTexture final : AbstractGraphicsApi::Texture {
 	NonUniqResId syncId() const override { return I_All; }
 };
 
+struct PortShader final : AbstractGraphicsApi::Shader {};
+struct PortPipeline final : AbstractGraphicsApi::Pipeline {
+	IVec3 workGroupSize() const override { return IVec3(1, 1, 1); }
+	size_t sizeofBuffer(size_t, size_t) const override { return 0; }
+};
+struct PortCompPipeline final : AbstractGraphicsApi::CompPipeline {
+	IVec3 workGroupSize() const override { return IVec3(1, 1, 1); }
+	size_t sizeofBuffer(size_t, size_t) const override { return 0; }
+};
+struct PortDescArray final : AbstractGraphicsApi::DescArray {};
+
 struct PortBuffer final : AbstractGraphicsApi::Buffer {
 	std::vector<uint8_t> bytes;
 	void update(const void* data, size_t off, size_t size) override {
@@ -64,9 +76,55 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 	AbstractGraphicsApi::Texture* colorTarget = nullptr;
 	AbstractGraphicsApi::Texture* depthTarget = nullptr;
 	Vec4 clearColor = {};
+	AbstractGraphicsApi::Texture* bindTex[32] = {};
 
-	void beginRendering(const Detail::FrameBufferDesc&, size_t, uint32_t, uint32_t) override {
+	void blitFullscreen() {
+		auto* dst = dynamic_cast<PortTexture*>(colorTarget);
+		if (dst == nullptr || dst->bytes.empty()) return;
+		PortTexture* src = nullptr;
+		for (size_t i = 0; i < 32; ++i) {
+			auto* t = dynamic_cast<PortTexture*>(bindTex[i]);
+			if (t == nullptr || t->bytes.empty()) continue;
+			if (src == nullptr) src = t;
+			if (t->w == dst->w && t->h == dst->h) { src = t; break; }
+		}
+		if (src == nullptr) return;
+		const size_t sbpp = std::max<size_t>(1, Pixmap::bppForFormat(src->frm));
+		const size_t dbpp = std::max<size_t>(4, Pixmap::bppForFormat(dst->frm));
+		if (dst->bytes.size() < size_t(dst->w) * dst->h * dbpp) dst->bytes.resize(size_t(dst->w) * dst->h * dbpp);
+		for (uint32_t y = 0; y < dst->h; ++y) {
+			uint32_t sy = src->h == dst->h ? y : (y * src->h) / dst->h;
+			for (uint32_t x = 0; x < dst->w; ++x) {
+				uint32_t sx = src->w == dst->w ? x : (x * src->w) / dst->w;
+				const size_t si = (size_t(sy) * src->w + sx) * sbpp;
+				const size_t di = (size_t(y) * dst->w + x) * dbpp;
+				for (size_t c = 0; c < dbpp; ++c)
+					dst->bytes[di + c] = c < 3 ? (c < sbpp ? src->bytes[si + std::min(c, sbpp - 1)] : 0) : 255;
+			}
+		}
+	}
+
+	void beginRendering(const Detail::FrameBufferDesc& fbo, size_t fboSize, uint32_t, uint32_t) override {
 		if (recording == false) recording = true;
+		colorTarget = fboSize > 0 ? fbo.att[0] : nullptr;
+		for (size_t i = 0; i < fboSize; ++i) {
+			if (fbo.desc[i].load != Tempest::AccessOp::Clear) continue;
+			auto* tex = dynamic_cast<PortTexture*>(fbo.att[i]);
+			if (tex == nullptr) continue;
+			const Vec4 c = fbo.desc[i].clear;
+			const uint8_t rgba[4] = {
+				uint8_t(std::clamp(c.x, 0.f, 1.f) * 255.f + 0.5f),
+				uint8_t(std::clamp(c.y, 0.f, 1.f) * 255.f + 0.5f),
+				uint8_t(std::clamp(c.z, 0.f, 1.f) * 255.f + 0.5f),
+				uint8_t(std::clamp(c.w, 0.f, 1.f) * 255.f + 0.5f),
+			};
+			const size_t bpp = std::max<size_t>(1, Pixmap::bppForFormat(tex->frm));
+			const size_t pixels = std::max<size_t>(1, size_t(tex->w) * tex->h * tex->d);
+			if (tex->bytes.size() < pixels * bpp) tex->bytes.resize(pixels * bpp, 0);
+			for (size_t px = 0; px < pixels; ++px)
+				for (size_t ch = 0; ch < bpp; ++ch)
+					tex->bytes[px * bpp + ch] = rgba[ch < 4 ? ch : 3];
+		}
 	}
 	void endRendering() override {}
 	void barrier(const AbstractGraphicsApi::SyncDesc&, const AbstractGraphicsApi::BarrierDesc*, size_t) override {}
@@ -78,14 +136,28 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 	void reset() override { recording = false; }
 	void setPipeline(AbstractGraphicsApi::Pipeline&) override {}
 	void setComputePipeline(AbstractGraphicsApi::CompPipeline&) override {}
-	void setBinding(size_t, AbstractGraphicsApi::Texture*, uint32_t, const ComponentMapping&, const Sampler&) override {}
-	void setBinding(size_t, AbstractGraphicsApi::Buffer*, size_t) override {}
-	void setBinding(size_t, AbstractGraphicsApi::DescArray*) override {}
-	void setBinding(size_t, AbstractGraphicsApi::AccelerationStructure*) override {}
+	void setBinding(size_t id, AbstractGraphicsApi::Texture* tex, uint32_t, const ComponentMapping&, const Sampler&) override {
+		if (id < 32) bindTex[id] = tex;
+	}
+	void setBinding(size_t id, AbstractGraphicsApi::Buffer*, size_t) override {
+		if (id < 32) bindTex[id] = nullptr;
+	}
+	void setBinding(size_t id, AbstractGraphicsApi::DescArray*) override {
+		if (id < 32) bindTex[id] = nullptr;
+	}
+	void setBinding(size_t id, AbstractGraphicsApi::AccelerationStructure*) override {
+		if (id < 32) bindTex[id] = nullptr;
+	}
 	void setBinding(size_t, const Sampler&) override {}
+	void setPushData(const void*, size_t) override {}
+	void setDebugMarker(std::string_view) override {}
 	void setViewport(const Rect&) override {}
 	void setScissor(const Rect&) override {}
-	void draw(const AbstractGraphicsApi::Buffer*, size_t, size_t, size_t, size_t, size_t) override {}
+	void dispatchMesh(size_t, size_t, size_t) override {}
+	void dispatchMeshIndirect(const AbstractGraphicsApi::Buffer&, size_t) override {}
+	void draw(const AbstractGraphicsApi::Buffer* vbo, size_t, size_t, size_t vertexCount, size_t, size_t) override {
+		if (vbo == nullptr && vertexCount >= 3) blitFullscreen();
+	}
 	void drawIndexed(const AbstractGraphicsApi::Buffer*, size_t, size_t, const AbstractGraphicsApi::Buffer&, Detail::IndexClass, size_t, size_t, size_t, size_t) override {}
 	void drawIndirect(const AbstractGraphicsApi::Buffer&, size_t) override {}
 	void dispatch(size_t, size_t, size_t) override {}
@@ -234,6 +306,11 @@ static AbstractGraphicsApi::Props g_props = []() {
 	AbstractGraphicsApi::Props p;
 	std::snprintf(p.name, sizeof(p.name), "Gothic3DS port software adapter");
 	p.type = DeviceType::Cpu;
+	p.setSamplerFormats(~0ull);
+	p.setAttachFormats(~0ull);
+	p.setDepthFormats(~0ull);
+	p.setStorageFormats(~0ull);
+	p.setAtomicFormats(~0ull);
 	return p;
 }();
 
@@ -321,11 +398,45 @@ Pixmap Device::readPixels(const Attachment& a, uint32_t mip) {
 Pixmap Device::readPixels(const StorageImage& s, uint32_t mip) {
 	return readPixels(s.tImpl, mip);
 }
-DescriptorArray Device::descriptors(const std::vector<const StorageBuffer*>&) { return DescriptorArray(); }
-DescriptorArray Device::descriptors(const std::vector<const Texture2d*>&) { return DescriptorArray(); }
+DescriptorArray Device::descriptors(const std::vector<const StorageBuffer*>&) {
+	return DescriptorArray(*this, new PortDescArray());
+}
+DescriptorArray Device::descriptors(const std::vector<const Texture2d*>&) {
+	return DescriptorArray(*this, new PortDescArray());
+}
 AccelerationStructure Device::blas(const std::vector<RtGeometry>&) { return AccelerationStructure(); }
 AccelerationStructure Device::blas(const RtGeometry*, size_t) { return AccelerationStructure(); }
 AccelerationStructure Device::tlas(const std::vector<RtInstance>&) { return AccelerationStructure(); }
+
+Shader Device::shader(RFile&) { return shader(nullptr, 0); }
+Shader Device::shader(const char*) { return shader(nullptr, 0); }
+Shader Device::shader(const char16_t*) { return shader(nullptr, 0); }
+Shader Device::shader(const void*, const size_t) {
+	AbstractGraphicsApi::PShader p(new PortShader());
+	return Shader(*this, std::move(p));
+}
+
+RenderPipeline Device::pipeline(Topology, const RenderState&, const Shader&, const Shader&) {
+	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+	return RenderPipeline(std::move(p));
+}
+RenderPipeline Device::pipeline(Topology, const RenderState&, const Shader&, const Shader&, const Shader&, const Shader&) {
+	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+	return RenderPipeline(std::move(p));
+}
+RenderPipeline Device::pipeline(Topology, const RenderState&, const Shader&, const Shader&, const Shader&) {
+	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+	return RenderPipeline(std::move(p));
+}
+RenderPipeline Device::pipeline(const RenderState&, const Shader&, const Shader&, const Shader&) {
+	AbstractGraphicsApi::PPipeline p(new PortPipeline());
+	return RenderPipeline(std::move(p));
+}
+ComputePipeline Device::pipeline(const Shader&) {
+	AbstractGraphicsApi::PCompPipeline p(new PortCompPipeline());
+	return ComputePipeline(std::move(p));
+}
+const Builtin& Device::builtin() const { return builtins; }
 
 Detail::VideoBuffer Device::createVideoBuffer(const void* data, size_t size, MemUsage, BufferHeap) {
 	AbstractGraphicsApi::PBuffer buf(new PortBuffer());

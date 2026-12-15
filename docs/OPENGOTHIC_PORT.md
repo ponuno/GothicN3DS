@@ -135,11 +135,15 @@ Submodule закреплён на проверенном commit, поэтому 
   зависимости (ZenKit, Tempest, Bullet3, dmusic, TinySoundFont, rapidjson) инициализированы
   без правок.
 - CMake-цель `g3og` компилирует **все** исходники `third_party/OpenGothic/common/`
-  (156 файлов: game, world, graphics, physics, sound, ui, utils, dmusic, bink, gothic,
-  resources, compatibility) без изменений исходного кода; в out-of-tree копии
-  подключается только `port/opengothic/compat/Tempest/Log` (граница движка Tempest).
-  Исключён только `common/graphics/shaders.cpp`: ему нужен сгенерированный
-  `glslangValidator`-ом `shader.h` (рендер-бэкенд, который заменит наш слой).
+  (включая `graphics/shaders.cpp` и `renderer.cpp`) без изменений исходного кода; на
+  границе движка подключаются `port/opengothic/compat/Tempest/Log` и
+  `port/opengothic/compat/shader.h` (замена сгенерированной таблицы шейдеров; port-рендер
+  не использует SPIR-V). Отдельной заглушки `Shaders` (`og_shaders_stub.cpp`) больше нет.
+- Реальный `Renderer`/`WorldView`/`Encoder<CommandBuffer>` выполняется на Tempest-адаптере:
+  `g3ds-og-host -g <Gothic>` пишет `og_world.png` 400x240
+  (`renderer=OpenGothic ... nonblack=96000`). Пока CPU-адаптер делает полноэкранные
+  проходы pass-through blit-ом; растеризация геометрии OpenGothic-мира нашим
+  `gfx_soft`/PICA-бэкендом — следующий шаг.
 - Библиотеки OpenGothic собраны из их же submodule-исходников без правок: ZenKit,
   Bullet3 (`BulletDynamics`/`BulletCollision`/`LinearMath`), `dmusic` и `miniz`;
   `g3og` линкует их. Остаток неразрешённых символов для полного host-бинаря — это
@@ -148,12 +152,12 @@ Submodule закреплён на проверенном commit, поэтому 
   18 проверок, 0 ошибок; проверяет `zenkit::DaedalusVm`, символы `SELF/OTHER/ITEM/
   VICTIM/HERO`, `SvmDefinitions` и `SpellDefinitions`.
 - Добавлен `g3ds-og-host`: реальные `Gothic`/`Resources`/`GameSession`/`GameScript`/
-  `World`/`Npc` из `g3og` слинкованы с портом границы Tempest (`src/tempest_headless.cpp`:
-  headless Device/Pixmap/Sound/UI + настоящие чистые исходники Tempest — math, IO,
-  handles, Encoder; `src/og_shaders_stub.cpp` — рендер-заглушка вместо `shaders.cpp`).
-  На оригинальной установке Gothic запускается `GameSession`, отрабатывают startup-скрипты;
-  проверено на `world.zen`: `world=world.zen npcs=1026 hero=yes` (exit 0). Без данных
-  Gothic тест печатает `SKIP` и завершается с кодом 0.
+  `World`/`Npc`/`Shaders`/`Renderer` из `g3og` слинкованы с портом границы Tempest
+  (`src/tempest_headless.cpp` + `src/tempest_port_backend.cpp` + чистые исходники
+  Tempest). На оригинальной установке Gothic запускается `GameSession`, отрабатывают
+  startup-скрипты; проверено на `world.zen`: `world=world.zen npcs=1026 hero=yes`
+  (exit 0), `Renderer` выдаёт кадр `400x240` с `nonblack=96000`. Без данных Gothic тест
+  печатает `SKIP` и завершается с кодом 0.
 - `src/tempest_port_backend.cpp`: headless-заглушки Tempest заменены адаптером порта —
   CPU-`Device`/`Texture2d`/`Attachment`/`CommandBuffer`, реальный `Pixmap` (DDS-загрузка,
   PNG-запись), `Sound` (WAV 8/16 бит) + `SoundEffect` через `g3::AudioOut`; проверка

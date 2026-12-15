@@ -1,0 +1,155 @@
+; World and character vertex shader (PICA200, assembled with picasso).
+; world_fade.v.pica is this plus the dissolve (see there).
+;
+; Input is the 16-byte vertex exactly as it sits in data.pak:
+;   v0  short4  quantised position; w: world vertices of a world baked with
+;               --ao / --wind carry occlusion (bits 0-7) and sway (bits 8-14), see g3ds/world.h
+;   v1  short2  fixed-point texture coordinate
+;   v2  ubyte4  world:     rgb = baked light, a = daylight weight (255 outdoors, 0 indoors)
+;               character: r, g = palette offsets of the two bones (slot * 3),
+;                          b = weight of the second bone, a = shade
+;
+; Position: chunk.w is the position step and chunk.xyz the origin (of the
+; chunk, or of the character) relative to a lattice point next to the eye.
+; For world geometry both the product and the sum are exact in the 24-bit
+; floats of this GPU (they are whole lattice steps, fewer than 2^17 of them),
+; so a vertex shared by two chunks leaves this step as the same number from
+; both and the seam between them cannot open.
+; modelView is the same for every draw call: the view rotation plus the small
+; offset from that lattice point to the eye.
+;
+; Characters (skinned = true): the position is first run through two bone
+; matrices and blended. bones holds three rows per bone; the vertex brings
+; the row offsets itself, so one mova addresses both.
+;
+; Light:  world: rgb * lerp(1, dayLight, weight); dayDelta holds dayLight - 1.
+;         character: skinLight * shade.
+; Fog:    linear, per vertex: factor = clamp(fogA - viewZ * fogB, 0, 1), 1 = clear.
+;         The factor travels in the colour alpha and is applied by the second
+;         TexEnv stage (see gfx_c3d.cpp). The sky pass sets fogA = 1, fogB = 0.
+;
+; Graphics+ (world geometry only; fx is zero for everything else):
+;   Ambient occlusion: light * (1 - occlusion * fx.w), the occlusion being the
+;   low byte of w as a fraction of 256.
+;   Wind (windy = true, the backend sets it for MATF_WIND materials): the corner
+;   moves sideways along fx.xy by its sway (the high byte of w) times a wave,
+;   x (1 - |x|) with x = 2 fract(fx.z + k (px + pz)) - 1 - a sine-like curve
+;   in -1/4..1/4, smooth at the joins. fx.z is the wave's phase at this chunk's
+;   origin (worked out on the CPU, so the wave runs on unbroken across chunks);
+;   k = consts.w is one wave per 8 m. The trunk's foot has sway 0 and stays put.
+
+.fvec projection[4], modelView[4]
+.fvec chunk         ; xyz = origin relative to the eye's lattice point, w = position step
+.fvec params        ; x = uv scale, y = 1/255, z = fogA, w = fogB
+.fvec dayDelta      ; xyz = dayLight - 1
+.fvec texOffset     ; xy = texture scroll offset (zw must be 0)
+.fvec skinLight     ; xyz = light on the character
+.fvec bones[78]     ; 26 bones, three rows of a 3x4 matrix each
+.fvec fx            ; Graphics+: xy = wind (cm per step of sway, times 4), z = wave phase, w = occlusion strength
+.bool skinned
+.bool windy
+
+.constf consts(0.0, 1.0, 0.00390625, 0.00125) ; 0, 1, 1/256, k = 1/800 cm (gfx.h WIND_WAVE_PER_CM)
+.alias zero consts.xxxx
+.alias one  consts.yyyy
+
+.out outpos position
+.out outtc0 texcoord0
+.out outclr color
+
+.alias inpos v0
+.alias intc  v1
+.alias inclr v2
+
+.proc main
+	; r0 = (position in chunk or model space, 1)
+	mul r0.xyz, chunk.www, inpos
+	mov r0.w,   one
+
+	ifu skinned
+		; r6, r7 = the position as each of the two bones sees it
+		mova a0.xy, inclr.xy
+		dp4 r6.x, bones[a0.x],   r0
+		dp4 r6.y, bones[a0.x+1], r0
+		dp4 r6.z, bones[a0.x+2], r0
+		dp4 r7.x, bones[a0.y],   r0
+		dp4 r7.y, bones[a0.y+1], r0
+		dp4 r7.z, bones[a0.y+2], r0
+		; r0 = r6 + (r7 - r6) * weight
+		add r7.xyz, r7.xyz, -r6.xyz
+		mul r8.x,   params.y, inclr.z
+		mul r7.xyz, r7.xyz, r8.xxx
+		add r0.xyz, r6.xyz, r7.xyz
+	.end
+
+	ifu windy
+		; r9.y = the sway of this corner (the high byte of w)
+		mul r9.x, consts.z, inpos.w
+		flr r9.y, r9.x
+		; r10.x = 2 fract(phase + k (x + z)) - 1
+		add r10.x, r0.x, r0.z
+		mul r10.x, consts.w, r10.x
+		add r10.x, fx.z, r10.x
+		flr r10.y, r10.x
+		add r10.x, r10.x, -r10.y
+		add r10.x, r10.x, r10.x
+		add r10.x, -consts.y, r10.x
+		; r10.x = x (1 - |x|) * sway
+		max r10.y, r10.x, -r10.x
+		add r10.y, consts.y, -r10.y
+		mul r10.x, r10.x, r10.y
+		mul r10.x, r10.x, r9.y
+		mul r11.xy, fx.xy, r10.xx
+		add r0.x, r0.x, r11.x
+		add r0.z, r0.z, r11.y
+	.end
+
+	; relative to the eye's lattice point
+	add r0.xyz, chunk.xyz, r0.xyz
+
+	; r1 = view-space position
+	dp4 r1.x, modelView[0], r0
+	dp4 r1.y, modelView[1], r0
+	dp4 r1.z, modelView[2], r0
+	dp4 r1.w, modelView[3], r0
+
+	dp4 outpos.x, projection[0], r1
+	dp4 outpos.y, projection[1], r1
+	dp4 outpos.z, projection[2], r1
+	dp4 outpos.w, projection[3], r1
+
+	mul r2, params.xxxx, intc
+	add r2, texOffset, r2
+	mov outtc0, r2
+
+	; fog factor
+	mul r3.x, params.w, r1.z
+	add r3.x, params.z, -r3.x
+	max r3.x, zero, r3.x
+	min r3.x, one,  r3.x
+
+	ifu skinned
+		; light * shade
+		mul r4.x,   params.y, inclr.w
+		mul r4.xyz, skinLight.xyz, r4.xxx
+	.else
+		; r4 = (light, weight), both 0..1
+		mul r4, params.yyyy, inclr
+		; r5 = 1 + weight * (dayLight - 1)
+		mul r5.xyz, dayDelta, r4.www
+		add r5.xyz, one, r5.xyz
+		mul r4.xyz, r4.xyz, r5.xyz
+		; ambient occlusion: * (1 - fract(w / 256) * strength)
+		mul r9.x, consts.z, inpos.w
+		flr r9.y, r9.x
+		add r9.x, r9.x, -r9.y
+		mul r9.x, fx.w, r9.x
+		add r9.x, consts.y, -r9.x
+		mul r4.xyz, r4.xyz, r9.xxx
+	.end
+
+	mov r4.w, r3.x
+	mov outclr, r4
+
+	end
+.end

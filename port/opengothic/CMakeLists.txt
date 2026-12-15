@@ -109,13 +109,14 @@ set(TEMPEST_PURE_SOURCES
     "${TEMPEST_ENGINE}/graphics/accelerationstructure.cpp"
     "${TEMPEST_ENGINE}/graphics/encoder.cpp")
 
-add_executable(g3ds-og-host
-    host_main.cpp
+add_library(g3og_port OBJECT
     src/tempest_headless.cpp
+    src/tempest_port_backend.cpp
     src/og_shaders_stub.cpp
     ${TEMPEST_PURE_SOURCES})
-set_target_properties(g3ds-og-host PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(g3ds-og-host PRIVATE
+set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_include_directories(g3og_port PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/compat"
     "${OG_SRC}/common"
     "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/game"
@@ -127,21 +128,34 @@ target_include_directories(g3ds-og-host PRIVATE
     "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/TinySoundFont"
     "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/dmusic/include"
     "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/dmusic/src"
-    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/edd-dbg/include")
-target_link_libraries(g3ds-og-host PRIVATE g3og)
+    "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/edd-dbg/include"
+    "${CMAKE_SOURCE_DIR}/third_party/stb"
+    "${CMAKE_SOURCE_DIR}/engine"
+    "${CMAKE_SOURCE_DIR}/platform/host"
+    "${CMAKE_SOURCE_DIR}/core/include")
+target_link_libraries(g3og_port PUBLIC g3og g3soft)
 if (WIN32)
-    target_link_libraries(g3ds-og-host PRIVATE shlwapi)
+    target_link_libraries(g3og_port PUBLIC shlwapi)
 endif ()
-target_compile_definitions(g3ds-og-host PRIVATE _USE_MATH_DEFINES DM_STATIC=1 MINIZ_NO_STDIO)
+target_compile_definitions(g3og_port PUBLIC _USE_MATH_DEFINES DM_STATIC=1 MINIZ_NO_STDIO)
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(g3ds-og-host PRIVATE -include stdexcept)
+    target_compile_options(g3og_port PRIVATE -Wall -Wextra -include stdexcept)
 elseif (MSVC)
-    target_compile_options(g3ds-og-host PRIVATE /FI stdexcept)
+    target_compile_options(g3og_port PRIVATE /FI stdexcept)
 endif ()
+
+add_executable(g3ds-og-host host_main.cpp)
+set_target_properties(g3ds-og-host PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+target_link_libraries(g3ds-og-host PRIVATE g3og_port)
 
 if (G3DS_BUILD_TESTS)
     add_executable(test_og_script test_og_script.cpp)
     set_target_properties(test_og_script PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_link_libraries(test_og_script PRIVATE g3og)
     target_compile_options(test_og_script PRIVATE -Wall -Wextra)
+
+    add_executable(test_og_backend test_og_backend.cpp)
+    set_target_properties(test_og_backend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_link_libraries(test_og_backend PRIVATE g3og_port)
+    target_compile_options(test_og_backend PRIVATE -Wall -Wextra)
 endif ()

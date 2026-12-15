@@ -154,14 +154,22 @@ Submodule закреплён на проверенном commit, поэтому 
   На оригинальной установке Gothic запускается `GameSession`, отрабатывают startup-скрипты;
   проверено на `world.zen`: `world=world.zen npcs=1026 hero=yes` (exit 0). Без данных
   Gothic тест печатает `SKIP` и завершается с кодом 0.
-- `scripts/opengothic_build.sh` собирает `g3og` + `test_og_script` + `g3ds-og-host`,
-  проверяет чистоту submodule и запускает smoke-тесты; `scripts/opengothic_update.sh --build`
-  вызывает его.
+- `src/tempest_port_backend.cpp`: headless-заглушки Tempest заменены адаптером порта —
+  CPU-`Device`/`Texture2d`/`Attachment`/`CommandBuffer`, реальный `Pixmap` (DDS-загрузка,
+  PNG-запись), `Sound` (WAV 8/16 бит) + `SoundEffect` через `g3::AudioOut`; проверка
+  `test_og_backend` — 19 проверок, 0 ошибок.
+- `g3ds-og-host --pak data.pak`: загрузка нашего `data.pak` через `g3::Pak`/`g3::App`,
+  рендер кадра `gfx_soft` (400x240) и сохранение PNG через `Tempest::Pixmap`. Проверено:
+  `data.pak=...synth.pak entries=416 script=yes ... frame=...png size=400x240
+  nonblack=96000 distinctColors=16`, PNG 92953 байта.
+- `scripts/opengothic_build.sh` собирает `g3og` + `test_og_script` + `test_og_backend` +
+  `g3ds-og-host`, проверяет чистоту submodule и запускает smoke-тесты; обновление —
+  `scripts/opengothic_update.sh --build`.
 
 Следующие шаги:
 
-1. Заменить headless-часть адаптера реальным рендером/коллизиями/звуком/вводом порта,
-   перевести загрузку мира/ресурсов с оригинальных файлов на `data.pak`.
+1. Перевести рендер сцены OpenGothic (`Shaders`/draw commands) на этот адаптер вместо
+   CPU-заглушек и подключить рендер мира OpenGothic из `data.pak`.
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
    `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
    контроль для миграции.

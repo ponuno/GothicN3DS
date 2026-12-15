@@ -44,6 +44,12 @@ bool materializeBakedScripts(const char* pakPath, const std::string& destDir,
 // reference the DDS textures materialized by materializeBakedTextures.
 bool materializeBakedWorlds(const char* pakPath, const std::string& destDir,
                             PakVfsStats* stats = nullptr, std::string* error = nullptr);
+// Translates static baked ASSET_MODEL entries ("model/item.<visual>", shared
+// or inline G3MS mesh) into <VISUAL>.MRM files under
+// <destDir>/_work/Data/Meshes/_compiled, which OpenGothic loads for item and
+// mover visual names such as "<visual>.3DS".
+bool materializeBakedModels(const char* pakPath, const std::string& destDir,
+                            PakVfsStats* stats = nullptr, std::string* error = nullptr);
 std::string makeUniqueTempDir(const char* tag);
 void removeDirTree(const std::string& dir);
 

@@ -172,7 +172,7 @@ Submodule закреплён на проверенном commit, поэтому 
   CPU-`Device`/`Texture2d`/`Attachment`/`CommandBuffer`, реальный `Pixmap` (DDS-загрузка,
   PNG-запись), `Sound` (WAV 8/16 бит) + `SoundEffect` через `g3::AudioOut`; CPU-эмуляция
   compute-проходов OpenGothic и растеризация G-buffer-геометрии через `gfx_soft`
-  (host) или `gfx_c3d` (3DS). В `test_og_backend` — 95 проверок, 0 ошибок; отдельный
+  (host) или `gfx_c3d` (3DS). В `test_og_backend` — 151 проверка, 0 ошибок; отдельный
   `test_og_pica` — 9 проверок реального PICA draw call через байткод шейдера mock3ds,
   0 ошибок.
 - `g3ds-og-host --pak data.pak`: загрузка нашего `data.pak` через `g3::Pak`/`g3::App`,
@@ -191,20 +191,26 @@ Submodule закреплён на проверенном commit, поэтому 
   `_work/Data/Textures/_compiled/<NAME>.DDS`; `bakedScriptToDat`/`materializeBakedScripts`
   конвертируют `ASSET_SCRIPT` (G3SC, с именами символов, которые текущий `g3ds-bake`
   кладёт в конец строкового пула) обратно в компилированный Daedalus `*.DAT` для
-  `zenkit::DaedalusVm`; `materializeBakedWorlds` (новый `src/baked_world.cpp`) собирает
-  `ASSET_WORLD` + `ASSET_CHUNK` + G3WN waynet в `_work/Data/Worlds/<NAME>.ZEN` (ZenKit
-  `World`: mesh/features/нормали, материалы с DDS-именами, BSP-лист, waypoints/edges/free
-  points). На реальном `gothic3ds-bake-outdata.pak` (`world/oldmine`: 59 чанков, 193365
-  треугольников, 98 текстур) в связке с базовым `vfs/` деревом запущен полный
-  `GameSession`: `baked_textures=98 baked_worlds=1`, `world=oldmine.zen npcs=96 hero=yes`,
-  `renderer=OpenGothic ... nonblack=95900 distinctColors=126`,
-  `raster=soft clusters=600/5861 draws=132 instances=791 tris=34523`. Пока не
-  транслируются `ASSET_MODEL`/`ASSET_CLIP` и объекты мира (VOB/NPC/items/triggers).
-- `test_og_backend` (CTest `opengothic_backend`): 95 проверок, 0 ошибок (включая
+  `zenkit::DaedalusVm`; `materializeBakedModels` (`src/baked_model.cpp`) переводит
+  статические `ASSET_MODEL` (`model/item.<visual>` с общим `G3MS` mesh) в
+  `<VISUAL>.MRM` для `Resources::loadMesh`; `materializeBakedWorlds` (новый
+  `src/baked_world.cpp`) собирает `ASSET_WORLD` + `ASSET_CHUNK` + G3WN waynet и объекты
+  мира (`items` -> `oCItem`, `mobs`/`mobinfo`/`chests` -> интерактивные VOB,
+  `triggers` -> `VTriggerWorldStart`/`VTriggerScript`/`VTrigger`/`VTriggerList`/`VMover`/
+  `VDoor`) в `_work/Data/Worlds/<NAME>.ZEN`. На реальном `gothic3ds-bake-outdata.pak`
+  (`world/oldmine`: 59 чанков, 193365 треугольников, 98 текстур) в связке с базовым
+  `vfs/` деревом запущен полный `GameSession`: `baked_textures=98 baked_models=376
+  baked_worlds=1`, `world=oldmine.zen npcs=96 hero=yes`,
+  `renderer=OpenGothic ... nonblack=95894 distinctColors=130`,
+  `raster=soft clusters=612/5873 draws=136 instances=820 tris=35756`. Пока не
+  транслируются `ASSET_CLIP`/анимированные модели персонажей (look-таблица и имена
+  костей) и часть VOB (NPC-spawn идёт из скриптов OpenGothic).
+- `test_og_backend` (CTest `opengothic_backend`): 151 проверка, 0 ошибок (включая
   синтетический OpenGothic material draw через `gfx_soft`, материализацию `vfs/` из
   G3PK, чтение файла/baked-текстуры через немодифицированный `Resources` OpenGothic,
-  трансляцию `ASSET_SCRIPT` в DAT с запуском VM/external и `ASSET_WORLD`/`ASSET_CHUNK`/
-  waynet в `.ZEN` с загрузкой через `zenkit::World`).
+  трансляцию `ASSET_SCRIPT` в DAT с запуском VM/external, `ASSET_MODEL` -> `.MRM` ->
+  `Resources::loadMesh` и `ASSET_WORLD`/`ASSET_CHUNK`/waynet/items/mobs/chests/triggers
+  в `.ZEN` с загрузкой через `zenkit::World`).
 - `test_og_pica` (CTest `opengothic_pica`): тот же Tempest-адаптер и material draw,
   слинкованный с `platform/3ds/gfx_c3d.cpp` + `tests/mock3ds`; проверяет PICA draw call,
   `WorldVertex`-упаковку, матрицу `mvp` с Y-flip, цвет/UV через байткод PICA-шейдера,
@@ -221,8 +227,9 @@ Submodule закреплён на проверенном commit, поэтому 
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
    `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
    контроль для миграции.
-3. Транслировать оставшиеся baked-ассеты `data.pak` (`ASSET_MODEL`/`ASSET_CLIP`, VOB/NPC/
-   items/triggers мира) в загрузчики `World`/`Resources` OpenGothic; перебейкать `data.pak`
-   текущим `g3ds-bake`, чтобы `ASSET_SCRIPT` содержал имена символов для конвертера DAT.
+3. Транслировать оставшиеся baked-ассеты `data.pak` (`ASSET_CLIP`/анимированные модели
+   персонажей и их look-таблицу) в загрузчики `World`/`Resources` OpenGothic; перебейкать
+   `data.pak` текущим `g3ds-bake`, чтобы `ASSET_SCRIPT` и имена объектов мира содержали
+   имена символов для конвертеров.
 4. После M1 — переносить NPC/диалоги/бой по одному модулю, сверяя поведение на
    `g3ds-host` и OpenGothic.

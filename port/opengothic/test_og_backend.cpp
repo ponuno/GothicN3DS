@@ -3,6 +3,8 @@
 #include "port_engine.h"
 #include "pak_vfs.h"
 #include "commandline.h"
+#include "graphics/mesh/protomesh.h"
+#include "graphics/shaders.h"
 #include "resources.h"
 #include "audio_host.h"
 #include "daedalus.h"
@@ -10,6 +12,7 @@
 #include "og_script.h"
 #include "g3ds/base.h"
 #include "g3ds/game.h"
+#include "g3ds/model.h"
 #include "g3ds/pak.h"
 #include "g3ds/tex.h"
 #include "g3ds/world.h"
@@ -30,8 +33,13 @@
 #include <Tempest/ZBuffer>
 
 #include <zenkit/DaedalusVm.hh>
+#include <zenkit/MultiResolutionMesh.hh>
 #include <zenkit/Stream.hh>
 #include <zenkit/World.hh>
+#include <zenkit/vobs/Misc.hh>
+#include <zenkit/vobs/MovableObject.hh>
+#include <zenkit/vobs/Trigger.hh>
+#include <zenkit/vobs/VirtualObject.hh>
 
 #include <algorithm>
 #include <cmath>
@@ -334,6 +342,9 @@ int main(int argc, char** argv) {
 		    "const int ANSWER = 42;\n"
 		    "const float HALF = 0.5;\n"
 		    "const string GREETING = \"hello-og\";\n"
+		    "const int ITFO_TESTITEM = 1;\n"
+		    "const int ITMI_TESTKEY = 2;\n"
+		    "const int TESTCHEST = 3;\n"
 		    "var int COUNTER;\n"
 		    "extern func int TESTEXTERN(var int X);\n"
 		    "func int ADD(var int A, var int B) { return A + B; }\n"
@@ -380,6 +391,93 @@ int main(int argc, char** argv) {
 			g3::og::Script fromFile;
 			CHECK(fromFile.loadFile(datPath.c_str(), true));
 			CHECK(fromFile.loaded() && fromFile.callInt("TESTCALL") == 50);
+		}
+		// Baked static ASSET_MODEL (shared G3MS mesh) -> ZenGin .MRM -> ZenKit/Resources.
+		{
+			const uint32_t meshHash = g3::hashName("mesh/testitem");
+			g3::ModelHeader mh {};
+			mh.magic = g3::MODEL_MAGIC;
+			mh.version = g3::MODEL_VERSION;
+			mh.nodeCount = 1;
+			mh.partCount = 1;
+			mh.clipCount = 0;
+			mh.flags = g3::MODELF_SHARED_MESH;
+			mh.vertexCount = 3;
+			mh.indexCount = 3;
+			mh.posScale = 0.01f;
+			mh.uvScale = 1.0f / 1024.0f;
+			mh.bbMin[0] = 0.0f; mh.bbMin[1] = 0.0f; mh.bbMin[2] = 0.0f;
+			mh.bbMax[0] = 20.0f; mh.bbMax[1] = 30.0f; mh.bbMax[2] = 10.0f;
+			mh.reserved = meshHash;
+			g3::ModelNode node {};
+			node.parent = -1;
+			g3::ModelPart part {};
+			part.texture = g3::hashName("tex/mat_probe");
+			part.boneCount = 1;
+			part.firstIndex = 0;
+			part.indexCount = 3;
+			part.bones[0] = 0;
+			std::vector<uint8_t> modelBlob(sizeof(mh) + sizeof(node) + sizeof(part));
+			uint8_t* mp = modelBlob.data();
+			std::memcpy(mp, &mh, sizeof(mh)); mp += sizeof(mh);
+			std::memcpy(mp, &node, sizeof(node)); mp += sizeof(node);
+			std::memcpy(mp, &part, sizeof(part));
+
+			g3::MeshHeader sh {};
+			sh.magic = g3::MESH_MAGIC;
+			sh.version = g3::MESH_VERSION;
+			sh.vertexCount = 3;
+			sh.indexCount = 3;
+			std::vector<uint8_t> meshBlob(g3::meshBlobSize(3, 3), 0);
+			uint8_t* sp = meshBlob.data();
+			std::memcpy(sp, &sh, sizeof(sh)); sp += sizeof(sh);
+			g3::WorldVertex wv[3] {};
+			wv[0].x = 0; wv[0].y = 0; wv[0].z = 0; wv[0].w = 1; wv[0].u = 0; wv[0].v = 0;
+			wv[1].x = 2000; wv[1].y = 3000; wv[1].z = 0; wv[1].w = 1; wv[1].u = 1024; wv[1].v = 0;
+			wv[2].x = 0; wv[2].y = 0; wv[2].z = 1000; wv[2].w = 1; wv[2].u = 0; wv[2].v = 1024;
+			std::memcpy(sp, wv, sizeof(wv)); sp += sizeof(wv);
+			const uint16_t midx[3] = {0, 1, 2};
+			std::memcpy(sp, midx, sizeof(midx));
+
+			g3::TexHeader th { };
+			uint8_t td[32] = {};
+			g3::texSolid(200, 100, 50, th, td);
+			std::vector<uint8_t> texPayload(sizeof(th) + sizeof(td));
+			std::memcpy(texPayload.data(), &th, sizeof(th));
+			std::memcpy(texPayload.data() + sizeof(th), td, sizeof(td));
+
+			const std::string modelPak = (root / "baked_model.pak").string();
+			CHECK(writePak(modelPak, {
+			    TestPakItem {"tex/mat_probe", g3::ASSET_TEXTURE, texPayload},
+			    TestPakItem {"mesh/testitem", g3::ASSET_MODEL, meshBlob},
+			    TestPakItem {"model/item.testitem", g3::ASSET_MODEL, modelBlob},
+			}));
+			PortEngine::PakVfsStats modelSt, modelTexSt;
+			CHECK(PortEngine::materializeBakedTextures(modelPak.c_str(), dest, &modelTexSt, &err));
+			CHECK(PortEngine::materializeBakedModels(modelPak.c_str(), dest, &modelSt, &err));
+			CHECK(modelSt.entries == 1 && modelTexSt.entries == 1);
+			const std::string mrmPath = (root / "_work" / "Data" / "Meshes" / "_compiled" / "TESTITEM.MRM").string();
+			std::ifstream min(mrmPath, std::ios::binary);
+			std::vector<uint8_t> mrmBytes((std::istreambuf_iterator<char>(min)), std::istreambuf_iterator<char>());
+			CHECK(mrmBytes.size() > 100);
+			auto mrd = zenkit::Read::from(reinterpret_cast<const std::byte*>(mrmBytes.data()), mrmBytes.size());
+			CHECK(mrd != nullptr);
+			if (mrd != nullptr) {
+				zenkit::MultiResolutionMesh loaded;
+				loaded.load(mrd.get());
+				CHECK(loaded.positions.size() == 3);
+				CHECK(loaded.sub_meshes.size() == 1);
+				if (loaded.sub_meshes.size() == 1) {
+					const zenkit::SubMesh& sub = loaded.sub_meshes[0];
+					CHECK(sub.triangles.size() == 1);
+					CHECK(sub.wedges.size() == 3);
+					CHECK(sub.mat.texture == "MAT_PROBE.DDS");
+					CHECK(std::fabs(loaded.positions[1].x - 20.0f) < 1e-4f);
+					CHECK(std::fabs(loaded.positions[1].y - 30.0f) < 1e-4f);
+					CHECK(std::fabs(sub.wedges[1].texture.x - 1.0f) < 1e-5f);
+					CHECK(sub.wedges[0].normal.x < -0.6f && sub.wedges[0].normal.y > 0.4f);
+				}
+			}
 		}
 		// Baked ASSET_WORLD + ASSET_CHUNK (+ waynet) -> ZenGin .ZEN -> ZenKit World.
 		{
@@ -482,11 +580,204 @@ int main(int argc, char** argv) {
 			std::memcpy(texPayload.data(), &texH, sizeof(texH));
 			std::memcpy(texPayload.data() + sizeof(texH), texD, sizeof(texD));
 
+			// Baked world objects: one item, a bed filed as a door, a locked
+			// container and script/mover/door triggers.
+			auto appendPod = [](std::vector<uint8_t>& v, const auto& pod) {
+				const size_t at = v.size();
+				v.resize(at + sizeof(pod));
+				std::memcpy(v.data() + at, &pod, sizeof(pod));
+			};
+			std::vector<uint8_t> itemsBlob;
+			{
+				g3::ItemsHeader ih {};
+				ih.magic = g3::ITEMS_MAGIC;
+				ih.version = g3::ITEMS_VERSION;
+				ih.count = 1;
+				g3::WorldItem wi {};
+				wi.pos[0] = 1; wi.pos[1] = 2; wi.pos[2] = 3;
+				wi.rot[1] = 0.70710678f; wi.rot[3] = 0.70710678f; // 90 degrees around Y
+				wi.instance = g3::hashName("ITFO_TESTITEM");
+				wi.amount = 1;
+				appendPod(itemsBlob, ih);
+				appendPod(itemsBlob, wi);
+			}
+			std::vector<uint8_t> mobsBlob, mobInfoBlob, chestsBlob, triggersBlob;
+			{
+				g3::MobsHeader mh {};
+				mh.magic = g3::MOBS_MAGIC;
+				mh.version = g3::MOBS_VERSION;
+				mh.mobCount = 2;
+				mh.slotCount = 2;
+				std::string names;
+				auto addName = [&](const char* text) {
+					const uint32_t at = uint32_t(names.size());
+					names += text;
+					names.push_back('\0');
+					return at;
+				};
+				const uint32_t bedOff = addName("BEDLOW");
+				const uint32_t chestOff = addName("CHESTBIG");
+				g3::WorldMob mobs[2] {};
+				mobs[0].pos[0] = 10; mobs[0].pos[1] = 20; mobs[0].pos[2] = 30;
+				mobs[0].yaw = 1.5707963f;
+				mobs[0].schemeHash = g3::hashName("BEDLOW");
+				mobs[0].scheme = bedOff;
+				mobs[0].firstSlot = 0; mobs[0].slotCount = 1; mobs[0].states = 1;
+				mobs[1].pos[0] = 40; mobs[1].pos[1] = 50; mobs[1].pos[2] = 60;
+				mobs[1].yaw = 0.0f;
+				mobs[1].schemeHash = g3::hashName("CHESTBIG");
+				mobs[1].scheme = chestOff;
+				mobs[1].firstSlot = 1; mobs[1].slotCount = 1; mobs[1].states = 0;
+				g3::MobSlot slots[2] {};
+				slots[0].pos[0] = 12; slots[0].pos[1] = 20; slots[0].pos[2] = 32; slots[0].kind = g3::MOB_SLOT_FRONT;
+				slots[1].pos[0] = 42; slots[1].pos[1] = 50; slots[1].pos[2] = 62;
+				while (names.size() % 4) names.push_back('\0');
+				mh.nameBytes = uint32_t(names.size());
+				appendPod(mobsBlob, mh);
+				for (const auto& m : mobs) appendPod(mobsBlob, m);
+				for (const auto& s : slots) appendPod(mobsBlob, s);
+				mobsBlob.insert(mobsBlob.end(), names.begin(), names.end());
+
+				std::string infoNames(1, '\0');
+				auto addInfo = [&](const char* text) {
+					const uint32_t at = uint32_t(infoNames.size());
+					infoNames += text;
+					infoNames.push_back('\0');
+					return at;
+				};
+				const uint32_t focusBed = addInfo("BED");
+				const uint32_t focusChest = addInfo("Chest");
+				const uint32_t ownerName = addInfo("TESTOWNER");
+				const uint32_t guildName = addInfo("GIL_TEST");
+				while (infoNames.size() % 4) infoNames.push_back('\0');
+				g3::MobInfoHeader ih {};
+				ih.magic = g3::MOBINFO_MAGIC;
+				ih.version = g3::MOBINFO_VERSION;
+				ih.count = 2;
+				ih.nameBytes = uint32_t(infoNames.size());
+				g3::WorldMobInfo infos[2] {};
+				infos[0].focus = focusBed;
+				infos[0].kind = g3::MOBKIND_DOOR; // a bed filed as a door
+				infos[1].focus = focusChest;
+				infos[1].kind = g3::MOBKIND_CONTAINER;
+				infos[1].owner = ownerName;
+				infos[1].ownerGuild = guildName;
+				appendPod(mobInfoBlob, ih);
+				for (const auto& i : infos) appendPod(mobInfoBlob, i);
+				mobInfoBlob.insert(mobInfoBlob.end(), infoNames.begin(), infoNames.end());
+
+				std::string chestNames;
+				auto addChestName = [&](const char* text) {
+					const uint32_t at = uint32_t(chestNames.size());
+					chestNames += text;
+					chestNames.push_back('\0');
+					return at;
+				};
+				const uint32_t pickOff = addChestName("LRRL");
+				const uint32_t contentsOff = addChestName("ITFO_TESTITEM:3");
+				while (chestNames.size() % 4) chestNames.push_back('\0');
+				g3::ChestsHeader chh {};
+				chh.magic = g3::CHESTS_MAGIC;
+				chh.version = g3::CHESTS_VERSION;
+				chh.count = 1;
+				chh.nameBytes = uint32_t(chestNames.size());
+				g3::WorldChest chest {};
+				chest.mob = 1;
+				chest.flags = g3::CHEST_LOCKED;
+				chest.key = g3::hashName("ITMI_TESTKEY");
+				chest.pick = pickOff;
+				chest.contents = contentsOff;
+				chest.name = g3::hashName("TESTCHEST");
+				appendPod(chestsBlob, chh);
+				appendPod(chestsBlob, chest);
+				chestsBlob.insert(chestsBlob.end(), chestNames.begin(), chestNames.end());
+
+				std::string tnames(1, '\0');
+				auto addTName = [&](const char* text) {
+					const uint32_t at = uint32_t(tnames.size());
+					tnames += text;
+					tnames.push_back('\0');
+					return at;
+				};
+				const uint32_t nStart = addTName("EVT_START");
+				const uint32_t nTarget = addTName("EVT_TARGET");
+				const uint32_t nScript = addTName("EVT_SCRIPT");
+				const uint32_t nFunction = addTName("EVT_FUNCTION");
+				const uint32_t nGate = addTName("EVT_GATE");
+				const uint32_t nGateVis = addTName("oc_lob_gate_big");
+				const uint32_t nSfxOpen = addTName("SFX_OPEN");
+				const uint32_t nDoor = addTName("EVT_DOOR");
+				const uint32_t nDoorKey = addTName("ITKE_TESTKEY");
+				const uint32_t nDoorVis = addTName("door_wooden");
+				const uint32_t nDoorPick = addTName("RLRL");
+				while (tnames.size() % 4) tnames.push_back('\0');
+				g3::TriggersHeader th {};
+				th.magic = g3::TRIGGERS_MAGIC;
+				th.version = g3::TRIGGERS_VERSION;
+				th.count = 4;
+				th.keyCount = 4;
+				th.nameBytes = uint32_t(tnames.size());
+				th.collisionTris = 0;
+				g3::WorldTrigger trigs[4] {};
+				trigs[0].kind = g3::TRG_WORLDSTART;
+				trigs[0].flags = g3::TRGF_FIRE_ONCE;
+				trigs[0].name = nStart;
+				trigs[0].target = nTarget;
+				trigs[0].maxActivations = -1;
+				trigs[1].kind = g3::TRG_SCRIPT;
+				trigs[1].flags = g3::TRGF_START_ENABLED | g3::TRGF_REACT_TRIGGER | g3::TRGF_RESPOND_PC;
+				trigs[1].name = nScript;
+				trigs[1].target = nFunction;
+				trigs[1].maxActivations = -1;
+				trigs[1].bbMin[0] = 0; trigs[1].bbMin[1] = 0; trigs[1].bbMin[2] = 0;
+				trigs[1].bbMax[0] = 10; trigs[1].bbMax[1] = 10; trigs[1].bbMax[2] = 10;
+				trigs[2].kind = g3::TRG_MOVER;
+				trigs[2].behavior = 1;
+				trigs[2].flags = g3::TRGF_START_ENABLED | g3::TRGF_SEND_UNTRIGGER | g3::TRGF_REACT_TRIGGER | g3::TRGF_AUTO_ROTATE;
+				trigs[2].name = nGate;
+				trigs[2].target = nTarget;
+				trigs[2].visual = nGateVis;
+				trigs[2].maxActivations = -1;
+				trigs[2].retriggerDelay = 0.5f;
+				trigs[2].fireDelay = 0.25f;
+				trigs[2].first = 0;
+				trigs[2].count = 2;
+				trigs[2].speedMode = 1;
+				trigs[2].lerp = 1;
+				trigs[2].speed = 0.002f;
+				trigs[2].stayOpen = 3.0f;
+				trigs[2].sfx[0] = nSfxOpen;
+				trigs[3].kind = g3::TRG_DOOR;
+				trigs[3].flags = g3::TRGF_START_ENABLED | g3::TRGF_LOCKED;
+				trigs[3].name = nDoor;
+				trigs[3].target = nDoorKey;
+				trigs[3].visual = nDoorVis;
+				trigs[3].maxActivations = -1;
+				trigs[3].first = 2;
+				trigs[3].count = 2;
+				trigs[3].sfx[0] = nDoorPick;
+				g3::MoverKey keys[4] {};
+				keys[0].pos[0] = 100; keys[0].pos[1] = 0; keys[0].pos[2] = 200; keys[0].rot[3] = 1;
+				keys[1].pos[0] = 110; keys[1].pos[1] = 0; keys[1].pos[2] = 200; keys[1].rot[3] = 1;
+				keys[2].pos[0] = 50; keys[2].pos[1] = 0; keys[2].pos[2] = 60; keys[2].rot[3] = 1;
+				keys[3].pos[0] = 55; keys[3].pos[1] = 0; keys[3].pos[2] = 60; keys[3].rot[3] = 1;
+				appendPod(triggersBlob, th);
+				for (const auto& tr : trigs) appendPod(triggersBlob, tr);
+				for (const auto& k : keys) appendPod(triggersBlob, k);
+				triggersBlob.insert(triggersBlob.end(), tnames.begin(), tnames.end());
+			}
+
 			const std::string worldPak = (root / "baked_world.pak").string();
 			CHECK(writePak(worldPak, {
 			    TestPakItem {"tex/mat_probe", g3::ASSET_TEXTURE, texPayload},
+			    TestPakItem {"script/gothic", g3::ASSET_SCRIPT, scriptImage},
 			    TestPakItem {worldEntry + "/0", g3::ASSET_CHUNK, chunkBlob},
 			    TestPakItem {worldEntry + "/waynet", g3::ASSET_META, netBlob},
+			    TestPakItem {worldEntry + "/items", g3::ASSET_META, itemsBlob},
+			    TestPakItem {worldEntry + "/mobs", g3::ASSET_META, mobsBlob},
+			    TestPakItem {worldEntry + "/mobinfo", g3::ASSET_META, mobInfoBlob},
+			    TestPakItem {worldEntry + "/chests", g3::ASSET_META, chestsBlob},
+			    TestPakItem {worldEntry + "/triggers", g3::ASSET_META, triggersBlob},
 			    TestPakItem {worldEntry, g3::ASSET_WORLD, worldBlob},
 			}));
 			PortEngine::PakVfsStats worldSt, worldTexSt;
@@ -542,6 +833,76 @@ int main(int argc, char** argv) {
 						CHECK(startPt->direction.x > 0.99f);
 					}
 				}
+				const zenkit::VItem* item = nullptr;
+				const zenkit::VBed* bed = nullptr;
+				const zenkit::VContainer* container = nullptr;
+				const zenkit::VTriggerWorldStart* worldStart = nullptr;
+				const zenkit::VTriggerScript* triggerScript = nullptr;
+				const zenkit::VMover* mover = nullptr;
+				const zenkit::VDoor* door = nullptr;
+				for (const auto& vp : loaded.world_vobs) {
+					if (auto p = std::dynamic_pointer_cast<zenkit::VItem>(vp)) item = p.get();
+					else if (auto p = std::dynamic_pointer_cast<zenkit::VBed>(vp)) bed = p.get();
+					else if (auto p = std::dynamic_pointer_cast<zenkit::VContainer>(vp)) container = p.get();
+					else if (auto p = std::dynamic_pointer_cast<zenkit::VTriggerWorldStart>(vp)) worldStart = p.get();
+					else if (auto p = std::dynamic_pointer_cast<zenkit::VTriggerScript>(vp)) triggerScript = p.get();
+					else if (auto p = std::dynamic_pointer_cast<zenkit::VMover>(vp)) mover = p.get();
+					else if (auto p = std::dynamic_pointer_cast<zenkit::VDoor>(vp)) door = p.get();
+				}
+				CHECK(loaded.world_vobs.size() == 7);
+				CHECK(item != nullptr);
+				if (item != nullptr) {
+					CHECK(item->instance == "ITFO_TESTITEM");
+					CHECK(std::fabs(item->position.x - 1.0f) < 1e-4f && std::fabs(item->position.y - 2.0f) < 1e-4f &&
+					      std::fabs(item->position.z - 3.0f) < 1e-4f);
+					CHECK(item->rotation.columns[2].x > 0.999f); // 90 degrees around Y
+				}
+				CHECK(bed != nullptr);
+				if (bed != nullptr) {
+					CHECK(bed->name == "BED" && bed->state_count == 1);
+					CHECK(bed->visual != nullptr && !bed->show_visual);
+					CHECK(std::fabs(bed->position.x - 10.0f) < 1e-4f && bed->rotation.columns[2].x > 0.999f);
+				}
+				CHECK(container != nullptr);
+				if (container != nullptr) {
+					CHECK(container->name == "Chest");
+					CHECK(container->locked && container->key == "ITMI_TESTKEY");
+					CHECK(container->pick_string == "LRRL");
+					CHECK(container->contents == "ITFO_TESTITEM:3");
+					CHECK(container->vob_name == "TESTCHEST");
+					CHECK(container->owner == "TESTOWNER" && container->owner_guild == "GIL_TEST");
+					CHECK(container->visual != nullptr && !container->show_visual);
+				}
+				CHECK(worldStart != nullptr);
+				if (worldStart != nullptr) {
+					CHECK(worldStart->target == "EVT_TARGET" && worldStart->fire_once);
+					CHECK(worldStart->vob_name == "EVT_START");
+				}
+				CHECK(triggerScript != nullptr);
+				if (triggerScript != nullptr) {
+					CHECK(triggerScript->function == "EVT_FUNCTION");
+					CHECK(triggerScript->start_enabled && triggerScript->react_to_on_trigger && triggerScript->respond_to_pc);
+					CHECK(triggerScript->vob_name == "EVT_SCRIPT");
+					CHECK(std::fabs(triggerScript->bbox.max.x - 10.0f) < 1e-4f);
+				}
+				CHECK(mover != nullptr);
+				if (mover != nullptr) {
+					CHECK(mover->keyframes.size() == 2);
+					CHECK(std::fabs(mover->position.x - 100.0f) < 1e-4f);
+					CHECK(mover->visual != nullptr && mover->visual->name == "oc_lob_gate_big.3DS" && mover->show_visual);
+					CHECK(mover->behavior == zenkit::MoverBehavior::TRIGGER_CONTROL);
+					CHECK(mover->lerp_mode == zenkit::MoverLerpType::LINEAR);
+					CHECK(mover->speed_mode == zenkit::MoverSpeedType::SLOW_START_END); // (autoRotate is G2-only in ZenKit)
+					CHECK(std::fabs(mover->speed - 0.002f) < 1e-5f && std::fabs(mover->stay_open_time_sec - 3.0f) < 1e-4f);
+					CHECK(mover->sfx_open_start == "SFX_OPEN");
+					if (mover->keyframes.size() == 2) CHECK(std::fabs(mover->keyframes[1].position.x - 110.0f) < 1e-4f);
+				}
+				CHECK(door != nullptr);
+				if (door != nullptr) {
+					CHECK(door->locked && door->key == "ITKE_TESTKEY" && door->pick_string == "RLRL");
+					CHECK(door->visual != nullptr && door->visual->name == "door_wooden.3DS" && door->show_visual);
+					CHECK(std::fabs(door->position.x - 50.0f) < 1e-4f && door->vob_name == "EVT_DOOR");
+				}
 			}
 		}
 		if (!gRoot.empty()) {
@@ -551,6 +912,8 @@ int main(int argc, char** argv) {
 			for (int i = 0; i < argc; ++i) cmdArgs.push_back(argv[i]);
 			CommandLine cmdLine(argc, cmdArgs.data());
 			Resources resources(PortEngine::device());
+			Shaders shaders;
+			shaders.waitCompiler();
 			Resources::mountWork(root / "_work");
 			CHECK(Resources::hasFile("Probe.TXT"));
 			std::vector<uint8_t> dat;
@@ -564,6 +927,9 @@ int main(int argc, char** argv) {
 				const auto* p = static_cast<const uint8_t*>(pm.data());
 				CHECK(p != nullptr && p[0] > 150 && p[1] > 60 && p[2] < 100);
 			}
+			const ProtoMesh* itemMesh = Resources::loadMesh("TESTITEM.3DS");
+			CHECK(itemMesh != nullptr);
+			if (itemMesh != nullptr) CHECK(itemMesh->bbox() != nullptr);
 		}
 		fs::remove_all(root, ec);
 	}

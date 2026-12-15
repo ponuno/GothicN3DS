@@ -3,12 +3,18 @@
 #include "pak_vfs.h"
 #include "g3ds/game.h"
 #include "g3ds/pak.h"
+#include "g3ds/script.h"
 #include "g3ds/world.h"
 
 #include <zenkit/Archive.hh>
 #include <zenkit/Mesh.hh>
+#include <zenkit/ModelAnimation.hh>
 #include <zenkit/Stream.hh>
 #include <zenkit/World.hh>
+#include <zenkit/vobs/Misc.hh>
+#include <zenkit/vobs/MovableObject.hh>
+#include <zenkit/vobs/Trigger.hh>
+#include <zenkit/vobs/VirtualObject.hh>
 #include <zenkit/world/BspTree.hh>
 #include <zenkit/world/WayNet.hh>
 
@@ -21,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -159,13 +166,499 @@ std::shared_ptr<zenkit::WayNet> translateWayNet(g3::Pak& pak, const std::string&
 	return net;
 }
 
+void collectScriptNames(g3::Pak& pak, std::unordered_map<uint32_t, std::string>& names) {
+	const g3::PakEntry* e = pak.find("script/gothic");
+	if (e == nullptr || e->type != g3::ASSET_SCRIPT || e->size < sizeof(g3::ScriptHeader)) return;
+	std::vector<uint8_t> blob(e->size);
+	if (!pak.read(*e, blob.data())) return;
+	g3::ScriptHeader h {};
+	std::memcpy(&h, blob.data(), sizeof(h));
+	if (h.magic != g3::SCRIPT_MAGIC || h.symbolCount == 0 || h.reserved[1] == 0 ||
+	    uint64_t(h.reserved[0]) + h.reserved[1] > h.stringBytes)
+		return;
+	const uint64_t atSymbols = sizeof(g3::ScriptHeader);
+	const uint64_t atData = atSymbols + uint64_t(h.symbolCount) * sizeof(g3::ScriptSymbol) +
+	                        uint64_t(h.functionCount) * sizeof(g3::ScriptFunction) +
+	                        uint64_t(h.stateCount) * sizeof(g3::ScriptState) +
+	                        uint64_t(h.loopCount) * sizeof(g3::ScriptLoop);
+	const uint64_t atStrings = atData + uint64_t(h.dataCount) * 4u + uint64_t(h.stringCount) * 4u;
+	if (atStrings + h.stringBytes > blob.size()) return;
+	const uint8_t* namesBase = blob.data() + atStrings + h.reserved[0];
+	const size_t namesBytes = h.reserved[1];
+	size_t at = 0;
+	for (uint64_t i = 0; i < h.symbolCount; ++i) {
+		size_t end = at;
+		while (end < namesBytes && namesBase[end] != 0) ++end;
+		if (end >= namesBytes) return;
+		g3::ScriptSymbol s {};
+		std::memcpy(&s, blob.data() + atSymbols + i * sizeof(g3::ScriptSymbol), sizeof(s));
+		if (s.nameHash != 0 && end > at)
+			names.emplace(s.nameHash, std::string(reinterpret_cast<const char*>(namesBase + at), end - at));
+		at = end + 1;
+	}
+}
+
+std::string resolveName(const std::unordered_map<uint32_t, std::string>& names, uint32_t hash) {
+	if (hash == 0) return {};
+	const auto it = names.find(hash);
+	return it == names.end() ? std::string() : it->second;
+}
+
+void setYawRotation(zenkit::VirtualObject& v, float yaw) {
+	const float s = std::sin(yaw), c = std::cos(yaw);
+	v.rotation.columns[0] = zenkit::Vec3 {c, 0, -s};
+	v.rotation.columns[1] = zenkit::Vec3 {0, 1, 0};
+	v.rotation.columns[2] = zenkit::Vec3 {s, 0, c};
+}
+
+void setQuatRotation(zenkit::VirtualObject& v, const float q[4]) {
+	float x = q[0], y = q[1], z = q[2], w = q[3];
+	const float len = std::sqrt(x * x + y * y + z * z + w * w);
+	if (len > 1e-12f) {
+		x /= len; y /= len; z /= len; w /= len;
+	} else {
+		x = y = z = 0; w = 1;
+	}
+	const float xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+	v.rotation.columns[0] = zenkit::Vec3 {1 - 2 * (yy + zz), 2 * (xy + wz), 2 * (xz - wy)};
+	v.rotation.columns[1] = zenkit::Vec3 {2 * (xy - wz), 1 - 2 * (xx + zz), 2 * (yz + wx)};
+	v.rotation.columns[2] = zenkit::Vec3 {2 * (xz + wy), 2 * (yz - wx), 1 - 2 * (xx + yy)};
+}
+
+void attachPlaceholderVisual(zenkit::VirtualObject& v) {
+	v.visual = std::make_shared<zenkit::VisualMesh>();
+	v.visual->type = zenkit::VisualType::MESH;
+	v.visual->name.clear();
+	v.show_visual = false;
+}
+
+bool isBedScheme(const std::string& scheme) {
+	return scheme.find("BED") != std::string::npos || scheme.find("BETT") != std::string::npos;
+}
+
+void setTriggerState(zenkit::VTrigger& tr, const g3::WorldTrigger& wt) {
+	const bool start = (wt.flags & g3::TRGF_START_ENABLED) != 0;
+	const bool send = (wt.flags & g3::TRGF_SEND_UNTRIGGER) != 0;
+	const bool reactTrigger = (wt.flags & g3::TRGF_REACT_TRIGGER) != 0;
+	const bool reactTouch = (wt.flags & g3::TRGF_REACT_TOUCH) != 0;
+	const bool respondPc = (wt.flags & g3::TRGF_RESPOND_PC) != 0;
+	const bool respondNpc = (wt.flags & g3::TRGF_RESPOND_NPC) != 0;
+	tr.flags = uint8_t((start ? 1u : 0u) | (send ? 4u : 0u));
+	tr.filter_flags = uint8_t((reactTrigger ? 1u : 0u) | (reactTouch ? 2u : 0u) | (respondPc ? 16u : 0u) | (respondNpc ? 32u : 0u));
+	tr.start_enabled = start;
+	tr.send_untrigger = send;
+	tr.react_to_on_trigger = reactTrigger;
+	tr.react_to_on_touch = reactTouch;
+	tr.react_to_on_damage = false;
+	tr.respond_to_object = false;
+	tr.respond_to_pc = respondPc;
+	tr.respond_to_npc = respondNpc;
+	tr.max_activation_count = wt.maxActivations;
+	tr.retrigger_delay_sec = wt.retriggerDelay;
+	tr.fire_delay_sec = wt.fireDelay;
+	tr.damage_threshold = 0;
+}
+
+bool addItemVobs(g3::Pak& pak, const std::string& assetName, const std::unordered_map<uint32_t, std::string>& scriptNames,
+                 std::vector<std::shared_ptr<zenkit::VirtualObject>>& vobs, std::string* error) {
+	const std::string entry = assetName + "/items";
+	const g3::PakEntry* e = pak.find(entry.c_str());
+	if (e == nullptr) return true;
+	if (e->size < sizeof(g3::ItemsHeader)) {
+		if (error) *error = "items table is cut short";
+		return false;
+	}
+	std::vector<uint8_t> blob(e->size);
+	if (!pak.read(*e, blob.data())) return false;
+	g3::ItemsHeader h {};
+	std::memcpy(&h, blob.data(), sizeof(h));
+	if (h.magic != g3::ITEMS_MAGIC || h.version != g3::ITEMS_VERSION ||
+	    blob.size() != sizeof(g3::ItemsHeader) + size_t(h.count) * sizeof(g3::WorldItem)) {
+		if (error) *error = "items table is malformed";
+		return false;
+	}
+	for (uint32_t i = 0; i < h.count; ++i) {
+		g3::WorldItem it {};
+		std::memcpy(&it, blob.data() + sizeof(g3::ItemsHeader) + size_t(i) * sizeof(g3::WorldItem), sizeof(it));
+		const std::string inst = resolveName(scriptNames, it.instance);
+		if (inst.empty()) continue;
+		auto v = std::make_shared<zenkit::VItem>();
+		v->type = zenkit::VirtualObjectType::oCItem;
+		v->instance = inst;
+		v->position = zenkit::Vec3 {it.pos[0], it.pos[1], it.pos[2]};
+		setQuatRotation(*v, it.rot);
+		v->s_amount = it.amount;
+		vobs.push_back(std::move(v));
+	}
+	return true;
+}
+
+bool addMobVobs(g3::Pak& pak, const std::string& assetName, const std::unordered_map<uint32_t, std::string>& scriptNames,
+                std::vector<std::shared_ptr<zenkit::VirtualObject>>& vobs, std::string* error) {
+	auto fail = [&](const std::string& msg) {
+		if (error) *error = msg;
+		return false;
+	};
+	const std::string mobsEntry = assetName + "/mobs";
+	const g3::PakEntry* me = pak.find(mobsEntry.c_str());
+	if (me == nullptr) return true;
+	if (me->size < sizeof(g3::MobsHeader)) return fail("mobs table is cut short");
+	std::vector<uint8_t> mobBlob(me->size);
+	if (!pak.read(*me, mobBlob.data())) return fail("cannot read mobs table");
+	g3::MobsHeader mh {};
+	std::memcpy(&mh, mobBlob.data(), sizeof(mh));
+	const uint64_t mobsSize = uint64_t(sizeof(g3::MobsHeader)) + uint64_t(mh.mobCount) * sizeof(g3::WorldMob) +
+	                          uint64_t(mh.slotCount) * sizeof(g3::MobSlot) + mh.nameBytes;
+	if (mh.magic != g3::MOBS_MAGIC || mh.version != g3::MOBS_VERSION || mobBlob.size() != mobsSize)
+		return fail("mobs table is malformed");
+	const uint8_t* mobPtr = mobBlob.data() + sizeof(g3::MobsHeader);
+	const uint8_t* slotPtr = mobPtr + size_t(mh.mobCount) * sizeof(g3::WorldMob);
+	const char* mobNames = reinterpret_cast<const char*>(slotPtr + size_t(mh.slotCount) * sizeof(g3::MobSlot));
+
+	std::vector<g3::WorldMobInfo> infos;
+	const char* infoNames = nullptr;
+	uint32_t infoNameBytes = 0;
+	std::vector<uint8_t> infoBlob;
+	{
+		const std::string entry = assetName + "/mobinfo";
+		if (const g3::PakEntry* ie = pak.find(entry.c_str())) {
+			if (ie->size < sizeof(g3::MobInfoHeader)) return fail("mobinfo table is cut short");
+			infoBlob.resize(ie->size);
+			if (!pak.read(*ie, infoBlob.data())) return fail("cannot read mobinfo table");
+			g3::MobInfoHeader ih {};
+			std::memcpy(&ih, infoBlob.data(), sizeof(ih));
+			if (ih.magic != g3::MOBINFO_MAGIC || ih.version != g3::MOBINFO_VERSION || ih.count != mh.mobCount ||
+			    ih.nameBytes == 0 ||
+			    sizeof(g3::MobInfoHeader) + size_t(ih.count) * sizeof(g3::WorldMobInfo) + ih.nameBytes != infoBlob.size())
+				return fail("mobinfo table is malformed");
+			infos.resize(ih.count);
+			if (ih.count)
+				std::memcpy(infos.data(), infoBlob.data() + sizeof(g3::MobInfoHeader),
+				            size_t(ih.count) * sizeof(g3::WorldMobInfo));
+			infoNames = reinterpret_cast<const char*>(infoBlob.data() + sizeof(g3::MobInfoHeader) +
+			                                          size_t(ih.count) * sizeof(g3::WorldMobInfo));
+			infoNameBytes = ih.nameBytes;
+		}
+	}
+
+	std::vector<g3::WorldChest> chests;
+	const char* chestNames = nullptr;
+	uint32_t chestNameBytes = 0;
+	std::vector<uint8_t> chestBlob;
+	{
+		const std::string entry = assetName + "/chests";
+		if (const g3::PakEntry* ce = pak.find(entry.c_str())) {
+			if (ce->size < sizeof(g3::ChestsHeader)) return fail("chests table is cut short");
+			chestBlob.resize(ce->size);
+			if (!pak.read(*ce, chestBlob.data())) return fail("cannot read chests table");
+			g3::ChestsHeader ch {};
+			std::memcpy(&ch, chestBlob.data(), sizeof(ch));
+			if (ch.magic != g3::CHESTS_MAGIC || ch.version != g3::CHESTS_VERSION ||
+			    sizeof(g3::ChestsHeader) + size_t(ch.count) * sizeof(g3::WorldChest) + ch.nameBytes != chestBlob.size())
+				return fail("chests table is malformed");
+			chests.resize(ch.count);
+			if (ch.count)
+				std::memcpy(chests.data(), chestBlob.data() + sizeof(g3::ChestsHeader), size_t(ch.count) * sizeof(g3::WorldChest));
+			chestNames = reinterpret_cast<const char*>(chestBlob.data() + sizeof(g3::ChestsHeader) +
+			                                           size_t(ch.count) * sizeof(g3::WorldChest));
+			chestNameBytes = ch.nameBytes;
+		}
+	}
+
+	for (uint32_t i = 0; i < mh.mobCount; ++i) {
+		g3::WorldMob mob {};
+		std::memcpy(&mob, mobPtr + size_t(i) * sizeof(g3::WorldMob), sizeof(mob));
+		const std::string scheme = readCString(mobNames, mh.nameBytes, mob.scheme);
+		const g3::WorldMobInfo* info = i < infos.size() ? &infos[i] : nullptr;
+		uint8_t kind = info ? info->kind : uint8_t(g3::MOBKIND_INTER);
+		if (kind == g3::MOBKIND_DOOR && isBedScheme(scheme)) kind = g3::MOBKIND_BED;
+		const g3::WorldChest* chest = nullptr;
+		for (const g3::WorldChest& c : chests)
+			if (c.mob == i) { chest = &c; break; }
+
+		std::shared_ptr<zenkit::VMovableObject> v;
+		switch (kind) {
+		case g3::MOBKIND_BED: {
+			auto p = std::make_shared<zenkit::VBed>();
+			p->type = zenkit::VirtualObjectType::oCMobBed;
+			v = p;
+			break;
+		}
+		case g3::MOBKIND_FIRE: {
+			auto p = std::make_shared<zenkit::VFire>();
+			p->type = zenkit::VirtualObjectType::oCMobFire;
+			v = p;
+			break;
+		}
+		case g3::MOBKIND_SWITCH: {
+			auto p = std::make_shared<zenkit::VSwitch>();
+			p->type = zenkit::VirtualObjectType::oCMobSwitch;
+			v = p;
+			break;
+		}
+		case g3::MOBKIND_WHEEL: {
+			auto p = std::make_shared<zenkit::VWheel>();
+			p->type = zenkit::VirtualObjectType::oCMobWheel;
+			v = p;
+			break;
+		}
+		case g3::MOBKIND_CONTAINER: {
+			auto p = std::make_shared<zenkit::VContainer>();
+			p->type = zenkit::VirtualObjectType::oCMobContainer;
+			v = p;
+			break;
+		}
+		case g3::MOBKIND_DOOR: {
+			auto p = std::make_shared<zenkit::VDoor>();
+			p->type = zenkit::VirtualObjectType::oCMobDoor;
+			v = p;
+			break;
+		}
+		default: {
+			auto p = std::make_shared<zenkit::VInteractiveObject>();
+			p->type = zenkit::VirtualObjectType::oCMobInter;
+			v = p;
+			break;
+		}
+		}
+
+		v->position = zenkit::Vec3 {mob.pos[0], mob.pos[1], mob.pos[2]};
+		setYawRotation(*v, mob.yaw);
+		float lo[3] = {mob.pos[0], mob.pos[1], mob.pos[2]};
+		float hi[3] = {mob.pos[0], mob.pos[1], mob.pos[2]};
+		if (mob.firstSlot <= mh.slotCount && mob.slotCount <= mh.slotCount - mob.firstSlot) {
+			for (uint32_t k = 0; k < mob.slotCount; ++k) {
+				g3::MobSlot slot {};
+				std::memcpy(&slot, slotPtr + size_t(mob.firstSlot + k) * sizeof(g3::MobSlot), sizeof(slot));
+				for (int a = 0; a < 3; ++a) {
+					lo[a] = std::min(lo[a], slot.pos[a]);
+					hi[a] = std::max(hi[a], slot.pos[a]);
+				}
+			}
+		}
+		v->bbox.min = zenkit::Vec3 {lo[0] - 25.0f, lo[1], lo[2] - 25.0f};
+		v->bbox.max = zenkit::Vec3 {hi[0] + 25.0f, hi[1] + 160.0f, hi[2] + 25.0f};
+		attachPlaceholderVisual(*v);
+		v->vob_name = resolveName(scriptNames, chest ? chest->name : 0);
+		if (info) {
+			v->name = infoNames ? readCString(infoNames, infoNameBytes, info->focus) : std::string();
+			v->owner = infoNames ? readCString(infoNames, infoNameBytes, info->owner) : std::string();
+			v->owner_guild = infoNames ? readCString(infoNames, infoNameBytes, info->ownerGuild) : std::string();
+		} else {
+			v->name = scheme;
+		}
+
+		zenkit::VInteractiveObject& inter = static_cast<zenkit::VInteractiveObject&>(*v);
+		inter.state_count = mob.states;
+		if (info && infoNames) {
+			inter.target = readCString(infoNames, infoNameBytes, info->target);
+			inter.item = readCString(infoNames, infoNameBytes, info->useItem);
+			inter.condition_function = readCString(infoNames, infoNameBytes, info->condition);
+			inter.on_state_change_function = readCString(infoNames, infoNameBytes, info->onState);
+			inter.rewind = info->rewind != 0;
+		}
+		if (kind == g3::MOBKIND_CONTAINER) {
+			zenkit::VContainer& cont = static_cast<zenkit::VContainer&>(*v);
+			if (chest != nullptr) {
+				cont.locked = (chest->flags & g3::CHEST_LOCKED) != 0;
+				cont.key = resolveName(scriptNames, chest->key);
+				cont.pick_string = chestNames ? readCString(chestNames, chestNameBytes, chest->pick) : std::string();
+				cont.contents = chestNames ? readCString(chestNames, chestNameBytes, chest->contents) : std::string();
+				if (cont.vob_name.empty()) cont.vob_name = resolveName(scriptNames, chest->name);
+			}
+		}
+		vobs.push_back(std::move(v));
+	}
+	return true;
+}
+
+bool addTriggerVobs(g3::Pak& pak, const std::string& assetName,
+                    std::vector<std::shared_ptr<zenkit::VirtualObject>>& vobs, std::string* error) {
+	auto fail = [&](const std::string& msg) {
+		if (error) *error = msg;
+		return false;
+	};
+	const std::string entry = assetName + "/triggers";
+	const g3::PakEntry* e = pak.find(entry.c_str());
+	if (e == nullptr) return true;
+	if (e->size < sizeof(g3::TriggersHeader)) return fail("triggers table is cut short");
+	std::vector<uint8_t> blob(e->size);
+	if (!pak.read(*e, blob.data())) return fail("cannot read triggers table");
+	g3::TriggersHeader h {};
+	std::memcpy(&h, blob.data(), sizeof(h));
+	const uint64_t collTris = h.version >= 2 ? h.collisionTris : 0;
+	const uint64_t expect = uint64_t(sizeof(g3::TriggersHeader)) + uint64_t(h.count) * sizeof(g3::WorldTrigger) +
+	                        uint64_t(h.keyCount) * sizeof(g3::MoverKey) + uint64_t(h.targetCount) * sizeof(g3::TriggerTarget) +
+	                        collTris * 9u * 4u + h.nameBytes;
+	if (h.magic != g3::TRIGGERS_MAGIC || (h.version != 1 && h.version != 2) || blob.size() != expect)
+		return fail("triggers table is malformed");
+	const uint8_t* trigPtr = blob.data() + sizeof(g3::TriggersHeader);
+	const uint8_t* keyPtr = trigPtr + size_t(h.count) * sizeof(g3::WorldTrigger);
+	const uint8_t* targetPtr = keyPtr + size_t(h.keyCount) * sizeof(g3::MoverKey);
+	const char* names = reinterpret_cast<const char*>(targetPtr + size_t(h.targetCount) * sizeof(g3::TriggerTarget) +
+	                                                  collTris * 36u);
+	auto nameOf = [&](uint32_t off) { return readCString(names, h.nameBytes, off); };
+
+	for (uint32_t i = 0; i < h.count; ++i) {
+		g3::WorldTrigger wt {};
+		std::memcpy(&wt, trigPtr + size_t(i) * sizeof(g3::WorldTrigger), sizeof(wt));
+		const std::string name = nameOf(wt.name);
+		const std::string target = nameOf(wt.target);
+		const std::string visual = nameOf(wt.visual);
+		auto setBox = [&](zenkit::VirtualObject& v, bool centerPos) {
+			v.bbox.min = zenkit::Vec3 {wt.bbMin[0], wt.bbMin[1], wt.bbMin[2]};
+			v.bbox.max = zenkit::Vec3 {wt.bbMax[0], wt.bbMax[1], wt.bbMax[2]};
+			if (centerPos)
+				v.position = zenkit::Vec3 {(wt.bbMin[0] + wt.bbMax[0]) * 0.5f, (wt.bbMin[1] + wt.bbMax[1]) * 0.5f,
+				                           (wt.bbMin[2] + wt.bbMax[2]) * 0.5f};
+		};
+		switch (wt.kind) {
+		case g3::TRG_WORLDSTART: {
+			auto v = std::make_shared<zenkit::VTriggerWorldStart>();
+			v->type = zenkit::VirtualObjectType::zCTriggerWorldStart;
+			v->vob_name = name;
+			v->target = target;
+			v->fire_once = (wt.flags & g3::TRGF_FIRE_ONCE) != 0;
+			setBox(*v, true);
+			attachPlaceholderVisual(*v);
+			vobs.push_back(std::move(v));
+			break;
+		}
+		case g3::TRG_SCRIPT: {
+			auto v = std::make_shared<zenkit::VTriggerScript>();
+			v->type = zenkit::VirtualObjectType::oCTriggerScript;
+			v->vob_name = name;
+			setTriggerState(*v, wt);
+			v->function = target;
+			v->target.clear();
+			setBox(*v, true);
+			attachPlaceholderVisual(*v);
+			vobs.push_back(std::move(v));
+			break;
+		}
+		case g3::TRG_LIST: {
+			auto v = std::make_shared<zenkit::VTriggerList>();
+			v->type = zenkit::VirtualObjectType::zCTriggerList;
+			v->vob_name = name;
+			setTriggerState(*v, wt);
+			static_cast<zenkit::VTrigger&>(*v).target = target;
+			v->mode = wt.behavior <= 2 ? static_cast<zenkit::TriggerBatchMode>(wt.behavior) : zenkit::TriggerBatchMode::ALL;
+			if (wt.first <= h.targetCount && wt.count <= h.targetCount - wt.first) {
+				for (uint32_t k = 0; k < wt.count; ++k) {
+					g3::TriggerTarget tt {};
+					std::memcpy(&tt, targetPtr + size_t(wt.first + k) * sizeof(g3::TriggerTarget), sizeof(tt));
+					v->targets.push_back(zenkit::VTriggerList::Target {nameOf(tt.name), tt.delay});
+				}
+			}
+			setBox(*v, true);
+			attachPlaceholderVisual(*v);
+			vobs.push_back(std::move(v));
+			break;
+		}
+		case g3::TRG_TRIGGER: {
+			auto v = std::make_shared<zenkit::VTrigger>();
+			v->type = zenkit::VirtualObjectType::zCTrigger;
+			v->vob_name = name;
+			setTriggerState(*v, wt);
+			v->target = target;
+			setBox(*v, true);
+			attachPlaceholderVisual(*v);
+			vobs.push_back(std::move(v));
+			break;
+		}
+		case g3::TRG_MOVER: {
+			auto v = std::make_shared<zenkit::VMover>();
+			v->type = zenkit::VirtualObjectType::zCMover;
+			v->vob_name = name;
+			setTriggerState(*v, wt);
+			v->target = target;
+			v->behavior = wt.behavior <= 4 ? static_cast<zenkit::MoverBehavior>(wt.behavior) : zenkit::MoverBehavior::TOGGLE;
+			v->stay_open_time_sec = wt.stayOpen;
+			v->locked = false;
+			v->auto_link = false;
+			v->auto_rotate = (wt.flags & g3::TRGF_AUTO_ROTATE) != 0;
+			v->speed = wt.speed;
+			v->lerp_mode = wt.lerp ? zenkit::MoverLerpType::LINEAR : zenkit::MoverLerpType::CURVE;
+			v->speed_mode = static_cast<zenkit::MoverSpeedType>(std::min<uint8_t>(wt.speedMode, 6));
+			v->sfx_open_start = nameOf(wt.sfx[0]);
+			v->sfx_open_end = nameOf(wt.sfx[1]);
+			v->sfx_close_start = nameOf(wt.sfx[2]);
+			v->sfx_close_end = nameOf(wt.sfx[3]);
+			v->sfx_transitioning = nameOf(wt.sfx[4]);
+			if (wt.first <= h.keyCount && wt.count <= h.keyCount - wt.first) {
+				for (uint32_t k = 0; k < wt.count; ++k) {
+					g3::MoverKey mk {};
+					std::memcpy(&mk, keyPtr + size_t(wt.first + k) * sizeof(g3::MoverKey), sizeof(mk));
+					zenkit::AnimationSample sample {};
+					sample.position = zenkit::Vec3 {mk.pos[0], mk.pos[1], mk.pos[2]};
+					sample.rotation = zenkit::Quat {mk.rot[3], mk.rot[0], mk.rot[1], mk.rot[2]};
+					v->keyframes.push_back(sample);
+				}
+			}
+			if (!v->keyframes.empty()) {
+				v->position = v->keyframes[0].position;
+				const zenkit::Quat& q = v->keyframes[0].rotation;
+				const float rot[4] = {q.x, q.y, q.z, q.w};
+				setQuatRotation(*v, rot);
+			} else {
+				setBox(*v, true);
+			}
+			setBox(*v, false);
+			if (!visual.empty()) {
+				v->visual = std::make_shared<zenkit::VisualMesh>();
+				v->visual->type = zenkit::VisualType::MESH;
+				v->visual->name = visual + ".3DS";
+				v->show_visual = true;
+			} else {
+				attachPlaceholderVisual(*v);
+			}
+			vobs.push_back(std::move(v));
+			break;
+		}
+		case g3::TRG_DOOR: {
+			auto v = std::make_shared<zenkit::VDoor>();
+			v->type = zenkit::VirtualObjectType::oCMobDoor;
+			v->vob_name = name;
+			attachPlaceholderVisual(*v);
+			v->locked = (wt.flags & g3::TRGF_LOCKED) != 0;
+			v->key = target;
+			v->pick_string = nameOf(wt.sfx[0]);
+			v->target.clear();
+			v->name = "DOOR";
+			if (wt.first < h.keyCount) {
+				g3::MoverKey mk {};
+				std::memcpy(&mk, keyPtr + size_t(wt.first) * sizeof(g3::MoverKey), sizeof(mk));
+				v->position = zenkit::Vec3 {mk.pos[0], mk.pos[1], mk.pos[2]};
+				const float rot[4] = {mk.rot[0], mk.rot[1], mk.rot[2], mk.rot[3]};
+				setQuatRotation(*v, rot);
+			} else {
+				setBox(*v, true);
+			}
+			setBox(*v, false);
+			if (!visual.empty()) {
+				v->visual->name = visual + ".3DS";
+				v->show_visual = true;
+			}
+			vobs.push_back(std::move(v));
+			break;
+		}
+		default:
+			break; // camera flights and unknown kinds are left for the next step
+		}
+	}
+	return true;
+}
+
 bool translateWorld(g3::Pak& pak, const g3::PakEntry& worldEntry, std::vector<uint8_t>& zenOut,
                     std::string* error) {
 	auto fail = [&](const std::string& msg) {
 		if (error) *error = msg;
 		return false;
 	};
-	const std::string worldName = upperBaseName(pak.name(worldEntry));
+	const char* rawEntryName = pak.name(worldEntry);
+	if (rawEntryName == nullptr) return fail("world entry has no name");
+	const std::string assetName(rawEntryName);
+	const std::string worldName = upperBaseName(assetName);
 	std::vector<uint8_t> blob(worldEntry.size);
 	if (!pak.read(worldEntry, blob.data())) return fail("cannot read world blob");
 	if (blob.size() < sizeof(g3::WorldHeader)) return fail("world blob is cut short");
@@ -317,7 +810,18 @@ bool translateWorld(g3::Pak& pak, const g3::PakEntry& worldEntry, std::vector<ui
 	world.world_bsp_tree.nodes.push_back(leaf);
 	world.world_bsp_tree.leaf_node_indices.push_back(0);
 	world.world_bsp_tree.light_points.push_back(zenkit::Vec3 {h.spawnPos[0], h.spawnPos[1], h.spawnPos[2]});
-	world.way_net = translateWayNet(pak, std::string(pak.name(worldEntry)));
+	world.way_net = translateWayNet(pak, assetName);
+	{
+		std::unordered_map<uint32_t, std::string> scriptNames;
+		collectScriptNames(pak, scriptNames);
+		std::string objErr;
+		if (!addItemVobs(pak, assetName, scriptNames, world.world_vobs, &objErr))
+			return fail("cannot translate items: " + objErr);
+		if (!addMobVobs(pak, assetName, scriptNames, world.world_vobs, &objErr))
+			return fail("cannot translate mobs: " + objErr);
+		if (!addTriggerVobs(pak, assetName, world.world_vobs, &objErr))
+			return fail("cannot translate triggers: " + objErr);
+	}
 
 	try {
 		std::vector<std::byte> bytes;

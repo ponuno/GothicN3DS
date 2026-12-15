@@ -18,12 +18,21 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
+# OPENGOTHIC=1 (default) builds the unmodified OpenGothic logic (g3og) plus
+# the port/opengothic Tempest adapter and runs runOpenGothic3ds() in main.cpp.
+# OPENGOTHIC=0 keeps the legacy own-engine entry for comparison.
+OPENGOTHIC      ?= 1
+
 TARGET          := gothic3ds
 BUILD           := build-3ds
 SOURCES         := core/src engine platform/3ds third_party/lz4
 INCLUDES        := core/include engine platform/3ds third_party/lz4
 # lz4hc is the (PC-only) compressor; the console only ever decompresses.
 EXCLUDE_SOURCES := lz4hc.c
+
+# Recursive wildcard for the upstream OpenGothic/ZenKit/Bullet/DirectMusic
+# source trees.
+rwildcard = $(foreach d,$(wildcard $1*),$(call rwildcard,$d/,$2)$(filter $(subst *,%,$2),$d))
 
 APP_TITLE       := Gothic 3DS
 APP_DESCRIPTION := ZenGin world runtime (stage 0)
@@ -34,11 +43,115 @@ ARCH     := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 # -fno-math-errno: sqrtf and friends become the VFP's own instruction instead of a library call that sets errno
 # (nothing here reads errno). `make LTO=1` turns on -O3 and link-time optimisation (slower to build, to be measured).
+# Newlib on 32-bit ARM typedefs int32_t/uint32_t as long/unsigned long while
+# OpenGothic/ZenKit/Tempest use std::same_as<int32_t,int>, std::clamp with 0u
+# and int/uint32 overloads. Both types are 32-bit with identical ABI on ARM;
+# compiling every C++ translation unit with int/unsigned keeps the templates
+# and C++ linkage consistent.
+INT32_FLAGS := -U__INT32_TYPE__ -D__INT32_TYPE__=int -U__UINT32_TYPE__ -D__UINT32_TYPE__=unsigned
+
 CFLAGS   := -g -Wall -O2 -fno-math-errno -mword-relocations -ffunction-sections $(ARCH)
 CFLAGS   += $(INCLUDE) -D__3DS__
-CXXFLAGS := $(CFLAGS) -Wextra -fno-rtti -fno-exceptions -std=gnu++17
+CXXFLAGS := $(CFLAGS) -Wextra -fno-rtti -fno-exceptions -std=gnu++17 $(INT32_FLAGS)
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+
+OG_DIR       := $(TOPDIR)/third_party/OpenGothic
+OG_ZENKIT    := $(OG_DIR)/lib/ZenKit
+OG_BUILD     := $(TOPDIR)/$(BUILD)/og
+OG_SRC       := $(TOPDIR)/$(BUILD)/og_src
+OG_CPPS      :=
+OG_CCS       :=
+OG_CS        :=
+OG_INCLUDES  :=
+OG_CPPFLAGS  :=
+OG_CXXFLAGS  :=
+OG_CFLAGS    :=
+OG_OBJS      :=
+
+ifeq ($(OPENGOTHIC),1)
+CXXFLAGS += -DG3DS_OPENGOTHIC_RUNTIME
+INCLUDES += port/opengothic/src port/opengothic/compat
+
+# OpenGothic is built from an out-of-tree copy so the port-side compatibility
+# overlay for utils/string_frm.h (see compat/upstream/) does not touch the
+# upstream submodule.
+OG_COMMON_REL := $(patsubst $(OG_DIR)/common/%,%,$(call rwildcard,$(OG_DIR)/common/,*.cpp))
+OG_CPPS += $(addprefix $(BUILD)/og_src/common/,$(OG_COMMON_REL))
+OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc,$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
+OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(wildcard $(OG_ZENKIT)/vendor/libsquish/*.cpp))
+OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletDynamics/,*.cpp))
+OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletCollision/,*.cpp))
+OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/LinearMath/,*.cpp))
+OG_CS   += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/dmusic/src/,*.c))
+OG_CS   += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/dmusic/vendor/TinySoundFont/,*.c))
+OG_CS   += third_party/OpenGothic/lib/miniz/miniz.c
+
+OG_CPPS += port/opengothic/src/tempest_headless.cpp \
+           port/opengothic/src/tempest_port_backend.cpp \
+           port/opengothic/src/pak_vfs.cpp \
+           port/opengothic/src/baked_world.cpp \
+           port/opengothic/src/baked_model.cpp \
+           port/opengothic/src/og_runtime.cpp
+
+# Pure Tempest engine files (the renderer/UI part is supplied by
+# port/opengothic/src/tempest_{headless,port_backend}.cpp).
+OG_CPPS += third_party/OpenGothic/lib/Tempest/Engine/math/matrix.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/utility/dir.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/utility/textcodec.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/io/idevice.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/io/odevice.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/io/memreader.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/io/memwriter.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/io/rfile.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/io/wfile.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/exceptions/exception.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/gapi/abstractgraphicsapi.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/shader.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/texture2d.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/attachment.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/commandbuffer.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/videobuffer.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/descriptorarray.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/fence.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/renderpipeline.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/computepipeline.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/swapchain.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/accelerationstructure.cpp \
+           third_party/OpenGothic/lib/Tempest/Engine/graphics/encoder.cpp
+
+OG_OBJS := $(OG_CPPS:%.cpp=$(OG_BUILD)/%.o) $(OG_CCS:%.cc=$(OG_BUILD)/%.o) $(OG_CS:%.c=$(OG_BUILD)/%.o)
+
+OG_INCLUDES := \
+	-I$(TOPDIR)/port/opengothic/src \
+	-I$(TOPDIR)/port/opengothic/compat \
+	-I$(OG_SRC)/common \
+	-I$(OG_DIR)/common \
+	-I$(OG_DIR)/game \
+	-I$(OG_DIR)/lib/Tempest/Engine/include \
+	-I$(OG_DIR)/lib/Tempest/Engine \
+	-I$(OG_DIR)/lib/bullet3/src \
+	-I$(OG_DIR)/lib/miniz \
+	-I$(OG_DIR)/lib/rapidjson/include \
+	-I$(OG_DIR)/lib/TinySoundFont \
+	-I$(OG_DIR)/lib/dmusic/include \
+	-I$(OG_DIR)/lib/dmusic/src \
+	-I$(OG_DIR)/lib/dmusic/vendor/TinySoundFont \
+	-I$(OG_DIR)/lib/edd-dbg/include \
+	-I$(OG_ZENKIT)/include \
+	-I$(OG_ZENKIT)/vendor/libsquish \
+	-I$(TOPDIR)/engine \
+	-I$(TOPDIR)/platform/3ds \
+	-I$(TOPDIR)/core/include \
+	-I$(TOPDIR)/third_party/stb
+
+OG_CPPFLAGS := -D_USE_MATH_DEFINES -DDM_STATIC=1 -DDM_BUILD=1 -DC11THREADS_NO_TIMED_MUTEX -DMINIZ_NO_STDIO -DZKNO_REM=1 -D_ZKEXPORT=1
+OG_CXXFLAGS := $(CFLAGS) -Wextra -std=gnu++20 -fexceptions -frtti -include $(TOPDIR)/port/opengothic/compat/og_3ds_compat.h $(INT32_FLAGS) -Wno-deprecated-declarations -Wno-unused-parameter -Wno-ignored-qualifiers
+OG_CFLAGS   := $(CFLAGS) -std=gnu11 $(INT32_FLAGS) -Wno-error=incompatible-pointer-types
+# dmusic's C sources use its vendored TinySoundFont, while OpenGothic's
+# common/dmusic uses lib/TinySoundFont (two different tsf.h revisions).
+OG_C_INCLUDES := -I$(OG_DIR)/lib/dmusic/vendor/TinySoundFont $(filter-out -I$(OG_DIR)/lib/TinySoundFont,$(OG_INCLUDES))
+endif
 
 ifeq ($(LTO),1)
 CFLAGS   += -O3 -flto
@@ -46,7 +159,7 @@ CXXFLAGS += -O3 -flto
 LDFLAGS  += -O3 -flto
 endif
 
-LIBS     := -lcitro3d -lopendsp -lctru -lm
+LIBS     := -lcitro3d -lopendsp -lctru -lm $(if $(filter 1,$(OPENGOTHIC)),-lstdc++fs,)
 LIBDIRS  := $(CTRULIB) $(TOPDIR)/third_party/opendsp/library
 
 #---------------------------------------------------------------------------------
@@ -62,7 +175,7 @@ CFILES   := $(filter-out $(EXCLUDE_SOURCES),$(foreach dir,$(SOURCES),$(notdir $(
 CPPFILES := $(filter-out $(EXCLUDE_SOURCES),$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp))))
 
 export LD       := $(CXX)
-export OFILES   := $(CPPFILES:.cpp=.o) $(CFILES:.c=.o)
+export OFILES   := $(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(if $(filter 1,$(OPENGOTHIC)),$(OG_OBJS),)
 export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
                    $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
                    -I$(CURDIR)/$(BUILD)
@@ -86,6 +199,11 @@ export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 .PHONY: all clean cia
 
 all: $(BUILD)
+ifeq ($(OPENGOTHIC),1)
+	@mkdir -p $(OG_SRC)/common
+	@cp -a $(OG_DIR)/common/. $(OG_SRC)/common/
+	@cp -p $(TOPDIR)/port/opengothic/compat/upstream/utils/string_frm.h $(OG_SRC)/common/utils/string_frm.h
+endif
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 $(BUILD):
@@ -108,6 +226,24 @@ DEPENDS := $(OFILES:.o=.d)
 $(OUTPUT).3dsx: $(OUTPUT).elf $(OUTPUT).smdh
 
 $(OUTPUT).elf: $(OFILES)
+
+ifneq ($(strip $(OG_OBJS)),)
+# Upstream OpenGothic/ZenKit/Bullet/DirectMusic and port/opengothic need
+# C++20 with exceptions and RTTI and path-preserving object names (upstream
+# has duplicate basenames across subdirectories).
+$(OG_BUILD)/%.o: $(TOPDIR)/%.cpp
+	@mkdir -p $(dir $@)
+	$(SILENTMSG) $(notdir $<)
+	$(SILENTCMD)$(CXX) -MMD -MP -MF $(@:.o=.d) $(OG_CPPFLAGS) $(OG_INCLUDES) $(OG_CXXFLAGS) -c $< -o $@
+$(OG_BUILD)/%.o: $(TOPDIR)/%.cc
+	@mkdir -p $(dir $@)
+	$(SILENTMSG) $(notdir $<)
+	$(SILENTCMD)$(CXX) -MMD -MP -MF $(@:.o=.d) $(OG_CPPFLAGS) $(OG_INCLUDES) $(OG_CXXFLAGS) -c $< -o $@
+$(OG_BUILD)/%.o: $(TOPDIR)/%.c
+	@mkdir -p $(dir $@)
+	$(SILENTMSG) $(notdir $<)
+	$(SILENTCMD)$(CC) -MMD -MP -MF $(@:.o=.d) $(OG_CPPFLAGS) $(OG_C_INCLUDES) $(OG_CFLAGS) -c $< -o $@
+endif
 
 -include $(DEPENDS)
 

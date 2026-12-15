@@ -58,8 +58,15 @@
   переведён на этот цикл; `--frames 3` на `combined_synth_noscript.pak` даёт
   `world=world.zen npcs=1 hero=yes`, `nonblack=96000 distinctColors=26`. В
   `platform/3ds/main.cpp` добавлен `runOpenGothic3ds()` под
-  `G3DS_OPENGOTHIC_RUNTIME` (PICA + OpenDSP + `aptMainLoop`/ввод 3DS); правила
-  Makefile для сборки `g3og` под devkitARM ещё впереди.
+  `G3DS_OPENGOTHIC_RUNTIME` (PICA + OpenDSP + `aptMainLoop`/ввод 3DS). Корневой
+  `Makefile` собирает `g3og`/`port/opengothic` по умолчанию (`OPENGOTHIC=1`,
+  `OPENGOTHIC=0` — старый вход): C++20, исключения/RTTI, out-of-tree копия
+  `common` с port-совместимым `compat/upstream/utils/string_frm.h`,
+  `INT32_FLAGS` (`int32_t`/`uint32_t` как `int`/`unsigned` на devkitARM),
+  `compat/squish_export.h`, `compat/og_3ds_compat.h` и заглушка
+  `pthread_setname_np`. Проверено в WSL devkitARM 16.1: `built ... gothic3ds.3dsx`
+  (4.4 МБ, 417 OG-объектов), в `gothic3ds.elf` присутствуют `runOpenGothic3ds()`,
+  `Gothic::Gothic`, `GameSession::GameSession`, `Renderer::Renderer`.
 - `src/pak_vfs.cpp` + `src/baked_world.cpp` + `tools/pak_pack.cpp` (`g3ds-og-pack`):
   мост `data.pak` -> OpenGothic `Resources`/`World`. Записи `vfs/...` из G3PK
   материализуются во временное дерево, которое монтируется штатным `zenkit::Vfs`
@@ -115,6 +122,11 @@
     в связке с базовыми VDF даёт `baked_models=187`, `world=world.zen npcs=1 hero=yes`,
     `renderer=OpenGothic ... nonblack=96000 distinctColors=26`,
     `raster=soft clusters=12/4609 draws=6 instances=23 tris=564`.
+    Перепейка настоящей Gothic 1 текущим `g3ds-bake` (`data_rebaked.pak`: 9236
+    записей, 5 миров, 1387 моделей, 3717 клипов, 441 meta) в связке с `gothic_vfs.pak`
+    (`combined_rebaked.pak` / `data.pak`) на `oldmine.zen` даёт `baked_models=3285
+    baked_scripts=5 baked_worlds=5`, `nonblack=95975 distinctColors=122`,
+    `instances=1317` (вместо 820 у архива без имён анимаций).
 
 - `g3ds-og-host --pak data.pak [--world N] [--frames N] [--out frame.png]` по-прежнему
   грузит наш `data.pak` через `g3::Pak`/`g3::App` и рендерит синтетический мир нашим
@@ -139,9 +151,7 @@
   `ModelAnimation`/`ModelMesh`/`MorphMesh` и OpenGothic `Resources`/`Skeleton`/
   `Animation`/`Pose`/`ProtoMesh`.
 
-Дальше (M1+): добавить в Makefile сборку `g3og`/`port/opengothic` под devkitARM
-(C++20, исключения/RTTI, ZenKit/Bullet) и включить `G3DS_OPENGOTHIC_RUNTIME` в
-`platform/3ds/main.cpp`, добавить тени/прозрачность/освещение OpenGothic в адаптер, затем
-перебейкать старый `data.pak` текущим `g3ds-bake` (имена символов в G3SC, `MODELF_NAMES`,
-`meta/looknames`/`heronames`/`formnames`, имена объектов мира) и перейти к сверке логики
-NPC/диалогов/боя.
+Дальше (M1+): проверить сборку `gothic3ds.3dsx` на реальной консоли/Azahar,
+добавить тени/прозрачность/освещение OpenGothic и управление героем в адаптер, собрать
+финальный `data.pak` с `vfs/`-деревом базовых VDF вместе с перепейканными ассетами и
+перейти к сверке логики NPC/диалогов/боя.

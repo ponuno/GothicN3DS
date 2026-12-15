@@ -65,6 +65,9 @@ public:
 	World* world();
 	Npc* player();
 	Camera* camera();
+	const std::string& worldName() const;
+	uint32_t npcCount() const;
+	bool hasPlayer() const;
 
 private:
 	struct Impl;

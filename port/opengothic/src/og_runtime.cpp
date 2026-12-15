@@ -29,6 +29,13 @@
 #include <string>
 #include <vector>
 
+#ifdef __3DS__
+#include <pthread.h>
+// newlib has no pthread_setname_np; OpenGothic's Workers only uses it for
+// debugger-visible thread names. The declaration is in compat/og_3ds_compat.h.
+extern "C" int pthread_setname_np(pthread_t, const char*) { return 0; }
+#endif
+
 namespace PortEngine {
 
 struct OpenGothicRuntime::Impl {
@@ -49,6 +56,21 @@ struct OpenGothicRuntime::Impl {
 	Tempest::Attachment target;
 	uint32_t width = 400, height = 240;
 	bool active = false;
+	std::string cachedWorld;
+	uint32_t cachedNpcs = 0;
+	bool cachedHero = false;
+
+	void refreshWorldInfo() {
+		cachedWorld.clear();
+		cachedNpcs = 0;
+		cachedHero = false;
+		if (!gothic) return;
+		if (World* w = gothic->world()) {
+			cachedWorld = std::string(w->name());
+			cachedNpcs = w->npcCount();
+		}
+		cachedHero = gothic->player() != nullptr;
+	}
 
 	void resetObjects() {
 		renderer.reset();
@@ -145,6 +167,7 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 
 		impl_->renderer = std::make_unique<Renderer>();
 		impl_->target = impl_->device->attachment(Tempest::TextureFormat::RGBA8, impl_->width, impl_->height, false);
+		impl_->refreshWorldInfo();
 		impl_->active = true;
 		return true;
 	} catch (const std::exception& e) {
@@ -178,6 +201,9 @@ GameSession* OpenGothicRuntime::session() {
 World* OpenGothicRuntime::world() { return impl_ && impl_->gothic ? impl_->gothic->world() : nullptr; }
 Npc* OpenGothicRuntime::player() { return impl_ && impl_->gothic ? impl_->gothic->player() : nullptr; }
 Camera* OpenGothicRuntime::camera() { return impl_ && impl_->gothic ? impl_->gothic->camera() : nullptr; }
+const std::string& OpenGothicRuntime::worldName() const { return impl_->cachedWorld; }
+uint32_t OpenGothicRuntime::npcCount() const { return impl_->cachedNpcs; }
+bool OpenGothicRuntime::hasPlayer() const { return impl_->cachedHero; }
 
 void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	if (!active()) return;
@@ -189,6 +215,7 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	if (load == Gothic::LoadState::Finalize || load == Gothic::LoadState::FailedLoad ||
 	    load == Gothic::LoadState::FailedSave) {
 		g.finishLoading();
+		impl_->refreshWorldInfo();
 	} else if (load != Gothic::LoadState::Idle) {
 		return;
 	}

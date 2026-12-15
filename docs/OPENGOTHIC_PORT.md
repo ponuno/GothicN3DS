@@ -151,8 +151,9 @@ Submodule закреплён на проверенном commit, поэтому 
   instance-матрицы, скининг, DDS DXT1/3/5. На PICA-пути (`test_og_pica`, mock3ds)
   треугольники батчатся в `WorldVertex`, трансформируются существующим PICA-шейдером
   и рисуются через citro3d с отложенным освобождением mesh-буферов под overlapped
-  цикл; RGBA8-текстуры раскладываются в PICA-tile. Встраивание полного OpenGothic
-  цикла в `platform/3ds/main.cpp` (сборка `g3og` под devkitARM) ещё впереди.
+  цикл; RGBA8-текстуры раскладываются в PICA-tile. Полный OpenGothic-цикл
+  встроен в `platform/3ds/main.cpp` и собирается корневым `Makefile` под devkitARM
+  (см. ниже); проверка запуска на самой консоли ещё впереди.
 - Библиотеки OpenGothic собраны из их же submodule-исходников без правок: ZenKit,
   Bullet3 (`BulletDynamics`/`BulletCollision`/`LinearMath`), `dmusic` и `miniz`;
   `g3og` линкует их. Остаток неразрешённых символов для полного host-бинаря — это
@@ -186,8 +187,23 @@ Submodule закреплён на проверенном commit, поэтому 
   `platform/3ds/main.cpp` добавлен вход `runOpenGothic3ds()` (под
   `G3DS_OPENGOTHIC_RUNTIME`): инициализация PICA/OpenDSP, `runtime.start` из
   `sdmc:/3ds/gothic3ds/data.pak`, цикл `aptMainLoop` с `hidCircleRead`/`hidCstickRead`
-  -> `tick`/`render`. Для сборки этого входа под devkitARM ещё нужны правила
-  компиляции `g3og`/порта (C++20, STL, исключения/RTTI) в Makefile.
+  -> `tick`/`render`. Корневой `Makefile` собирает `g3og` + `port/opengothic` по
+  умолчанию (`OPENGOTHIC=1`; `OPENGOTHIC=0` оставляет старый вход): C++20,
+  исключения/RTTI, out-of-tree копия `common` с port-совместимым
+  `compat/upstream/utils/string_frm.h` (на 32-битном newlib `size_t` совпадает с
+  `unsigned int`), `-D__INT32_TYPE__=int -D__UINT32_TYPE__=unsigned` для совместимости
+  шаблонов ZenKit/OpenGothic с `int32_t`/`uint32_t` devkitARM, а также
+  `compat/squish_export.h`, `pthread_setname_np`-заглушка и `-include stdexcept`.
+  Проверено реальной сборкой devkitARM 16.1 (WSL): 417 объектных файлов OG,
+  `built ... gothic3ds.3dsx` (4.4 МБ), в `gothic3ds.elf` есть
+  `runOpenGothic3ds()`, `Gothic::Gothic`, `GameSession::GameSession`, `Renderer::Renderer`
+  и `PortEngine::OpenGothicRuntime`. Перепейка текущим `g3ds-bake` (Gothic 1,
+  `--no-video --no-voices --no-script-check`) дала `build-og/data_rebaked.pak`
+  (9236 записей, 5 миров, 1387 моделей, 3717 клипов, 441 meta); в связке с
+  `gothic_vfs.pak` (`combined_rebaked.pak` / `data.pak`) `g3ds-og-host --og-pak ... -w oldmine.zen`
+  материализует `baked_textures=1193 baked_scripts=5 baked_models=3285 baked_worlds=5`
+  и рисует `oldmine.zen` (`nonblack=95975 distinctColors=122`, `instances=1317` против
+  820 у старого архива без анимаций).
 - `g3ds-og-host --pak data.pak`: загрузка нашего `data.pak` через `g3::Pak`/`g3::App`,
   рендер кадра `gfx_soft` (400x240) и сохранение PNG через `Tempest::Pixmap`. Проверено:
   `data.pak=...synth.pak entries=416 script=yes ... frame=...png size=400x240
@@ -259,16 +275,14 @@ Submodule закреплён на проверенном commit, поэтому 
 
 Следующие шаги:
 
-1. Добавить в Makefile сборку `g3og`/`port/opengothic` под devkitARM (C++20,
-   исключения/RTTI, ZenKit/Bullet) и включить `G3DS_OPENGOTHIC_RUNTIME` в
-   `platform/3ds/main.cpp`; расширить рендер OpenGothic (тени, прозрачность, вода,
-   небо) поверх `gfx_soft`/PICA.
+1. Проверить `gothic3ds.3dsx` из `OPENGOTHIC=1` на реальной консоли/Azahar (в WSL
+   сборка проходит, запуск на железе ещё не проверялся); расширить рендер OpenGothic
+   (тени, прозрачность, вода, небо) и управление героем поверх `gfx_soft`/PICA.
 2. Сравнить внешние функции OpenGothic с нашим `engine/game*.cpp` (уже есть ~200
    `bindExternal`) и составить таблицу «совпадает / расходится / отсутствует» как
    контроль для миграции.
-3. Перебейкать старый `data.pak` (в частности `combined_oldmine.pak`) текущим
-   `g3ds-bake`, чтобы `ASSET_SCRIPT`, имена объектов мира и анимированные персонажи
-   (`MODELF_NAMES`, `meta/looknames`/`heronames`/`formnames`) заработали на реальном
-   архиве; добавить оставшиеся VOB (NPC-spawn идёт из скриптов OpenGothic).
+3. Собрать финальный `data.pak` для консоли, включающий `vfs/`-дерево базовых VDF
+   вместе с перепейканными baked-ассетами (`combined_rebaked.pak` уже проверен на
+   host); добавить оставшиеся VOB (NPC-spawn идёт из скриптов OpenGothic).
 4. После M1 — переносить NPC/диалоги/бой по одному модулю, сверяя поведение на
    `g3ds-host` и OpenGothic.

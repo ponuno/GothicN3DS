@@ -498,7 +498,8 @@ static int runOpenGothic3ds() {
 		gfxExit();
 		return 1;
 	}
-	printf("world: %s\n", runtime.world() ? std::string(runtime.world()->name()).c_str() : "(loading)");
+	printf("world: %s npcs=%u hero=%s\n", runtime.worldName().empty() ? "(loading)" : runtime.worldName().c_str(),
+	       unsigned(runtime.npcCount()), runtime.hasPlayer() ? "yes" : "no");
 	printf("RUNNING OpenGothic (tick/render loop)\n");
 
 	const float dead = 18.0f;

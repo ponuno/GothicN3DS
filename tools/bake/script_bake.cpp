@@ -479,6 +479,20 @@ std::vector<u8> bakeScript(const SrcScript& script, ScriptBakeResult& result) {
 		}
 	}
 
+	// The port's image keeps symbol names only as hashes, but OpenGothic's
+	// Daedalus loader looks symbols up by name. The names therefore ride along
+	// at the end of the string pool (the old runtime never indexes past the
+	// last string): one NUL-terminated upper-case name per symbol, in symbol
+	// order. reserved[0] is where they start in the pool, reserved[1] how many
+	// bytes they take. Readers that do not know this ignore both fields.
+	const u32 textBytes = u32(stringPool.size());
+	const u32 namesOffset = textBytes;
+	for (const SrcSymbol& s : script.symbols) {
+		stringPool += s.name;
+		stringPool.push_back('\0');
+	}
+	const u32 namesBytes = u32(stringPool.size()) - namesOffset;
+
 	ScriptHeader h {};
 	h.magic = SCRIPT_MAGIC;
 	h.version = SCRIPT_VERSION;
@@ -492,6 +506,8 @@ std::vector<u8> bakeScript(const SrcScript& script, ScriptBakeResult& result) {
 	h.externalCount = externals;
 	h.stateCount = u32(states.size());
 	h.loopCount = u32(loops.size());
+	h.reserved[0] = namesOffset;
+	h.reserved[1] = namesBytes;
 	if (externals >= (1u << 16)) throw std::runtime_error("the script has too many externals");
 
 	std::vector<u8> out;
@@ -515,7 +531,7 @@ std::vector<u8> bakeScript(const SrcScript& script, ScriptBakeResult& result) {
 	              "scripts: %s: %u symbols, %u functions and instances (%u instances), %u externals, %u states, %u classes "
 	              "with %u members, %.0f KB of code, %.0f KB of text; image %.2f MB\n",
 	              script.source.empty() ? "?" : script.source.c_str(), n, result.functions, result.instances, externals,
-	              h.stateCount, result.classes, members, double(codeSize) / 1024.0, double(stringPool.size()) / 1024.0,
+	              h.stateCount, result.classes, members, double(codeSize) / 1024.0, double(textBytes) / 1024.0,
 	              double(out.size()) / 1048576.0);
 	result.report += buf;
 	if (result.hashClashes) {

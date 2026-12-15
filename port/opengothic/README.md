@@ -50,16 +50,33 @@
   `raster=soft clusters=19474/25916 draws=1531 instances=41843 tris=1395095 ...
   rasterised=336351 pixelsWritten=148477 fullscreen=1`; PNG `build-og/og_world.png`
   содержит настоящий кадр мира (герой, NPC, рельеф, скалы, лес, небо).
-- `src/pak_vfs.cpp` + `tools/pak_pack.cpp` (`g3ds-og-pack`): мост `data.pak` ->
-  OpenGothic `Resources`/`World`. Записи `vfs/...` из G3PK материализуются во временное
-  дерево, которое монтируется штатным `zenkit::Vfs` OpenGothic. `g3ds-og-host --og-pak
-  data.pak` запускает полный `Gothic`/`Resources`/`GameSession`/`World` с корнем из
-  `data.pak`. Проверено на `build-og/gothic_vfs.pak` (17 записей `vfs/`, 252 МБ):
-  `data.pak=... vfs_entries=17 ... world=world.zen npcs=1026 hero=yes`, кадр побитово
-  совпадает с кадром с оригинальной установки (`D311FED2...C0F3`). Это мост для
-  OpenGothic-совместимого дерева внутри `data.pak`; трансляция наших baked-ассетов
-  (`ASSET_WORLD`/`ASSET_CHUNK`/`ASSET_MODEL`/`ASSET_SCRIPT`) в объекты OpenGothic —
-  следующий шаг.
+- `src/pak_vfs.cpp` + `src/baked_world.cpp` + `tools/pak_pack.cpp` (`g3ds-og-pack`):
+  мост `data.pak` -> OpenGothic `Resources`/`World`. Записи `vfs/...` из G3PK
+  материализуются во временное дерево, которое монтируется штатным `zenkit::Vfs`
+  OpenGothic. `g3ds-og-host --og-pak data.pak` запускает полный
+  `Gothic`/`Resources`/`GameSession`/`World` с корнем из `data.pak`. Проверено на
+  `build-og/gothic_vfs.pak` (17 записей `vfs/`, 252 МБ): `data.pak=... vfs_entries=17 ...
+  world=world.zen npcs=1026 hero=yes`, кадр побитово совпадает с кадром с оригинальной
+  установки (`D311FED2...C0F3`).
+- Трансляция baked-ассетов `data.pak` в штатные загрузчики OpenGothic:
+  - `materializeBakedTextures` — `ASSET_TEXTURE` (G3TX ETC1) -> `_work/Data/Textures/
+    _compiled/<NAME>.DDS` для `Resources::loadTexture`;
+  - `bakedScriptToDat` / `materializeBakedScripts` — `ASSET_SCRIPT` (G3SC) обратно в
+    компилированный Daedalus `*.DAT` для `zenkit::DaedalusVm`. Бейкер теперь кладёт
+    имена символов в конец строкового пула G3SC (`ScriptHeader::reserved[0..1]`);
+    старый рантайм эти байты игнорирует, а конвертер восстанавливает таблицу символов,
+    значения, строки, external-функции и байткод (проверено запуском `TESTCALL`/`EXTCALL`
+    в `g3::og::Script` на сконвертированном `GOTHIC.DAT`);
+  - `materializeBakedWorlds` — `ASSET_WORLD` + `ASSET_CHUNK` + G3WN waynet ->
+    `_work/Data/Worlds/<NAME>.ZEN` (ZenKit `World`: mesh/vertex features/normals,
+    материалы с DDS-именами, BSP-лист, waypoints/edges/free points). На реальном
+    `gothic3ds-bake-outdata.pak` (`world/oldmine`, 59 чанков, 193365 треугольников,
+    98 текстур) в связке с базовым `vfs/` деревом получено:
+    `baked_textures=98 baked_worlds=1`, `world=oldmine.zen npcs=96 hero=yes`,
+    `renderer=OpenGothic frame=... size=400x240 nonblack=95900 distinctColors=126`,
+    `raster=soft clusters=600/5861 draws=132 instances=791 tris=34523 ...`. Пока не
+    транслируются `ASSET_MODEL`/`ASSET_CLIP` и объекты мира (VOB/NPC/items) из
+    `world/<name>/*`.
 
 - `g3ds-og-host --pak data.pak [--world N] [--frames N] [--out frame.png]` по-прежнему
   грузит наш `data.pak` через `g3::Pak`/`g3::App` и рендерит синтетический мир нашим
@@ -69,16 +86,17 @@
   `gfx_soft`. Проверяет реальный PICA draw call, упаковку `WorldVertex`, матрицу
   `mvp`/Y-flip, цвета/UV через байткод PICA-шейдера (`mock3ds::shadeVertex`), tiling
   RGBA8-текстуры и правила памяти GPU: 9 проверок, 0 ошибок.
-- `test_og_backend` (CTest `opengothic_backend`): 41 проверка, 0 ошибок, включая
+- `test_og_backend` (CTest `opengothic_backend`): 95 проверок, 0 ошибок, включая
   синтетический OpenGothic material draw (named shaders + storage buffers -> visibility
-  payload -> `gfx_soft` треугольник -> tonemap result), материализацию `vfs/` из G3PK и
-  чтение файла через немодифицированный `Resources` OpenGothic; а также трансляцию
-  baked `ASSET_TEXTURE` (G3TX ETC1) в DDS и загрузку этой текстуры через
-  `Resources::loadTexture`.
+  payload -> `gfx_soft` треугольник -> tonemap result), материализацию `vfs/` из G3PK,
+  чтение файла через немодифицированный `Resources` OpenGothic, трансляцию
+  `ASSET_TEXTURE` -> DDS -> `Resources::loadTexture`, `ASSET_SCRIPT` -> DAT ->
+  `g3::og::Script` (с вызовом функций и external) и `ASSET_WORLD`/`ASSET_CHUNK`/waynet
+  -> `.ZEN` -> `zenkit::World`.
 
 Дальше (M1+): встроить OpenGothic-цикл в `platform/3ds/main.cpp` (сборка `g3og` под
 devkitARM ещё впереди), добавить тени/прозрачность/освещение OpenGothic в адаптер, затем
-перевести остальные baked-ассеты `data.pak` (`ASSET_WORLD`/`ASSET_CHUNK`/`ASSET_MODEL`/
-`ASSET_SCRIPT`) на загрузчики OpenGothic (начало положено: `materializeBakedTextures`
-уже отдаёт `ASSET_TEXTURE` в `Resources::loadTexture`) и перейти к сверке логики
-NPC/диалогов/боя.
+перевести оставшиеся baked-ассеты `data.pak` (`ASSET_MODEL`/`ASSET_CLIP` и объекты
+мира) на загрузчики OpenGothic и перейти к сверке логики NPC/диалогов/боя. Для
+`ASSET_SCRIPT` нужен `data.pak`, перебейканный текущим `g3ds-bake` (с именами символов в
+G3SC).

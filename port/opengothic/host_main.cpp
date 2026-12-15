@@ -210,10 +210,19 @@ int main(int argc, const char** argv) {
 			PortEngine::removeDirTree(tmpDir);
 			return 1;
 		}
-		PortEngine::PakVfsStats texStats;
-		PortEngine::materializeBakedTextures(ogPak, tmpDir, &texStats, nullptr);
-		std::printf("data.pak=%s vfs_entries=%u vfs_bytes=%llu baked_textures=%u vfs_root=%s\n", ogPak, st.entries,
-		            (unsigned long long)st.bytes, texStats.entries, tmpDir.c_str());
+		PortEngine::PakVfsStats texStats, scriptStats, worldStats;
+		auto warnBaked = [](const char* what, bool ok, const std::string& err) {
+			if (!ok && !err.empty()) std::fprintf(stderr, "warning: baked %s not materialized: %s\n", what, err.c_str());
+		};
+		std::string bakeErr;
+		warnBaked("textures", PortEngine::materializeBakedTextures(ogPak, tmpDir, &texStats, &bakeErr), bakeErr);
+		bakeErr.clear();
+		warnBaked("scripts", PortEngine::materializeBakedScripts(ogPak, tmpDir, &scriptStats, &bakeErr), bakeErr);
+		bakeErr.clear();
+		warnBaked("worlds", PortEngine::materializeBakedWorlds(ogPak, tmpDir, &worldStats, &bakeErr), bakeErr);
+		std::printf("data.pak=%s vfs_entries=%u vfs_bytes=%llu baked_textures=%u baked_scripts=%u baked_worlds=%u vfs_root=%s\n",
+		            ogPak, st.entries, (unsigned long long)st.bytes, texStats.entries, scriptStats.entries,
+		            worldStats.entries, tmpDir.c_str());
 		std::string worldArg;
 		for (int i = 1; i + 1 < argc; ++i)
 			if (std::strcmp(argv[i], "-w") == 0) worldArg = argv[i + 1];

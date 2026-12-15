@@ -5,9 +5,14 @@
 #include "commandline.h"
 #include "resources.h"
 #include "audio_host.h"
+#include "daedalus.h"
+#include "script_src.h"
+#include "og_script.h"
 #include "g3ds/base.h"
+#include "g3ds/game.h"
 #include "g3ds/pak.h"
 #include "g3ds/tex.h"
+#include "g3ds/world.h"
 
 #include <Tempest/Attachment>
 #include <Tempest/CommandBuffer>
@@ -24,6 +29,11 @@
 #include <Tempest/Texture2d>
 #include <Tempest/ZBuffer>
 
+#include <zenkit/DaedalusVm.hh>
+#include <zenkit/Stream.hh>
+#include <zenkit/World.hh>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +51,59 @@ static int gFailures = 0, gChecks = 0;
 			std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); \
 		}                                                               \
 	} while (0)
+
+struct TestPakItem {
+	std::string name;
+	uint16_t type = g3::ASSET_BLOB;
+	std::vector<uint8_t> payload;
+};
+
+static bool writePak(const std::string& path, std::vector<TestPakItem> items) {
+	std::sort(items.begin(), items.end(), [](const TestPakItem& a, const TestPakItem& b) {
+		return g3::hashName(a.name.c_str()) < g3::hashName(b.name.c_str());
+	});
+	g3::PakHeader h {};
+	h.magic = g3::PAK_MAGIC;
+	h.version = g3::PAK_VERSION;
+	h.entryCount = uint32_t(items.size());
+	std::vector<g3::PakEntry> table;
+	std::string names;
+	uint64_t offset = sizeof(g3::PakHeader);
+	for (auto& it : items) {
+		g3::PakEntry e {};
+		e.hash = g3::hashName(it.name.c_str());
+		e.offset = uint32_t(offset);
+		e.packedSize = uint32_t(it.payload.size());
+		e.size = uint32_t(it.payload.size());
+		e.type = it.type;
+		e.codec = g3::PAK_RAW;
+		e.nameOffset = uint32_t(names.size());
+		names += it.name;
+		names.push_back('\0');
+		table.push_back(e);
+		offset += (uint64_t(it.payload.size()) + 3) & ~3ull;
+	}
+	h.tableOffset = uint32_t(offset);
+	h.namesOffset = h.tableOffset + uint32_t(table.size() * sizeof(g3::PakEntry));
+	h.namesSize = uint32_t(names.size());
+	FILE* f = std::fopen(path.c_str(), "wb");
+	if (f == nullptr) return false;
+	std::fwrite(&h, sizeof(h), 1, f);
+	const char pad[4] = {};
+	for (const auto& it : items) {
+		if (!it.payload.empty()) std::fwrite(it.payload.data(), 1, it.payload.size(), f);
+		std::fwrite(pad, 1, (4 - (it.payload.size() & 3)) & 3, f);
+	}
+	if (!table.empty()) std::fwrite(table.data(), sizeof(g3::PakEntry), table.size(), f);
+	std::fwrite(names.data(), 1, names.size(), f);
+	std::fclose(f);
+	return true;
+}
+
+static bool writeSingleEntryPak(const std::string& path, const std::string& entryName, uint16_t assetType,
+                                const std::vector<uint8_t>& payload) {
+	return writePak(path, {TestPakItem {entryName, assetType, payload}});
+}
 
 int main(int argc, char** argv) {
 	Tempest::Device& dev = PortEngine::device();
@@ -265,6 +328,221 @@ int main(int argc, char** argv) {
 			char sig[4] = {};
 			in.read(sig, 4);
 			CHECK(in.gcount() == 4 && std::memcmp(sig, "DDS ", 4) == 0);
+		}
+		// Baked ASSET_SCRIPT (G3SC) -> ZenGin GOTHIC.DAT -> OpenGothic script VM.
+		const std::string scriptSrc =
+		    "const int ANSWER = 42;\n"
+		    "const float HALF = 0.5;\n"
+		    "const string GREETING = \"hello-og\";\n"
+		    "var int COUNTER;\n"
+		    "extern func int TESTEXTERN(var int X);\n"
+		    "func int ADD(var int A, var int B) { return A + B; }\n"
+		    "func int TESTCALL() { return ADD(ANSWER, 8); }\n"
+		    "func int EXTCALL() { return TESTEXTERN(21); }\n";
+		g3::SrcScript compiled;
+		g3::compileDaedalus(scriptSrc, compiled);
+		g3::ScriptBakeResult bakeResult;
+		const std::vector<uint8_t> scriptImage = g3::bakeScript(compiled, bakeResult);
+		CHECK(!scriptImage.empty());
+		std::vector<uint8_t> dat;
+		CHECK(PortEngine::bakedScriptToDat(scriptImage.data(), scriptImage.size(), dat, &err));
+		CHECK(dat.size() > 16 && dat[0] == 50);
+		{
+			g3::og::Script vm;
+			CHECK(vm.loadMemory(dat.data(), dat.size(), true));
+			if (vm.loaded()) {
+				CHECK(vm.hasSymbol("ANSWER"));
+				CHECK(vm.hasSymbol("GREETING"));
+				CHECK(vm.hasSymbol("ADD"));
+				CHECK(vm.hasSymbol("TESTCALL"));
+				CHECK(vm.hasSymbol("TESTEXTERN"));
+				CHECK(vm.callInt("TESTCALL") == 50);
+				vm.vm().register_external("TESTEXTERN", [](int x) { return x * 2; });
+				CHECK(vm.callInt("EXTCALL") == 42);
+				const auto* ans = vm.vm().find_symbol_by_name("ANSWER");
+				CHECK(ans != nullptr && ans->get_int(0) == 42);
+				const auto* half = vm.vm().find_symbol_by_name("HALF");
+				CHECK(half != nullptr && std::fabs(half->get_float(0) - 0.5f) < 1e-6f);
+				const auto* greet = vm.vm().find_symbol_by_name("GREETING");
+				CHECK(greet != nullptr && greet->get_string(0) == "hello-og");
+			}
+		}
+		const std::string scriptPakPath = (root / "baked_script.pak").string();
+		CHECK(writeSingleEntryPak(scriptPakPath, "script/gothic", g3::ASSET_SCRIPT, scriptImage));
+		PortEngine::PakVfsStats scriptSt;
+		CHECK(PortEngine::materializeBakedScripts(scriptPakPath.c_str(), dest, &scriptSt, &err));
+		CHECK(scriptSt.entries == 1);
+		{
+			const std::string datPath = (root / "_work" / "Data" / "Scripts" / "_compiled" / "GOTHIC.DAT").string();
+			std::ifstream in(datPath, std::ios::binary);
+			std::vector<uint8_t> onDisk((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			CHECK(onDisk == dat);
+			g3::og::Script fromFile;
+			CHECK(fromFile.loadFile(datPath.c_str(), true));
+			CHECK(fromFile.loaded() && fromFile.callInt("TESTCALL") == 50);
+		}
+		// Baked ASSET_WORLD + ASSET_CHUNK (+ waynet) -> ZenGin .ZEN -> ZenKit World.
+		{
+			const std::string worldEntry = "world/synworld";
+			g3::WorldHeader wh {};
+			wh.magic = g3::WORLD_MAGIC;
+			wh.version = g3::WORLD_VERSION;
+			wh.chunkSize = 1000.0f;
+			wh.chunkCount = 1;
+			wh.materialCount = 2;
+			wh.triangleCount = 2;
+			wh.bbMin[0] = 100.0f; wh.bbMin[1] = 50.0f; wh.bbMin[2] = 200.0f;
+			wh.bbMax[0] = 101.0f; wh.bbMax[1] = 50.0f; wh.bbMax[2] = 201.0f;
+			wh.spawnPos[0] = 100.5f; wh.spawnPos[1] = 50.0f; wh.spawnPos[2] = 200.5f;
+			wh.spawnYaw = 0.0f;
+			wh.textureCount = 1;
+			g3::WorldMaterial wm[2] {};
+			wm[0].texture = 0;
+			wm[0].flags = g3::MATF_ALPHA_TEST;
+			wm[0].group = 4; // earth
+			wm[0].frameCount = 1;
+			wm[0].opacity = 255;
+			wm[1].texture = 0;
+			wm[1].flags = g3::MATF_BLEND;
+			wm[1].group = 2; // stone
+			wm[1].frameCount = 1;
+			wm[1].opacity = 200;
+			wm[1].scroll[0] = 4096; // one repeat per second
+			const uint32_t texHash = g3::hashName("tex/mat_probe");
+			g3::ChunkInfo ci {};
+			ci.bbMin[0] = 100.0f; ci.bbMin[1] = 50.0f; ci.bbMin[2] = 200.0f;
+			ci.bbMax[0] = 101.0f; ci.bbMax[1] = 50.0f; ci.bbMax[2] = 201.0f;
+			ci.entryHash = g3::hashName("world/synworld/0");
+			ci.vertexCount = 4;
+			ci.batchCount = 2;
+			ci.indexCount = 6;
+			ci.size = g3::chunkBlobSize(ci.batchCount, ci.vertexCount, ci.indexCount);
+			std::vector<uint8_t> worldBlob(g3::worldBlobSize(wh));
+			uint8_t* wp = worldBlob.data();
+			std::memcpy(wp, &wh, sizeof(wh)); wp += sizeof(wh);
+			std::memcpy(wp, wm, sizeof(wm)); wp += sizeof(wm);
+			std::memcpy(wp, &texHash, 4); wp += 4;
+			std::memcpy(wp, &ci, sizeof(ci));
+
+			g3::ChunkHeader ch {};
+			ch.magic = g3::CHUNK_MAGIC;
+			ch.batchCount = 2;
+			ch.vertexCount = 4;
+			ch.indexCount = 6;
+			ch.origin[0] = 100.0f; ch.origin[1] = 50.0f; ch.origin[2] = 200.0f;
+			ch.posScale = 0.5f;
+			ch.uvScale = 1.0f / 1024.0f;
+			g3::ChunkBatch cbatches[2] {};
+			cbatches[0].material = 0; cbatches[0].firstIndex = 0; cbatches[0].indexCount = 3;
+			cbatches[1].material = 1; cbatches[1].firstIndex = 3; cbatches[1].indexCount = 3;
+			g3::WorldVertex wv[4] {};
+			wv[0].x = 0; wv[0].y = 0; wv[0].z = 0; wv[0].w = 1; wv[0].u = 0; wv[0].v = 0;
+			wv[0].r = 10; wv[0].g = 20; wv[0].b = 30; wv[0].a = 255;
+			wv[1].x = 2; wv[1].z = 0; wv[1].w = 1; wv[1].u = 1024; wv[1].v = 0;
+			wv[2].x = 2; wv[2].z = 2; wv[2].w = 1; wv[2].u = 1024; wv[2].v = 1024;
+			wv[3].x = 0; wv[3].z = 2; wv[3].w = 1; wv[3].u = 0; wv[3].v = 1024;
+			uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+			std::vector<uint8_t> chunkBlob(ci.size);
+			uint8_t* cp = chunkBlob.data();
+			std::memcpy(cp, &ch, sizeof(ch)); cp += sizeof(ch);
+			std::memcpy(cp, cbatches, sizeof(cbatches)); cp += sizeof(cbatches);
+			std::memcpy(cp, wv, sizeof(wv)); cp += sizeof(wv);
+			std::memcpy(cp, idx, sizeof(idx));
+
+			// G3WN waynet: WP_A -- WP_B and a free START point.
+			g3::WayNetHeader neth {};
+			neth.magic = g3::WAYNET_MAGIC;
+			neth.version = g3::WAYNET_VERSION;
+			neth.nodeCount = 2;
+			neth.edgeCount = 2;
+			neth.freeCount = 1;
+			const std::string netNames = std::string("WP_A\0", 5) + std::string("WP_B\0", 5) + std::string("START\0", 6);
+			neth.nameBytes = uint32_t(netNames.size());
+			g3::WayNode wn[2] {};
+			wn[0].pos[0] = 100.0f; wn[0].pos[1] = 50.0f; wn[0].pos[2] = 200.0f; wn[0].yaw = 0.0f;
+			wn[0].nameHash = g3::hashName("WP_A"); wn[0].name = 0; wn[0].firstEdge = 0; wn[0].edgeCount = 1;
+			wn[1].pos[0] = 105.0f; wn[1].pos[1] = 50.0f; wn[1].pos[2] = 205.0f; wn[1].yaw = 1.5707963f;
+			wn[1].nameHash = g3::hashName("WP_B"); wn[1].name = 5; wn[1].firstEdge = 1; wn[1].edgeCount = 1;
+			uint16_t netEdges[2] = {1, 0};
+			g3::FreePoint fp {};
+			fp.pos[0] = 110.0f; fp.pos[1] = 50.0f; fp.pos[2] = 210.0f; fp.yaw = 1.5707963f; fp.name = 10;
+			std::vector<uint8_t> netBlob;
+			netBlob.resize(sizeof(neth) + sizeof(wn) + sizeof(netEdges) + sizeof(fp) + netNames.size());
+			uint8_t* np = netBlob.data();
+			std::memcpy(np, &neth, sizeof(neth)); np += sizeof(neth);
+			std::memcpy(np, wn, sizeof(wn)); np += sizeof(wn);
+			std::memcpy(np, netEdges, sizeof(netEdges)); np += sizeof(netEdges);
+			std::memcpy(np, &fp, sizeof(fp)); np += sizeof(fp);
+			std::memcpy(np, netNames.data(), netNames.size());
+
+			g3::TexHeader texH {};
+			uint8_t texD[32] = {};
+			g3::texSolid(200, 100, 50, texH, texD);
+			std::vector<uint8_t> texPayload(sizeof(texH) + sizeof(texD));
+			std::memcpy(texPayload.data(), &texH, sizeof(texH));
+			std::memcpy(texPayload.data() + sizeof(texH), texD, sizeof(texD));
+
+			const std::string worldPak = (root / "baked_world.pak").string();
+			CHECK(writePak(worldPak, {
+			    TestPakItem {"tex/mat_probe", g3::ASSET_TEXTURE, texPayload},
+			    TestPakItem {worldEntry + "/0", g3::ASSET_CHUNK, chunkBlob},
+			    TestPakItem {worldEntry + "/waynet", g3::ASSET_META, netBlob},
+			    TestPakItem {worldEntry, g3::ASSET_WORLD, worldBlob},
+			}));
+			PortEngine::PakVfsStats worldSt, worldTexSt;
+			CHECK(PortEngine::materializeBakedTextures(worldPak.c_str(), dest, &worldTexSt, &err));
+			CHECK(worldTexSt.entries == 1);
+			CHECK(PortEngine::materializeBakedWorlds(worldPak.c_str(), dest, &worldSt, &err));
+			CHECK(worldSt.entries == 1);
+			const std::string zenPath = (root / "_work" / "Data" / "Worlds" / "SYNWORLD.ZEN").string();
+			std::ifstream in(zenPath, std::ios::binary);
+			std::vector<uint8_t> zen((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			CHECK(zen.size() > 100);
+			auto rd = zenkit::Read::from(reinterpret_cast<const std::byte*>(zen.data()), zen.size());
+			CHECK(rd != nullptr);
+			if (rd != nullptr) {
+				zenkit::World loaded;
+				loaded.load(rd.get(), zenkit::GameVersion::GOTHIC_1);
+				CHECK(loaded.world_mesh.vertices.size() == 4);
+				CHECK(loaded.world_mesh.features.size() == 4);
+				CHECK(loaded.world_mesh.geometry.size() == 2);
+				CHECK(loaded.world_mesh.materials.size() == 2);
+				if (loaded.world_mesh.materials.size() == 2) {
+					CHECK(loaded.world_mesh.materials[0].texture == "MAT_PROBE.DDS");
+					CHECK(loaded.world_mesh.materials[1].texture == "MAT_PROBE.DDS");
+					// (ZenKit's G1 material format carries no alpha_func field.)
+					CHECK(loaded.world_mesh.materials[0].group == zenkit::MaterialGroup::EARTH);
+					CHECK(loaded.world_mesh.materials[1].group == zenkit::MaterialGroup::STONE);
+					CHECK(loaded.world_mesh.materials[1].texture_anim_map_mode == zenkit::AnimationMapping::LINEAR);
+					CHECK(std::fabs(loaded.world_mesh.materials[1].texture_anim_map_dir.x - 0.001f) < 1e-6f);
+				}
+				if (loaded.world_mesh.vertices.size() == 4 && loaded.world_mesh.features.size() == 4) {
+					CHECK(std::fabs(loaded.world_mesh.vertices[0].x - 100.0f) < 1e-4f);
+					CHECK(std::fabs(loaded.world_mesh.vertices[0].y - 50.0f) < 1e-4f);
+					CHECK(std::fabs(loaded.world_mesh.vertices[0].z - 200.0f) < 1e-4f);
+					CHECK(std::fabs(loaded.world_mesh.vertices[2].x - 101.0f) < 1e-4f);
+					CHECK(std::fabs(loaded.world_mesh.vertices[2].z - 201.0f) < 1e-4f);
+					CHECK(std::fabs(loaded.world_mesh.features[2].texture.x - 1.0f) < 1e-5f);
+					CHECK(std::fabs(loaded.world_mesh.features[2].texture.y - 1.0f) < 1e-5f);
+					CHECK(loaded.world_mesh.features[0].light == 0xFF0A141Eu);
+					CHECK(loaded.world_mesh.features[0].normal.y > 0.99f);
+					CHECK(loaded.world_mesh.features[2].normal.y > 0.99f);
+				}
+				CHECK(loaded.world_bsp_tree.nodes.size() == 1);
+				CHECK(loaded.way_net != nullptr);
+				if (loaded.way_net != nullptr) {
+					CHECK(loaded.way_net->points.size() == 3);
+					CHECK(loaded.way_net->edges.size() == 1);
+					const zenkit::WayPoint* startPt = nullptr;
+					for (const auto& pt : loaded.way_net->points)
+						if (pt->name == "START") startPt = pt.get();
+					CHECK(startPt != nullptr && startPt->free_point);
+					if (startPt != nullptr) {
+						CHECK(std::fabs(startPt->position.x - 110.0f) < 1e-4f);
+						CHECK(startPt->direction.x > 0.99f);
+					}
+				}
+			}
 		}
 		if (!gRoot.empty()) {
 			fs::create_directories(root / "Data", ec);

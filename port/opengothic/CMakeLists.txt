@@ -113,6 +113,7 @@ add_library(g3og_port OBJECT
     src/tempest_headless.cpp
     src/tempest_port_backend.cpp
     src/pak_vfs.cpp
+    src/baked_world.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(g3og_port PUBLIC
@@ -158,8 +159,15 @@ if (G3DS_BUILD_TESTS)
     target_link_libraries(test_og_script PRIVATE g3og)
     target_compile_options(test_og_script PRIVATE -Wall -Wextra)
 
-    add_executable(test_og_backend test_og_backend.cpp)
+    add_executable(test_og_backend
+        test_og_backend.cpp
+        "${CMAKE_SOURCE_DIR}/tools/bake/daedalus.cpp"
+        "${CMAKE_SOURCE_DIR}/tools/bake/script_bake.cpp")
     set_target_properties(test_og_backend PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(test_og_backend PRIVATE
+        "${CMAKE_SOURCE_DIR}/tools/bake"
+        "${CMAKE_SOURCE_DIR}/engine"
+        "${CMAKE_SOURCE_DIR}/core/include")
     target_link_libraries(test_og_backend PRIVATE g3og_port)
     target_compile_options(test_og_backend PRIVATE -Wall -Wextra)
 

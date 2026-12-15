@@ -1,5 +1,6 @@
 #include "pak_vfs.h"
 #include "g3ds/pak.h"
+#include "g3ds/script.h"
 #include "g3ds/tex.h"
 
 #include <algorithm>
@@ -118,6 +119,241 @@ static std::vector<uint8_t> makeDdsRGBA8(uint32_t w, uint32_t h, const std::vect
 	dds.resize(old + n);
 	if (rgba.size() >= n) std::memcpy(dds.data() + old, rgba.data(), n);
 	return dds;
+}
+
+namespace {
+
+void appendU32(std::vector<uint8_t>& b, uint32_t v) {
+	const size_t at = b.size();
+	b.resize(at + 4);
+	std::memcpy(b.data() + at, &v, 4);
+}
+
+} // namespace
+
+bool bakedScriptToDat(const uint8_t* blob, size_t size, std::vector<uint8_t>& out, std::string* error) {
+	auto fail = [&](const std::string& msg) {
+		if (error) *error = msg;
+		return false;
+	};
+	out.clear();
+	if (blob == nullptr || size < sizeof(g3::ScriptHeader)) return fail("G3SC image is cut short");
+	g3::ScriptHeader h {};
+	std::memcpy(&h, blob, sizeof(h));
+	if (h.magic != g3::SCRIPT_MAGIC) return fail("not a G3SC script image");
+	if (h.version != 3 && h.version != 2) return fail("unsupported G3SC version " + std::to_string(h.version));
+	if (h.symbolCount == 0 || h.symbolCount > (1u << 24)) return fail("G3SC symbol count is invalid");
+	const uint64_t n = h.symbolCount;
+	const uint64_t atSymbols = sizeof(g3::ScriptHeader);
+	const uint64_t atFunctions = atSymbols + n * sizeof(g3::ScriptSymbol);
+	const uint64_t atStates = atFunctions + uint64_t(h.functionCount) * sizeof(g3::ScriptFunction);
+	const uint64_t atLoops = atStates + uint64_t(h.stateCount) * sizeof(g3::ScriptState);
+	const uint64_t atData = atLoops + uint64_t(h.loopCount) * sizeof(g3::ScriptLoop);
+	const uint64_t atOffsets = atData + uint64_t(h.dataCount) * 4u;
+	const uint64_t atStrings = atOffsets + uint64_t(h.stringCount) * 4u;
+	const uint64_t atCode = atStrings + ((uint64_t(h.stringBytes) + 3u) & ~3ull);
+	const uint64_t end = atCode + ((uint64_t(h.codeSize) + 3u) & ~3ull);
+	if (end != size) return fail("G3SC tables do not match the image size");
+	if (h.reserved[1] == 0 || uint64_t(h.reserved[0]) + h.reserved[1] > h.stringBytes)
+		return fail("G3SC image has no embedded symbol names (re-bake with the current g3ds-bake)");
+	const size_t namesStart = size_t(atStrings + h.reserved[0]);
+	const size_t namesEnd = namesStart + h.reserved[1];
+	std::vector<std::string> names;
+	names.reserve(size_t(n));
+	{
+		size_t at = namesStart;
+		for (uint64_t i = 0; i < n; ++i) {
+			size_t endName = at;
+			while (endName < namesEnd && blob[endName] != 0) ++endName;
+			if (endName >= namesEnd) return fail("G3SC symbol name table is cut short");
+			names.emplace_back(reinterpret_cast<const char*>(blob + at), endName - at);
+			at = endName + 1;
+		}
+		if (at != namesEnd) return fail("G3SC symbol name table has trailing bytes");
+	}
+
+	const uint8_t* symbols = blob + atSymbols;
+	const uint32_t* data = reinterpret_cast<const uint32_t*>(blob + atData);
+	const uint32_t* stringOffsets = reinterpret_cast<const uint32_t*>(blob + atOffsets);
+	const char* strings = reinterpret_cast<const char*>(blob + atStrings);
+
+	std::vector<uint32_t> order(static_cast<size_t>(n), 0u);
+	for (uint64_t i = 0; i < n; ++i) order[size_t(i)] = uint32_t(i);
+	std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return names[a] < names[b]; });
+
+	std::vector<uint8_t> body;
+	body.reserve(size);
+	body.push_back(50); // compiled Daedalus file version
+	appendU32(body, h.symbolCount);
+	for (uint32_t i : order) appendU32(body, i);
+
+	for (uint64_t i = 0; i < n; ++i) {
+		g3::ScriptSymbol s {};
+		std::memcpy(&s, symbols + i * sizeof(g3::ScriptSymbol), sizeof(s));
+		const std::string& name = names[size_t(i)];
+		const bool member = (s.flags & g3::SCRIPTF_MEMBER) != 0;
+		const bool isConst = (s.flags & g3::SCRIPTF_CONST) != 0;
+		const bool hasReturn = (s.flags & g3::SCRIPTF_RETURN) != 0;
+		const bool external = (s.flags & g3::SCRIPTF_EXTERNAL) != 0;
+		if (s.type > g3::SCRIPT_INSTANCE) return fail("G3SC symbol has an unknown type");
+		if (member && external) return fail("G3SC member cannot be an external function");
+		if (s.parent < -1 || s.parent >= int32_t(n)) return fail("G3SC symbol has an invalid parent");
+		uint32_t count = s.count;
+		uint32_t type = s.type;
+		uint32_t flags = (isConst ? 1u : 0u) | (hasReturn ? 2u : 0u) | (member ? 4u : 0u) | (external ? 8u : 0u);
+
+		uint32_t vary = 0;
+		if (member) {
+			vary = s.value;
+		} else if (type == g3::SCRIPT_CLASS) {
+			vary = s.value;
+		} else if (type == g3::SCRIPT_FUNC) {
+			vary = s.extra <= g3::SCRIPT_INSTANCE ? s.extra : uint32_t(g3::SCRIPT_VOID);
+		}
+
+		if (type == g3::SCRIPT_INT || type == g3::SCRIPT_FLOAT) {
+			if (uint64_t(s.value) + count > h.dataCount) return fail("G3SC symbol value is outside the data table");
+		} else if (type == g3::SCRIPT_STRING) {
+			if (uint64_t(s.value) + count > h.stringCount) return fail("G3SC string symbol is outside the string table");
+			for (uint32_t k = 0; k < count; ++k) {
+				const uint32_t off = stringOffsets[uint64_t(s.value) + k];
+				if (off != g3::SCRIPT_NONE && (off >= h.reserved[0] || off >= h.stringBytes))
+					return fail("G3SC string offset is outside the string pool");
+			}
+		} else if (type == g3::SCRIPT_FUNC || type == g3::SCRIPT_PROTOTYPE || type == g3::SCRIPT_INSTANCE) {
+			if (!member) {
+				if (type == g3::SCRIPT_FUNC && external) {
+					if (s.value >= h.externalCount) return fail("G3SC external index is out of range");
+				} else if (type == g3::SCRIPT_FUNC && isConst) {
+					if (s.value != g3::SCRIPT_NONE && s.value >= h.codeSize) return fail("G3SC function address is outside the code");
+				} else if (type == g3::SCRIPT_FUNC) {
+					if (s.value >= h.dataCount) return fail("G3SC function variable is outside the data table");
+				} else if (type == g3::SCRIPT_PROTOTYPE) {
+					if (s.value != g3::SCRIPT_NONE && s.value >= h.codeSize) return fail("G3SC prototype address is outside the code");
+				} else if (isConst) {
+					if (s.value != g3::SCRIPT_NONE && s.value >= h.codeSize) return fail("G3SC instance address is outside the code");
+				}
+			}
+		}
+
+		appendU32(body, name.empty() ? 0u : 1u);
+		if (!name.empty()) {
+			body.insert(body.end(), name.begin(), name.end());
+			body.push_back('\n');
+		}
+		appendU32(body, vary);
+		appendU32(body, (count & 0xFFFu) | ((type & 0xFu) << 12) | ((flags & 0x3Fu) << 16));
+		for (int k = 0; k < 5; ++k) appendU32(body, 0);
+		if (!member) {
+			switch (type) {
+			case g3::SCRIPT_INT:
+				for (uint32_t k = 0; k < count; ++k) appendU32(body, data[uint64_t(s.value) + k]);
+				break;
+			case g3::SCRIPT_FLOAT:
+				for (uint32_t k = 0; k < count; ++k) appendU32(body, data[uint64_t(s.value) + k]);
+				break;
+			case g3::SCRIPT_STRING:
+				for (uint32_t k = 0; k < count; ++k) {
+					const uint32_t off = stringOffsets[uint64_t(s.value) + k];
+					if (off != g3::SCRIPT_NONE) {
+						const char* str = strings + off;
+						for (size_t p = 0; p < h.stringBytes - off && str[p] != '\0'; ++p) {
+							const char c = str[p];
+							if (c == '\n') {
+								body.push_back('\\');
+								body.push_back('n');
+							} else if (c == '\t') {
+								body.push_back('\\');
+								body.push_back('t');
+							} else {
+								body.push_back(uint8_t(c));
+							}
+						}
+					}
+					body.push_back('\n');
+				}
+				break;
+			case g3::SCRIPT_CLASS:
+				appendU32(body, 0);
+				break;
+			case g3::SCRIPT_FUNC: {
+				uint32_t value = 0;
+				if (external)
+					value = 0x70000000u + s.value; // synthetic, unique, outside the code range
+				else if (isConst)
+					value = s.value == g3::SCRIPT_NONE ? 0u : s.value;
+				else
+					value = s.value < h.dataCount ? data[s.value] : 0u;
+				appendU32(body, value);
+				break;
+			}
+			case g3::SCRIPT_PROTOTYPE:
+				appendU32(body, s.value == g3::SCRIPT_NONE ? 0u : s.value);
+				break;
+			case g3::SCRIPT_INSTANCE:
+				appendU32(body, isConst && s.value != g3::SCRIPT_NONE ? s.value : 0u);
+				break;
+			default:
+				break;
+			}
+		}
+		appendU32(body, uint32_t(int32_t(s.parent)));
+	}
+	appendU32(body, h.codeSize);
+	body.insert(body.end(), blob + atCode, blob + atCode + h.codeSize);
+	out = std::move(body);
+	return true;
+}
+
+bool materializeBakedScripts(const char* pakPath, const std::string& destDir,
+                             PakVfsStats* stats, std::string* error) {
+	auto fail = [&](const std::string& msg) {
+		if (error) *error = msg;
+		return false;
+	};
+	g3::Pak pak;
+	if (pakPath == nullptr || !pak.open(pakPath)) return fail("cannot open data.pak as G3PK");
+	std::error_code ec;
+	const fs::path outDir = fs::path(destDir) / "_work" / "Data" / "Scripts" / "_compiled";
+	fs::create_directories(outDir, ec);
+	if (ec) return fail("cannot create script VFS directory: " + ec.message());
+	PakVfsStats st;
+	for (uint32_t i = 0; i < pak.count(); ++i) {
+		const g3::PakEntry& e = pak.entry(i);
+		if (e.type != g3::ASSET_SCRIPT) continue;
+		const char* rawName = pak.name(e);
+		if (rawName == nullptr) continue;
+		std::string_view name(rawName);
+		if (name.rfind("script/", 0) != 0) continue;
+		std::string base(name.substr(7));
+		const size_t slash = base.find_last_of('/');
+		if (slash != std::string::npos) base = base.substr(slash + 1);
+		if (base.empty()) continue;
+		if (base == "gothic") base = "GOTHIC";
+		else if (base == "menu") base = "MENU";
+		else if (base == "sfx") base = "SFX";
+		else if (base == "particlefx") base = "PARTICLEFX";
+		else if (base == "visualfx") base = "VISUALFX";
+		else if (base == "music") base = "MUSIC";
+		else if (base == "camera") base = "CAMERA";
+		for (char& c : base) c = char(std::toupper(static_cast<unsigned char>(c)));
+		std::vector<uint8_t> blob(e.size);
+		if (e.size && !pak.read(e, blob.data())) return fail("cannot read script " + std::string(name));
+		std::vector<uint8_t> dat;
+		std::string err;
+		if (!bakedScriptToDat(blob.data(), blob.size(), dat, &err))
+			return fail(std::string("cannot translate ") + std::string(name) + ": " + err);
+		const fs::path dst = outDir / (base + ".DAT");
+		std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+		if (!out) return fail("cannot create " + dst.string());
+		out.write(reinterpret_cast<const char*>(dat.data()), std::streamsize(dat.size()));
+		out.close();
+		if (!out) return fail("cannot write " + dst.string());
+		++st.entries;
+		st.bytes += dat.size();
+	}
+	if (stats) *stats = st;
+	return true;
 }
 
 bool materializeBakedTextures(const char* pakPath, const std::string& destDir,

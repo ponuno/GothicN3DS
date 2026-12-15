@@ -8,8 +8,10 @@
 // game root.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace PortEngine {
 
@@ -27,6 +29,21 @@ bool materializeDataPakVfs(const char* pakPath, const std::string& destDir,
 // VFS mount as DDS.
 bool materializeBakedTextures(const char* pakPath, const std::string& destDir,
                               PakVfsStats* stats = nullptr, std::string* error = nullptr);
+// Converts a G3SC script image (ASSET_SCRIPT) back into a compiled ZenGin
+// Daedalus .DAT file that unmodified OpenGothic / ZenKit can load. Symbol
+// names come from the name table the current baker embeds at the end of the
+// G3SC string pool (ScriptHeader::reserved[0] = offset, reserved[1] = bytes).
+bool bakedScriptToDat(const uint8_t* blob, std::size_t size, std::vector<uint8_t>& out,
+                      std::string* error = nullptr);
+// Materializes baked ASSET_SCRIPT entries as _work/Data/Scripts/_compiled/*.DAT
+// files in the VFS tree.
+bool materializeBakedScripts(const char* pakPath, const std::string& destDir,
+                             PakVfsStats* stats = nullptr, std::string* error = nullptr);
+// Translates baked ASSET_WORLD/ASSET_CHUNK (+ optional waynet free points) into
+// ZenGin .ZEN files under <destDir>/_work/Data/Worlds/<name>.zen. Materials
+// reference the DDS textures materialized by materializeBakedTextures.
+bool materializeBakedWorlds(const char* pakPath, const std::string& destDir,
+                            PakVfsStats* stats = nullptr, std::string* error = nullptr);
 std::string makeUniqueTempDir(const char* tag);
 void removeDirTree(const std::string& dir);
 

@@ -379,6 +379,27 @@ struct OgMeshSlice {
 };
 bool ogMeshBegin(u32 vertexCount, u32 indexCount, OgMeshSlice* out);
 void ogMeshCommit(u32 vertexCount, u32 indexCount);
+// Persistent static geometry: material changes and direct draws of a Mesh
+// created with meshCreate() from packed WorldVertex data, while ogBegin() is
+// active. The mesh must outlive the frame; ogCachedMaterial also applies the
+// setMaterial() state of the legacy world path on the console.
+void ogCachedMaterial(Texture* t, u32 materialFlags, float opacity = 1.0f);
+void ogCachedDraw(Mesh* m, const float origin[3], float posScale, float uvScale = 1.0f / 1024.0f);
+// One streaming mesh for merged static world geometry: the caller writes
+// WorldVertex/i16 indices directly into backend-owned linear buffers, then
+// issues one ogCachedMaterial + ogMergedDraw per contiguous material range.
+// ogMergedEnd() flushes the buffers and retires the mesh after the frame.
+bool ogMergedBegin(u32 vertexCount, u32 indexCount, WorldVertex** verts, u16** indices);
+void ogMergedDraw(u32 firstIndex, u32 indexCount, const float origin[3], float posScale,
+                  float uvScale = 1.0f / 1024.0f);
+void ogMergedEnd();
+// Persistent merged static geometry owned by the caller (destroy with
+// meshDestroy): write directly into the backend buffer, finish once, then
+// draw material ranges from it every frame without touching the vertices.
+bool ogMeshWriteBegin(u32 vertexCount, u32 indexCount, WorldVertex** verts, u16** indices);
+Mesh* ogMeshWriteEnd();
+void ogCachedDrawRange(Mesh* m, u32 firstIndex, u32 indexCount, const float origin[3], float posScale,
+                       float uvScale = 1.0f / 1024.0f);
 void ogEnd();
 // Host software backend: 400x240 RGBA8 image, row 0 at the top. PICA: null
 // (the frame goes straight to the screen).

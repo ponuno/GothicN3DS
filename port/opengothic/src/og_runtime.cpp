@@ -20,8 +20,10 @@
 #include "ui/dialogmenu.h"
 #include "ui/inventorymenu.h"
 #include "utils/keycodec.h"
+#include "world/objects/interactive.h"
 #include "world/objects/npc.h"
 #include "world/world.h"
+#include "g3ds/math.h"
 
 #include <Tempest/CommandBuffer>
 #include <Tempest/Device>
@@ -109,6 +111,72 @@ struct OpenGothicRuntime::Impl {
 	std::string cachedWorld;
 	uint32_t cachedNpcs = 0;
 	bool cachedHero = false;
+#ifdef __3DS__
+	std::vector<uint8_t> npcAnimVisible;
+	std::vector<Interactive*> animatedInteractives;
+	const World* animWorld = nullptr;
+
+	void updateAnimations3ds(Gothic& gothic, uint64_t dt) {
+		World* w = gothic.world();
+		if (w == nullptr) return;
+		const Camera* cam = gothic.camera();
+		if (cam == nullptr) { gothic.updateAnimation(dt); return; }
+		const Tempest::Matrix4x4 vpM = cam->viewProj();
+		g3::Mat4 vpCol {};
+		std::memcpy(vpCol.m, vpM.data(), sizeof(vpCol.m));
+		const g3::Frustum fr = g3::frustumFromViewProj(vpCol);
+		float plen[6];
+		for (int p = 0; p < 6; ++p) {
+			const float* pl = fr.p[p];
+			plen[p] = std::sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
+			if (plen[p] < 1e-12f) plen[p] = 1.0f;
+		}
+		auto sphereVisible = [&](const Tempest::Vec3& pos, float r) -> bool {
+			for (int p = 0; p < 6; ++p) {
+				const float* pl = fr.p[p];
+				if (pl[0] * pos.x + pl[1] * pos.y + pl[2] * pos.z + pl[3] < -r * plen[p]) return false;
+			}
+			return true;
+		};
+		const Tempest::Vec3 eye = cam->originLwc();
+		const uint32_t npcCount = w->npcCount();
+		if (npcAnimVisible.size() != npcCount) npcAnimVisible.assign(npcCount, 0);
+		const float npcLim = settings.npcRangeCm() + 350.0f;
+		const float npcLim2 = npcLim * npcLim;
+		for (uint32_t i = 0; i < npcCount; ++i) {
+			Npc* npc = w->npcById(i);
+			if (npc == nullptr) continue;
+			const bool hero = npc->isPlayer();
+			const Tempest::Vec3 pos = npc->position();
+			const float dx = pos.x - eye.x, dy = pos.y - eye.y, dz = pos.z - eye.z;
+			const float d2 = dx * dx + dy * dy + dz * dz;
+			const bool near = hero || (d2 <= npcLim2 && sphereVisible(pos, 250.0f));
+			const bool was = npcAnimVisible[i] != 0;
+			npcAnimVisible[i] = near ? 1 : 0;
+			if (!near) continue;
+			npc->updateAnimation(dt, !was);
+		}
+		if (animWorld != w) {
+			animWorld = w;
+			animatedInteractives.clear();
+			for (uint32_t i = 0;; ++i) {
+				Interactive* it = w->mobsiById(i);
+				if (it == nullptr) break;
+				animatedInteractives.push_back(it);
+			}
+		}
+		const float interLim = settings.drawMetres * 100.0f + 300.0f;
+		const float interLim2 = interLim * interLim;
+		for (Interactive* it : animatedInteractives) {
+			if (it == nullptr) continue;
+			const Tempest::Vec3 pos = it->position();
+			const float dx = pos.x - eye.x, dy = pos.y - eye.y, dz = pos.z - eye.z;
+			const float d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 > interLim2 || !sphereVisible(pos, 250.0f)) continue;
+			it->updateAnimation(dt);
+		}
+	}
+#endif
 
 	void refreshWorldInfo() {
 		cachedWorld.clear();
@@ -124,6 +192,11 @@ struct OpenGothicRuntime::Impl {
 
 	void resetObjects() {
 		presenter.reset();
+#ifdef __3DS__
+		npcAnimVisible.clear();
+		animatedInteractives.clear();
+		animWorld = nullptr;
+#endif
 		menuOpen = false;
 		ui.release();
 		playerControl.reset();
@@ -511,7 +584,11 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		}
 		impl_->playerControl->tickMove(dt);
 		g.tickGlobalSounds();
+#ifdef __3DS__
+		impl_->updateAnimations3ds(g, dt);
+#else
 		g.updateAnimation(dt);
+#endif
 	}
 
 	Camera* cam = g.camera();
@@ -549,7 +626,13 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 	// Renderer/visibility compute pass is run.
 	wview->updateLights(w->time());
 	const uint8_t fId = uint8_t(frameId % Resources::MaxFramesInFlight);
+#ifdef __3DS__
+	// Port presenter reads CPU-side cluster/instance data directly and does
+	// not use OpenGothic's renderer globals, particle buffers or wind pass.
+	// Skipping preFrameUpdate saves the per-frame global/particle/wind work.
+#else
 	wview->preFrameUpdate(*cam, w->tickCount(), fId);
+#endif
 	{
 		Tempest::Device& dev = *impl_->device;
 		Tempest::CommandBuffer cb = dev.commandBuffer();

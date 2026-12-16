@@ -83,6 +83,8 @@ struct CacheKeyHash {
 	}
 };
 
+struct CachedMesh;
+
 struct DrawItem {
 	const DrawBuckets::Bucket* bucket = nullptr;
 	const DrawClusters::Cluster* cluster = nullptr;
@@ -94,6 +96,9 @@ struct DrawItem {
 	float opacity = 1.0f;
 	float dist2 = 0.0f;
 	g3::gfx::Texture* tex = nullptr;
+	CachedMesh* cached = nullptr;
+	Slice* slice = nullptr;
+	uint32_t clusterIndex = 0;
 };
 
 static float rdF32(const uint8_t* p) {
@@ -280,6 +285,58 @@ static bool readInst(const uint8_t* buf, size_t size, uint32_t id, InstDesc& out
 	return true;
 }
 
+struct MeshKey {
+	uint32_t bucket = 0;
+	uint32_t firstMeshlet = 0;
+	uint32_t meshletCount = 0;
+	uint32_t instanceId = 0;
+	bool operator==(const MeshKey& o) const {
+		return bucket == o.bucket && firstMeshlet == o.firstMeshlet &&
+		       meshletCount == o.meshletCount && instanceId == o.instanceId;
+	}
+};
+
+struct MeshKeyHash {
+	size_t operator()(const MeshKey& k) const {
+		uint64_t h = uint64_t(k.bucket) * 0x9E3779B97F4A7C15ull;
+		h ^= uint64_t(k.firstMeshlet) * 0xBF58476D1CE4E5B9ull + (h << 6) + (h >> 2);
+		h ^= uint64_t(k.meshletCount) * 0x94D049BB133111EBull + (h << 6) + (h >> 2);
+		h ^= uint64_t(k.instanceId) * 0xD6E8FEB86659FD93ull + (h << 6) + (h >> 2);
+		return size_t(h ^ (h >> 32));
+	}
+};
+
+struct CachedMesh {
+	std::vector<g3::WorldVertex> verts;
+	std::vector<uint16_t> indices;
+	bool hasInst = false;
+	float instM[12] = {};
+	float fatness = 0.0f;
+	uint32_t vertexCount = 0;
+	uint32_t indexCount = 0;
+	uint32_t lightGen = 0;
+	uint32_t lastFrame = 0;
+	uint32_t revision = 0;
+	size_t bytes = 0;
+	MeshKey key;
+	uint32_t lastInstChangeFrame = 0;
+	g3::gfx::Mesh* skinMesh = nullptr;
+	float skinCenter[3] = {0.0f, 0.0f, 0.0f};
+	float skinScale = 1.0f;
+	bool valid = false;
+	bool streaming = false;
+};
+
+constexpr size_t kMeshCacheBudget = 5u << 20;
+
+inline int16_t cachePackI16(float v) {
+	int i = int(v + (v >= 0.0f ? 0.5f : -0.5f));
+	if (i > 32767) i = 32767;
+	if (i < -32767) i = -32767;
+	return int16_t(i);
+}
+inline uint8_t cachePackU8(float v) { return uint8_t(int(v * 255.0f + 0.5f)); }
+
 } // namespace
 
 struct OpenGothicPresenter::Impl {
@@ -291,8 +348,51 @@ struct OpenGothicPresenter::Impl {
 	} light;
 
 	std::unordered_map<CacheKey, Slice, CacheKeyHash> cache;
+	std::vector<CachedMesh> meshSlots;
+	size_t meshCacheBytes = 0;
+	std::vector<g3::WorldVertex> packVerts;
+	std::vector<uint16_t> packIndices;
+	Light appliedLight;
+	bool hasAppliedLight = false;
+	uint32_t lightGeneration = 1;
+	uint32_t frameSerial = 0;
+	float sceneOrigin[3] = {0.0f, 0.0f, 0.0f};
+	float sceneScale = 1.0f / 1024.0f;
 	std::vector<DrawItem> opaque;
 	std::vector<DrawItem> blended;
+	std::vector<DrawItem*> cachedItems;
+	struct BucketTex {
+		const Tempest::Texture2d* src = nullptr;
+		g3::gfx::Texture* tex = nullptr;
+	};
+	std::vector<BucketTex> bucketTex;
+	struct StaticRange {
+		g3::gfx::Texture* tex = nullptr;
+		uint32_t flags = 0;
+		float opacity = 1.0f;
+		uint32_t first = 0;
+		uint32_t count = 0;
+	};
+	struct StaticBatch {
+		g3::gfx::Mesh* mesh = nullptr;
+		std::vector<StaticRange> ranges;
+		uint64_t hash = 0;
+		uint32_t itemCount = 0;
+		uint32_t lightGen = 0;
+		uint32_t totalVerts = 0;
+		uint32_t totalIndices = 0;
+	};
+	StaticBatch staticBatch;
+	std::vector<g3::WorldVertex> mergeVerts;
+	std::vector<uint16_t> mergeIndices;
+	struct PendingRange {
+		g3::gfx::Texture* tex = nullptr;
+		uint32_t flags = 0;
+		float opacity = 1.0f;
+		uint32_t first = 0;
+		uint32_t count = 0;
+	};
+	std::vector<PendingRange> animRanges;
 	std::vector<g3::gfx::OgVertex> frameVerts;
 	std::vector<float> boneScratch;
 	// Scratch storage for emit(); reused across clusters to keep the per-frame
@@ -306,7 +406,59 @@ struct OpenGothicPresenter::Impl {
 	PresenterStats stats;
 	size_t cacheBytes = 0;
 
+	void clearStaticBatch() {
+		if (staticBatch.mesh != nullptr) g3::gfx::meshDestroy(staticBatch.mesh);
+		staticBatch.mesh = nullptr;
+		staticBatch.ranges.clear();
+		staticBatch.hash = 0;
+		staticBatch.itemCount = 0;
+		staticBatch.lightGen = 0;
+		staticBatch.totalVerts = 0;
+		staticBatch.totalIndices = 0;
+	}
+
+	void clearMeshCache() {
+		clearStaticBatch();
+		for (CachedMesh& cm : meshSlots)
+			if (cm.skinMesh != nullptr) g3::gfx::meshDestroy(cm.skinMesh);
+		meshSlots.clear();
+		meshCacheBytes = 0;
+	}
+
+	void computeSceneFrame(const DrawClusters& clustersConst) {
+		DrawClusters& clusters = const_cast<DrawClusters&>(clustersConst);
+		float lo[3] = {1e30f, 1e30f, 1e30f};
+		float hi[3] = {-1e30f, -1e30f, -1e30f};
+		bool any = false;
+		for (size_t i = 0; i < clusters.size(); ++i) {
+			const DrawClusters::Cluster& c = clusters[i];
+			if (!(c.r > 0.0f)) continue;
+			const float p[3] = {c.pos.x, c.pos.y, c.pos.z};
+			for (int k = 0; k < 3; ++k) {
+				if (!(p[k] > -1e20f && p[k] < 1e20f)) continue;
+				lo[k] = std::min(lo[k], p[k] - c.r);
+				hi[k] = std::max(hi[k], p[k] + c.r);
+			}
+			any = true;
+		}
+		if (!any) {
+			sceneOrigin[0] = sceneOrigin[1] = sceneOrigin[2] = 0.0f;
+			sceneScale = 1.0f / 1024.0f;
+			return;
+		}
+		float extent = 0.0f;
+		for (int k = 0; k < 3; ++k) {
+			sceneOrigin[k] = (lo[k] + hi[k]) * 0.5f;
+			extent = std::max(extent, hi[k] - lo[k]);
+		}
+		extent = extent * 1.12f + 1000.0f;
+		sceneScale = extent / 60000.0f;
+		if (sceneScale < 1.0f / 16384.0f) sceneScale = 1.0f / 16384.0f;
+	}
+
 	void reset() {
+		bucketTex.clear();
+		clearMeshCache();
 		cache.clear();
 		opaque.clear();
 		blended.clear();
@@ -317,10 +469,17 @@ struct OpenGothicPresenter::Impl {
 		emitTouched.clear();
 		emitChunk.clear();
 		emitCidx.clear();
-		cache.clear();
+		packVerts.clear();
+		packIndices.clear();
+		mergeVerts.clear();
+		mergeIndices.clear();
+		animRanges.clear();
 		cache.reserve(512);
 		cachedWorld = nullptr;
 		cacheBytes = 0;
+		hasAppliedLight = false;
+		lightGeneration = 1;
+		frameSerial = 0;
 		stats = PresenterStats {};
 	}
 
@@ -341,45 +500,66 @@ struct OpenGothicPresenter::Impl {
 		return &ref;
 	}
 
+	static float lightDiff(const Light& a, const Light& b) {
+		float d = 0.0f;
+		for (int i = 0; i < 3; ++i) {
+			d = std::max(d, std::fabs(a.dir[i] - b.dir[i]));
+			d = std::max(d, std::fabs(a.sunK[i] - b.sunK[i]));
+			d = std::max(d, std::fabs(a.amb[i] - b.amb[i]));
+		}
+		return d;
+	}
+
 	void updateLight(WorldView& view) {
+		Light next;
 		Tempest::Vec3 d = view.mainLight().dir();
-		float dl = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+		const float dl = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
 		if (dl > 1e-8f) {
-			light.dir[0] = d.x / dl; light.dir[1] = d.y / dl; light.dir[2] = d.z / dl;
+			next.dir[0] = d.x / dl; next.dir[1] = d.y / dl; next.dir[2] = d.z / dl;
 		} else {
-			light.dir[0] = 0.35f; light.dir[1] = 0.80f; light.dir[2] = 0.45f;
+			next.dir[0] = 0.35f; next.dir[1] = 0.80f; next.dir[2] = 0.45f;
 		}
 		Tempest::Vec3 sc = view.mainLight().color();
 		const float sm = std::max(std::fabs(sc.x), std::max(std::fabs(sc.y), std::fabs(sc.z)));
 		if (sm > 1e-8f) {
-			light.sun[0] = std::clamp(sc.x / sm, 0.0f, 1.0f);
-			light.sun[1] = std::clamp(sc.y / sm, 0.0f, 1.0f);
-			light.sun[2] = std::clamp(sc.z / sm, 0.0f, 1.0f);
+			next.sun[0] = std::clamp(sc.x / sm, 0.0f, 1.0f);
+			next.sun[1] = std::clamp(sc.y / sm, 0.0f, 1.0f);
+			next.sun[2] = std::clamp(sc.z / sm, 0.0f, 1.0f);
 		} else {
-			light.sun[0] = light.sun[1] = light.sun[2] = 1.0f;
+			next.sun[0] = next.sun[1] = next.sun[2] = 1.0f;
 		}
 		Tempest::Vec3 ac = view.ambientLight();
 		const float am = std::max(std::fabs(ac.x), std::max(std::fabs(ac.y), std::fabs(ac.z)));
 		if (am > 1e-8f) {
-			light.amb[0] = std::clamp(0.42f * ac.x / am, 0.0f, 1.0f);
-			light.amb[1] = std::clamp(0.42f * ac.y / am, 0.0f, 1.0f);
-			light.amb[2] = std::clamp(0.42f * ac.z / am, 0.0f, 1.0f);
+			next.amb[0] = std::clamp(0.42f * ac.x / am, 0.0f, 1.0f);
+			next.amb[1] = std::clamp(0.42f * ac.y / am, 0.0f, 1.0f);
+			next.amb[2] = std::clamp(0.42f * ac.z / am, 0.0f, 1.0f);
 		} else {
-			light.amb[0] = light.amb[1] = light.amb[2] = 0.0f;
+			next.amb[0] = next.amb[1] = next.amb[2] = 0.0f;
 		}
-		for (int ch = 0; ch < 3; ++ch) light.sunK[ch] = light.sun[ch] * 0.85f;
+		for (int ch = 0; ch < 3; ++ch) next.sunK[ch] = next.sun[ch] * 0.85f;
+		light = next;
+		if (!hasAppliedLight || lightDiff(light, appliedLight) > 0.02f) {
+			appliedLight = light;
+			hasAppliedLight = true;
+			++lightGeneration;
+		}
+	}
+
+	static void shadeWith(const Light& L, const float n[3], float out[3]) {
+		const float dot = n[0] * L.dir[0] + n[1] * L.dir[1] + n[2] * L.dir[2];
+		const float ndl = dot > 0.0f ? dot : 0.0f;
+		const float hemi = 0.75f + 0.25f * n[1];
+		float v = L.amb[0] * hemi + L.sunK[0] * ndl;
+		v = v < 0.0f ? 0.0f : v; out[0] = v > 1.0f ? 1.0f : v;
+		v = L.amb[1] * hemi + L.sunK[1] * ndl;
+		v = v < 0.0f ? 0.0f : v; out[1] = v > 1.0f ? 1.0f : v;
+		v = L.amb[2] * hemi + L.sunK[2] * ndl;
+		v = v < 0.0f ? 0.0f : v; out[2] = v > 1.0f ? 1.0f : v;
 	}
 
 	void shade(const float n[3], float out[3]) const {
-		const float dot = n[0] * light.dir[0] + n[1] * light.dir[1] + n[2] * light.dir[2];
-		const float ndl = dot > 0.0f ? dot : 0.0f;
-		const float hemi = 0.75f + 0.25f * n[1];
-		float v = light.amb[0] * hemi + light.sunK[0] * ndl;
-		v = v < 0.0f ? 0.0f : v; out[0] = v > 1.0f ? 1.0f : v;
-		v = light.amb[1] * hemi + light.sunK[1] * ndl;
-		v = v < 0.0f ? 0.0f : v; out[1] = v > 1.0f ? 1.0f : v;
-		v = light.amb[2] * hemi + light.sunK[2] * ndl;
-		v = v < 0.0f ? 0.0f : v; out[2] = v > 1.0f ? 1.0f : v;
+		shadeWith(light, n, out);
 	}
 
 	void emit(const std::vector<g3::gfx::OgVertex>& verts, const uint32_t* idx, size_t idxCount) {
@@ -568,17 +748,595 @@ struct OpenGothicPresenter::Impl {
 		}
 	}
 
-	void drawItems(std::vector<DrawItem>& items, const uint8_t* instBuf, size_t instBytes) {
-		g3::gfx::Texture* curTex = reinterpret_cast<g3::gfx::Texture*>(~uintptr_t(0));
-		uint32_t curFlags = 0xFFFFFFFFu;
-		float curOpacity = -1.0f;
+	void setCachedBytes(CachedMesh& cm) {
+		const size_t nb = cm.verts.capacity() * sizeof(g3::WorldVertex) +
+		                  cm.indices.capacity() * sizeof(uint16_t);
+		if (nb >= cm.bytes) meshCacheBytes += nb - cm.bytes;
+		else meshCacheBytes -= cm.bytes - nb;
+		cm.bytes = nb;
+	}
+
+	bool writeStaticPacked(CachedMesh& cm, const Slice& slice, bool hasInst, const InstDesc& inst) {
+		cm.verts.resize(slice.sv.size());
+		cm.indices.resize(slice.si.size());
+		const float inv = 1.0f / sceneScale;
+		const float ox = sceneOrigin[0], oy = sceneOrigin[1], oz = sceneOrigin[2];
+		for (size_t i = 0; i < slice.sv.size(); ++i) {
+			const StaticVert& sv = slice.sv[i];
+			float wp[3], wn[3];
+			if (!hasInst) {
+				wp[0] = sv.pos[0]; wp[1] = sv.pos[1]; wp[2] = sv.pos[2];
+				wn[0] = sv.norm[0]; wn[1] = sv.norm[1]; wn[2] = sv.norm[2];
+				normalizeNorm(wn);
+			} else {
+				transformPos(inst.m, sv.pos, wp);
+				transformNorm(inst.m, sv.norm, wn);
+				if (inst.fatness != 0.0f) {
+					wp[0] += wn[0] * inst.fatness; wp[1] += wn[1] * inst.fatness; wp[2] += wn[2] * inst.fatness;
+				}
+			}
+			g3::WorldVertex& w = cm.verts[i];
+			w.x = cachePackI16((wp[0] - ox) * inv);
+			w.y = cachePackI16((wp[1] - oy) * inv);
+			w.z = cachePackI16((wp[2] - oz) * inv);
+			w.w = 1;
+			const float u = sv.uv[0] - 32.0f * float(int(sv.uv[0] * (1.0f / 32.0f)));
+			const float vv = sv.uv[1] - 32.0f * float(int(sv.uv[1] * (1.0f / 32.0f)));
+			w.u = cachePackI16(u * 1024.0f);
+			w.v = cachePackI16(vv * 1024.0f);
+			float c[3];
+			shadeWith(appliedLight, wn, c);
+			w.r = cachePackU8(c[0]);
+			w.g = cachePackU8(c[1]);
+			w.b = cachePackU8(c[2]);
+			w.a = 255;
+		}
+		for (size_t i = 0; i < slice.si.size(); ++i) {
+			if (slice.si[i] > 0xFFFFu) return false;
+			cm.indices[i] = uint16_t(slice.si[i]);
+		}
+		return true;
+	}
+
+	bool buildSkinMesh(CachedMesh& cm, const Slice& slice, const InstDesc& inst) {
+		if (slice.sv.empty() || slice.si.empty() || slice.sv.size() > 65000 || slice.si.size() > 65535) return false;
+		float lo[3] = {slice.sv[0].pos[0], slice.sv[0].pos[1], slice.sv[0].pos[2]};
+		float hi[3] = {lo[0], lo[1], lo[2]};
+		for (size_t i = 1; i < slice.sv.size(); ++i) {
+			const StaticVert& sv = slice.sv[i];
+			for (int k = 0; k < 3; ++k) {
+				const float v = sv.pos[k];
+				if (v < lo[k]) lo[k] = v;
+				if (v > hi[k]) hi[k] = v;
+			}
+		}
+		float extent = 0.0f;
+		for (int k = 0; k < 3; ++k) {
+			cm.skinCenter[k] = (lo[k] + hi[k]) * 0.5f;
+			if (hi[k] - lo[k] > extent) extent = hi[k] - lo[k];
+		}
+		cm.skinScale = extent / 60000.0f;
+		if (cm.skinScale < 1.0f / 16384.0f) cm.skinScale = 1.0f / 16384.0f;
+		const float inv = 1.0f / cm.skinScale;
+		const float ox = cm.skinCenter[0], oy = cm.skinCenter[1], oz = cm.skinCenter[2];
+		mergeVerts.resize(slice.sv.size());
+		for (size_t i = 0; i < slice.sv.size(); ++i) {
+			const StaticVert& sv = slice.sv[i];
+			float wn[3];
+			transformNorm(inst.m, sv.norm, wn);
+			float c[3];
+			shadeWith(appliedLight, wn, c);
+			float lum = 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
+			if (lum < 0.0f) lum = 0.0f;
+			if (lum > 1.0f) lum = 1.0f;
+			g3::WorldVertex& w = mergeVerts[i];
+			w.x = cachePackI16((sv.pos[0] - ox) * inv);
+			w.y = cachePackI16((sv.pos[1] - oy) * inv);
+			w.z = cachePackI16((sv.pos[2] - oz) * inv);
+			w.w = 1;
+			const float u = sv.uv[0] - 32.0f * float(int(sv.uv[0] * (1.0f / 32.0f)));
+			const float vv = sv.uv[1] - 32.0f * float(int(sv.uv[1] * (1.0f / 32.0f)));
+			w.u = cachePackI16(u * 1024.0f);
+			w.v = cachePackI16(vv * 1024.0f);
+			w.r = 0;
+			w.g = 0;
+			w.b = 0;
+			w.a = uint8_t(int(lum * 255.0f + 0.5f));
+		}
+		mergeIndices.resize(slice.si.size());
+		for (size_t i = 0; i < slice.si.size(); ++i) {
+			if (slice.si[i] > 0xFFFFu) return false;
+			mergeIndices[i] = uint16_t(slice.si[i]);
+		}
+		g3::WorldVertex* vp = nullptr;
+		uint16_t* ip = nullptr;
+		if (!g3::gfx::ogMeshWriteBegin(uint32_t(slice.sv.size()), uint32_t(slice.si.size()), &vp, &ip))
+			return false;
+		std::memcpy(vp, mergeVerts.data(), slice.sv.size() * sizeof(g3::WorldVertex));
+		std::memcpy(ip, mergeIndices.data(), slice.si.size() * sizeof(uint16_t));
+		g3::gfx::Mesh* mesh = g3::gfx::ogMeshWriteEnd();
+		if (mesh == nullptr) return false;
+		if (cm.skinMesh != nullptr) g3::gfx::meshDestroy(cm.skinMesh);
+		cm.skinMesh = mesh;
+		cm.vertexCount = uint32_t(slice.sv.size());
+		cm.indexCount = uint32_t(slice.si.size());
+		return true;
+	}
+
+	CachedMesh* getCachedMesh(const DrawItem& item, const uint8_t* instBuf, size_t instBytes) {
+		const bool hasInst = !item.landscape;
+		InstDesc inst {};
+		if (hasInst && !readInst(instBuf, instBytes, item.cluster->instanceId, inst)) return nullptr;
+		const uint32_t ci = item.clusterIndex;
+		if (ci >= meshSlots.size()) meshSlots.resize(size_t(ci) + 1);
+		CachedMesh& cm = meshSlots[ci];
+		const MeshKey key {item.bucketId, item.cluster->firstMeshlet, item.cluster->meshletCount,
+		                   item.cluster->instanceId};
+		if (cm.valid && cm.key == key) {
+			const bool lightDirty = cm.lightGen != lightGeneration;
+			bool instDirty = false;
+			if (hasInst) {
+				if (!cm.hasInst || std::memcmp(cm.instM, inst.m, sizeof(inst.m)) != 0 || cm.fatness != inst.fatness)
+					instDirty = true;
+			}
+			if (instDirty && cm.vertexCount != 0 && !lightDirty) {
+				const bool consecutive = cm.lastInstChangeFrame != 0 && cm.lastInstChangeFrame + 1u == frameSerial;
+				if (consecutive && !cm.streaming) {
+					Slice* slice = getSlice(item);
+					if (slice != nullptr && buildSkinMesh(cm, *slice, inst)) {
+						cm.streaming = true;
+						cm.lastInstChangeFrame = frameSerial;
+						cm.hasInst = hasInst;
+						if (hasInst) {
+							std::memcpy(cm.instM, inst.m, sizeof(inst.m));
+							cm.fatness = inst.fatness;
+						}
+						cm.lightGen = lightGeneration;
+						cm.lastFrame = frameSerial;
+						return &cm;
+					}
+				} else if (!cm.streaming) {
+					cm.lastInstChangeFrame = frameSerial;
+				}
+			}
+			if (cm.streaming) {
+				if (!instDirty && !lightDirty && frameSerial > cm.lastInstChangeFrame + 45u &&
+				    cm.skinMesh != nullptr) {
+					Slice* slice = getSlice(item);
+					if (slice != nullptr && writeStaticPacked(cm, *slice, hasInst, inst)) {
+						g3::gfx::meshDestroy(cm.skinMesh);
+						cm.skinMesh = nullptr;
+						cm.streaming = false;
+						cm.lastInstChangeFrame = 0;
+						cm.vertexCount = uint32_t(slice->sv.size());
+						cm.indexCount = uint32_t(slice->si.size());
+						cm.lightGen = lightGeneration;
+						++cm.revision;
+						setCachedBytes(cm);
+						cm.lastFrame = frameSerial;
+						return &cm;
+					}
+				} else {
+					if (instDirty) {
+						cm.lastInstChangeFrame = frameSerial;
+						cm.hasInst = hasInst;
+						if (hasInst) {
+							std::memcpy(cm.instM, inst.m, sizeof(inst.m));
+							cm.fatness = inst.fatness;
+						}
+					}
+					if (lightDirty || cm.skinMesh == nullptr) {
+						Slice* slice = getSlice(item);
+						if (slice != nullptr) buildSkinMesh(cm, *slice, inst);
+						cm.lightGen = lightGeneration;
+					}
+					cm.lastFrame = frameSerial;
+					if (cm.skinMesh != nullptr) return &cm;
+				}
+			}
+			if (instDirty) {
+				cm.hasInst = hasInst;
+				if (hasInst) {
+					std::memcpy(cm.instM, inst.m, sizeof(inst.m));
+					cm.fatness = inst.fatness;
+				}
+			}
+			if (lightDirty || cm.vertexCount == 0 || cm.verts.empty()) {
+				Slice* slice = getSlice(item);
+				if (slice == nullptr || slice->sv.empty() || slice->si.empty()) return nullptr;
+				if (slice->sv.size() > 65000 || slice->si.size() > 65535) return nullptr;
+				if (!writeStaticPacked(cm, *slice, hasInst, inst)) return nullptr;
+				cm.vertexCount = uint32_t(slice->sv.size());
+				cm.indexCount = uint32_t(slice->si.size());
+				cm.lightGen = lightGeneration;
+				++cm.revision;
+				setCachedBytes(cm);
+			}
+			cm.lastFrame = frameSerial;
+			return &cm;
+		}
+		if (cm.skinMesh != nullptr) {
+			g3::gfx::meshDestroy(cm.skinMesh);
+			cm.skinMesh = nullptr;
+		}
+		cm.valid = true;
+		cm.streaming = false;
+		cm.key = key;
+		cm.vertexCount = cm.indexCount = 0;
+		cm.revision = 0;
+		cm.lastInstChangeFrame = 0;
+		cm.hasInst = hasInst;
+		if (hasInst) {
+			std::memcpy(cm.instM, inst.m, sizeof(inst.m));
+			cm.fatness = inst.fatness;
+		}
+		Slice* slice = getSlice(item);
+		if (slice == nullptr || slice->sv.empty() || slice->si.empty()) { cm.valid = false; return nullptr; }
+		if (slice->sv.size() > 65000 || slice->si.size() > 65535) { cm.valid = false; return nullptr; }
+		if (!writeStaticPacked(cm, *slice, hasInst, inst)) { cm.valid = false; return nullptr; }
+		cm.vertexCount = uint32_t(slice->sv.size());
+		cm.indexCount = uint32_t(slice->si.size());
+		cm.lightGen = lightGeneration;
+		cm.lastFrame = frameSerial;
+		++cm.revision;
+		setCachedBytes(cm);
+		return &cm;
+	}
+	void trimMeshCache() {
+		if (meshCacheBytes <= kMeshCacheBudget) return;
+		struct Old {
+			uint32_t last = 0;
+			uint32_t slot = 0;
+		};
+		std::vector<Old> old;
+		old.reserve(meshSlots.size());
+		for (size_t i = 0; i < meshSlots.size(); ++i) {
+			const CachedMesh& cm = meshSlots[i];
+			if (!cm.valid || cm.lastFrame == frameSerial) continue;
+			old.push_back(Old {cm.lastFrame, uint32_t(i)});
+		}
+		std::sort(old.begin(), old.end(), [](const Old& a, const Old& b) { return a.last < b.last; });
+		const size_t target = kMeshCacheBudget * 3 / 4;
+		for (const Old& e : old) {
+			if (meshCacheBytes <= target) break;
+			CachedMesh& cm = meshSlots[e.slot];
+			if (!cm.valid) continue;
+			if (cm.skinMesh != nullptr) { g3::gfx::meshDestroy(cm.skinMesh); cm.skinMesh = nullptr; }
+			meshCacheBytes -= cm.bytes;
+			cm.valid = false;
+			cm.streaming = false;
+			cm.bytes = 0;
+			cm.vertexCount = cm.indexCount = 0;
+			cm.verts.clear();
+			cm.indices.clear();
+		}
+	}
+	void resolveOpaqueItems(std::vector<DrawItem>& items, const uint8_t* instBuf, size_t instBytes) {
+		for (DrawItem& item : items) {
+			item.cached = nullptr;
+			item.slice = nullptr;
+			if (!item.anim) {
+				item.cached = getCachedMesh(item, instBuf, instBytes);
+				if (item.cached != nullptr) continue;
+			}
+			item.slice = getSlice(item);
+		}
+	}
+
+	bool writeSkinnedPacked(const DrawItem& item, const Slice& slice, const uint8_t* instBuf, size_t instBytes,
+	                        g3::WorldVertex* dstV, uint16_t* dstI, uint16_t base, uint32_t& outIndices) {
+		if (slice.av.empty() || slice.ai.empty()) return false;
+		InstDesc inst {};
+		if (!readInst(instBuf, instBytes, item.cluster->instanceId, inst)) return false;
+		const uint32_t bonesCount = slice.bonesCount;
+		if (bonesCount == 0) return false;
+		const size_t boneOff = size_t(inst.animPtr) * 64u;
+		const size_t boneBytes = size_t(bonesCount) * 64u;
+		if (boneOff + boneBytes > instBytes) return false;
+		boneScratch.resize(boneBytes / 4u);
+		std::memcpy(boneScratch.data(), instBuf + boneOff, boneBytes);
+		const float inv = 1.0f / sceneScale;
+		const float ox = sceneOrigin[0], oy = sceneOrigin[1], oz = sceneOrigin[2];
+		const float fatness = inst.fatness;
+		for (size_t i = 0; i < slice.av.size(); ++i) {
+			const SkinVert& sv = slice.av[i];
+			float wp[3] = {0, 0, 0};
+			for (int k = 0; k < 4; ++k) {
+				const float w = sv.weight[k];
+				if (w == 0.0f || sv.bone[k] >= bonesCount) continue;
+				float tp[3];
+				transformBone(boneScratch.data() + size_t(sv.bone[k]) * 16u, sv.pos[k], tp);
+				wp[0] += tp[0] * w; wp[1] += tp[1] * w; wp[2] += tp[2] * w;
+			}
+			float wn[3];
+			transformNorm(inst.m, sv.norm, wn);
+			if (fatness != 0.0f) {
+				wp[0] += wn[0] * fatness; wp[1] += wn[1] * fatness; wp[2] += wn[2] * fatness;
+			}
+			g3::WorldVertex& w = dstV[i];
+			w.x = cachePackI16((wp[0] - ox) * inv);
+			w.y = cachePackI16((wp[1] - oy) * inv);
+			w.z = cachePackI16((wp[2] - oz) * inv);
+			w.w = 1;
+			const float u = sv.uv[0] - 32.0f * float(int(sv.uv[0] * (1.0f / 32.0f)));
+			const float vv = sv.uv[1] - 32.0f * float(int(sv.uv[1] * (1.0f / 32.0f)));
+			w.u = cachePackI16(u * 1024.0f);
+			w.v = cachePackI16(vv * 1024.0f);
+			float c[3];
+			shadeWith(appliedLight, wn, c);
+			w.r = cachePackU8(c[0]);
+			w.g = cachePackU8(c[1]);
+			w.b = cachePackU8(c[2]);
+			w.a = 255;
+		}
+		for (size_t i = 0; i < slice.ai.size(); ++i) {
+			if (slice.ai[i] > 0xFFFFu) return false;
+			dstI[i] = uint16_t(base + uint16_t(slice.ai[i]));
+		}
+		outIndices = uint32_t(slice.ai.size());
+		return true;
+	}
+
+	void drawOpaqueItems(std::vector<DrawItem>& items, const uint8_t* instBuf, size_t instBytes) {
+		resolveOpaqueItems(items, instBuf, instBytes);
+		cachedItems.clear();
+		cachedItems.reserve(items.size());
+		for (DrawItem& item : items)
+			if (item.cached != nullptr && !item.cached->streaming) cachedItems.push_back(&item);
+
+		if (!cachedItems.empty()) {
+			uint64_t h = 1469598103934665603ull;
+			auto mix = [&](uint64_t v) {
+				h ^= v;
+				h *= 1099511628211ull;
+				h ^= h >> 32;
+			};
+			mix(lightGeneration);
+			mix(cachedItems.size());
+			uint32_t totalV = 0, totalI = 0;
+			for (DrawItem* ip : cachedItems) {
+				const DrawItem& it = *ip;
+				const CachedMesh& cm = *it.cached;
+				const DrawClusters::Cluster& c = *it.cluster;
+				mix(it.bucketId);
+				mix(c.firstMeshlet);
+				mix(c.meshletCount);
+				mix(c.instanceId);
+				mix(uintptr_t(it.tex));
+				mix(it.gfxFlags);
+				uint32_t ob = 0;
+				std::memcpy(&ob, &it.opacity, sizeof(ob));
+				mix(ob);
+				mix(cm.revision);
+				mix(cm.vertexCount);
+				mix(cm.indexCount);
+				totalV += cm.vertexCount;
+				totalI += cm.indexCount;
+			}
+			StaticBatch& sb = staticBatch;
+			const bool reusable = sb.mesh != nullptr && sb.hash == h &&
+			                      sb.itemCount == cachedItems.size() && sb.lightGen == lightGeneration;
+			if (!reusable) {
+				if (sb.mesh != nullptr) g3::gfx::meshDestroy(sb.mesh);
+				sb.mesh = nullptr;
+				sb.ranges.clear();
+				sb.hash = 0;
+				sb.itemCount = 0;
+				sb.totalVerts = sb.totalIndices = 0;
+				if (totalV <= 65000u && totalI <= (1u << 20)) {
+					mergeVerts.resize(totalV);
+					mergeIndices.resize(totalI);
+					uint32_t vo = 0, io = 0;
+					size_t k = 0;
+					while (k < cachedItems.size()) {
+						DrawItem& first = *cachedItems[k];
+						const uint32_t firstIndex = io;
+						const uint32_t rFlags = first.gfxFlags;
+						const float rOpacity = first.opacity;
+						g3::gfx::Texture* rTex = first.tex;
+						do {
+							CachedMesh& cm = *cachedItems[k]->cached;
+							std::memcpy(mergeVerts.data() + vo, cm.verts.data(), size_t(cm.vertexCount) * sizeof(g3::WorldVertex));
+							uint16_t* dst = mergeIndices.data() + io;
+							const uint16_t* src = cm.indices.data();
+							const uint16_t base = uint16_t(vo);
+							for (uint32_t j = 0; j < cm.indexCount; ++j) dst[j] = uint16_t(base + src[j]);
+							vo += cm.vertexCount;
+							io += cm.indexCount;
+							++k;
+						} while (k < cachedItems.size() &&
+						         cachedItems[k]->tex == rTex &&
+						         cachedItems[k]->gfxFlags == rFlags &&
+						         cachedItems[k]->opacity == rOpacity);
+						StaticRange r;
+						r.tex = rTex; r.flags = rFlags; r.opacity = rOpacity;
+						r.first = firstIndex; r.count = io - firstIndex;
+						sb.ranges.push_back(r);
+					}
+					g3::WorldVertex* vp = nullptr;
+					uint16_t* ip = nullptr;
+					if (g3::gfx::ogMeshWriteBegin(totalV, totalI, &vp, &ip)) {
+						std::memcpy(vp, mergeVerts.data(), size_t(totalV) * sizeof(g3::WorldVertex));
+						std::memcpy(ip, mergeIndices.data(), size_t(totalI) * sizeof(uint16_t));
+						g3::gfx::Mesh* mesh = g3::gfx::ogMeshWriteEnd();
+						if (mesh != nullptr) {
+							sb.mesh = mesh;
+							sb.hash = h;
+							sb.itemCount = uint32_t(cachedItems.size());
+							sb.lightGen = lightGeneration;
+							sb.totalVerts = totalV;
+							sb.totalIndices = totalI;
+						}
+					}
+					if (sb.mesh == nullptr) sb.ranges.clear();
+				}
+			}
+			if (sb.mesh != nullptr) {
+				for (const StaticRange& r : sb.ranges) {
+					g3::gfx::ogCachedMaterial(r.tex, r.flags, r.opacity);
+					g3::gfx::ogCachedDrawRange(sb.mesh, r.first, r.count, sceneOrigin, sceneScale);
+				}
+				stats.vertices += sb.totalVerts;
+				stats.triangles += sb.totalIndices / 3;
+			} else {
+				for (DrawItem* ip : cachedItems) {
+					DrawItem& it = *ip;
+					if (it.slice == nullptr) it.slice = getSlice(it);
+					it.cached = nullptr;
+				}
+			}
+		}
+		size_t start = 0;
+
+		g3::gfx::Texture* streamTex = nullptr;
+		uint32_t streamFlags = 0;
+		float streamOpacity = 0.0f;
+		bool streamSet = false;
+		for (DrawItem& item : items) {
+			if (item.cached == nullptr || !item.cached->streaming || item.cached->skinMesh == nullptr) continue;
+			CachedMesh& cm = *item.cached;
+			if (!streamSet || item.tex != streamTex || item.gfxFlags != streamFlags || item.opacity != streamOpacity) {
+				g3::gfx::ogCachedMaterial(item.tex, item.gfxFlags, item.opacity);
+				streamTex = item.tex; streamFlags = item.gfxFlags; streamOpacity = item.opacity;
+				streamSet = true;
+			}
+			InstDesc inst {};
+			if (!readInst(instBuf, instBytes, item.cluster->instanceId, inst)) continue;
+			float pal[12];
+			pal[0] = inst.m[0]; pal[1] = inst.m[3]; pal[2] = inst.m[6]; pal[3] = 0.0f;
+			pal[4] = inst.m[1]; pal[5] = inst.m[4]; pal[6] = inst.m[7]; pal[7] = 0.0f;
+			pal[8] = inst.m[2]; pal[9] = inst.m[5]; pal[10] = inst.m[8]; pal[11] = 0.0f;
+			float wc[3];
+			transformPos(inst.m, cm.skinCenter, wc);
+			g3::gfx::SkinDraw sd {};
+			sd.bones = pal;
+			sd.boneCount = 1;
+			sd.origin[0] = wc[0]; sd.origin[1] = wc[1]; sd.origin[2] = wc[2];
+			sd.posScale = cm.skinScale;
+			sd.uvScale = 1.0f / 1024.0f;
+			sd.light[0] = sd.light[1] = sd.light[2] = 1.0f;
+			g3::gfx::drawSkinned(cm.skinMesh, 0, cm.indexCount, sd);
+			stats.triangles += cm.indexCount / 3;
+			stats.vertices += cm.vertexCount;
+		}
+
+		cachedItems.clear();
+		for (DrawItem& item : items) {
+			if (item.cached != nullptr) {
+				if (item.cached->streaming && item.cached->skinMesh == nullptr) cachedItems.push_back(&item);
+				continue;
+			}
+			if (item.slice == nullptr) { ++stats.clustersSkipped; continue; }
+			if (item.anim) cachedItems.push_back(&item);
+		}
+		start = 0;
+		while (start < cachedItems.size()) {
+			uint32_t tv = 0, ti = 0;
+			size_t end = start;
+			while (end < cachedItems.size()) {
+				DrawItem* it = cachedItems[end];
+				const uint32_t cv = (it->cached != nullptr) ? it->cached->vertexCount
+				                                            : uint32_t(it->slice->av.size());
+				const uint32_t cix = (it->cached != nullptr) ? it->cached->indexCount
+				                                             : uint32_t(it->slice->ai.size());
+				if (tv + cv > 65000u || ti + cix > (1u << 20)) break;
+				tv += cv;
+				ti += cix;
+				++end;
+			}
+			if (end == start) { ++stats.clustersSkipped; ++start; continue; }
+			mergeVerts.resize(tv);
+			mergeIndices.resize(ti);
+			animRanges.clear();
+			uint32_t vo = 0, io = 0;
+			for (size_t k = start; k < end; ++k) {
+				DrawItem& item = *cachedItems[k];
+				uint32_t ic = 0, vc = 0;
+				if (item.cached != nullptr && item.cached->streaming) {
+					CachedMesh& cm = *item.cached;
+					vc = cm.vertexCount;
+					ic = cm.indexCount;
+					std::memcpy(mergeVerts.data() + vo, cm.verts.data(), size_t(vc) * sizeof(g3::WorldVertex));
+					uint16_t* dst = mergeIndices.data() + io;
+					const uint16_t* src = cm.indices.data();
+					const uint16_t base = uint16_t(vo);
+					for (uint32_t j = 0; j < ic; ++j) dst[j] = uint16_t(base + src[j]);
+				} else {
+					Slice& sl = *item.slice;
+					vc = uint32_t(sl.av.size());
+					if (!writeSkinnedPacked(item, sl, instBuf, instBytes, mergeVerts.data() + vo,
+					                        mergeIndices.data() + io, uint16_t(vo), ic)) {
+						++stats.clustersSkipped;
+						continue;
+					}
+					++stats.skinnedClusters;
+				}
+				if (!animRanges.empty() && animRanges.back().tex == item.tex &&
+				    animRanges.back().flags == item.gfxFlags && animRanges.back().opacity == item.opacity) {
+					animRanges.back().count += ic;
+				} else {
+					PendingRange r;
+					r.tex = item.tex; r.flags = item.gfxFlags; r.opacity = item.opacity;
+					r.first = io; r.count = ic;
+					animRanges.push_back(r);
+				}
+				vo += vc;
+				io += ic;
+				stats.triangles += ic / 3;
+				stats.vertices += vc;
+			}
+			if (io == 0) { start = end; continue; }
+			g3::WorldVertex* vp = nullptr;
+			uint16_t* ip = nullptr;
+			if (!g3::gfx::ogMergedBegin(tv, ti, &vp, &ip)) {
+				for (size_t k = start; k < end; ++k) {
+					DrawItem& it = *cachedItems[k];
+					if (it.slice != nullptr) drawAnim(it, *it.slice, instBuf, instBytes);
+				}
+				start = end;
+				continue;
+			}
+			std::memcpy(vp, mergeVerts.data(), size_t(tv) * sizeof(g3::WorldVertex));
+			std::memcpy(ip, mergeIndices.data(), size_t(ti) * sizeof(uint16_t));
+			for (const PendingRange& r : animRanges) {
+				g3::gfx::ogCachedMaterial(r.tex, r.flags, r.opacity);
+				g3::gfx::ogMergedDraw(r.first, r.count, sceneOrigin, sceneScale);
+			}
+			g3::gfx::ogMergedEnd();
+			start = end;
+		}
+
+		g3::gfx::Texture* curTex = nullptr;
+		uint32_t curFlags = 0;
+		float curOpacity = 0.0f;
+		bool curSet = false;
+		for (DrawItem& item : items) {
+			if (item.anim) continue;
+			if (item.cached != nullptr && !item.cached->streaming) continue;
+			if (item.cached != nullptr && item.cached->streaming) continue;
+			Slice* slice = item.slice;
+			if (slice == nullptr) continue;
+			if (!curSet || item.tex != curTex || item.gfxFlags != curFlags || item.opacity != curOpacity) {
+				g3::gfx::ogCachedMaterial(item.tex, item.gfxFlags, item.opacity);
+				curTex = item.tex;
+				curFlags = item.gfxFlags;
+				curOpacity = item.opacity;
+				curSet = true;
+			}
+			drawStatic(item, *slice, instBuf, instBytes, !item.landscape);
+		}
+	}
+
+	void drawBlendedItems(std::vector<DrawItem>& items, const uint8_t* instBuf, size_t instBytes) {
+		g3::gfx::Texture* curTex = nullptr;
+		uint32_t curFlags = 0;
+		float curOpacity = 0.0f;
 		bool curSet = false;
 		for (DrawItem& item : items) {
 			Slice* slice = getSlice(item);
 			if (slice == nullptr) { ++stats.clustersSkipped; continue; }
 			if (!curSet || item.tex != curTex || item.gfxFlags != curFlags || item.opacity != curOpacity) {
-				g3::gfx::ogSetTexture(item.tex, false);
-				g3::gfx::ogSetMaterial(item.gfxFlags, item.opacity);
+				g3::gfx::ogCachedMaterial(item.tex, item.gfxFlags, item.opacity);
 				curTex = item.tex;
 				curFlags = item.gfxFlags;
 				curOpacity = item.opacity;
@@ -613,19 +1371,26 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 	im.opaque.clear();
 	im.blended.clear();
 	if (im.cachedWorld != &world) {
+		im.clearMeshCache();
 		im.cache.clear();
 		im.cacheBytes = 0;
+		im.bucketTex.clear();
 		im.cachedWorld = &world;
+		im.computeSceneFrame(view.clusters());
 	}
 	if (im.cacheBytes > kCacheBudget) {
+		im.clearMeshCache();
 		im.cache.clear();
 		im.cacheBytes = 0;
 	}
 	im.updateLight(view);
+	++im.frameSerial;
+	if (im.frameSerial == 0) im.frameSerial = 1;
 
 	const DrawClusters& clusters = view.clusters();
 	DrawClusters& clustersRo = const_cast<DrawClusters&>(clusters);
 	const size_t clusterCount = clusters.size();
+	if (im.meshSlots.size() < clusterCount) im.meshSlots.resize(clusterCount);
 	const DrawBuckets& db = view.drawBuckets();
 	const std::vector<DrawBuckets::Bucket>& buckets = const_cast<DrawBuckets&>(db).buckets();
 	size_t instBytes = 0;
@@ -682,9 +1447,19 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 		if (outFrustum) { ++im.stats.clustersCulledFrustum; continue; }
 
 		const Material& mat = bucket.mat;
-		const Tempest::Texture2d* t2d = mat.tex;
-		if (!mat.frames.empty() && mat.texAniFPSInv != 0)
-			t2d = mat.frames[size_t(tick / mat.texAniFPSInv) % mat.frames.size()];
+		g3::gfx::Texture* tex = nullptr;
+		if (!mat.frames.empty() && mat.texAniFPSInv != 0) {
+			const Tempest::Texture2d* t2d = mat.frames[size_t(tick / mat.texAniFPSInv) % mat.frames.size()];
+			tex = PortEngine::tempestTextureGfx(t2d);
+		} else {
+			if (c.bucketId >= im.bucketTex.size()) im.bucketTex.resize(size_t(c.bucketId) + 1);
+			auto& bt = im.bucketTex[c.bucketId];
+			if (bt.src != mat.tex) {
+				bt.src = mat.tex;
+				bt.tex = PortEngine::tempestTextureGfx(mat.tex);
+			}
+			tex = bt.tex;
+		}
 		DrawItem item;
 		item.bucket = &bucket;
 		item.cluster = &c;
@@ -692,8 +1467,9 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 		item.anim = anim;
 		item.landscape = landscape;
 		item.dist2 = dist2;
-		item.tex = PortEngine::tempestTextureGfx(t2d);
+		item.tex = tex;
 		item.opacity = 1.0f;
+		item.clusterIndex = uint32_t(ci);
 		switch (mat.alpha) {
 			case Material::Solid:
 				break;
@@ -734,11 +1510,11 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 
 	if (!g3::gfx::ogBegin(viewProject)) return false;
 	g3::gfx::setPass(g3::gfx::PASS_WORLD);
-	im.drawItems(im.opaque, instBuf, instBytes);
+	im.drawOpaqueItems(im.opaque, instBuf, instBytes);
 	g3::gfx::ogFlushBatch();
 	if (!im.blended.empty()) {
 		g3::gfx::setPass(g3::gfx::PASS_BLEND);
-		im.drawItems(im.blended, instBuf, instBytes);
+		im.drawBlendedItems(im.blended, instBuf, instBytes);
 		g3::gfx::ogFlushBatch();
 	}
 	const g3::gfx::OgStats os = g3::gfx::ogStats();
@@ -746,6 +1522,7 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 	im.stats.cacheEntries = uint32_t(im.cache.size());
 	im.stats.cacheBytes = uint32_t(im.cacheBytes);
 	g3::gfx::ogEnd();
+	im.trimMeshCache();
 
 	RenderStats rs {};
 	rs.visibilityClusters = im.stats.clustersTotal;

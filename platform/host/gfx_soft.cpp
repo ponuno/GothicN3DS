@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 namespace g3 {
 namespace gfx {
@@ -978,7 +979,147 @@ void ogMeshCommit(u32 vertexCount, u32 indexCount) {
 	ogMesh(gDirectVerts, vertexCount, gDirectIndices, indexCount);
 }
 
-void ogEnd() { gOgActive = false; }
+void ogCachedMaterial(Texture* t, u32 materialFlags, float opacity) {
+	if (!gOgActive) return;
+	gTexture = t;
+	gMaterialFlags = materialFlags;
+	gOpacity = opacity;
+}
+
+void ogCachedDraw(Mesh* m, const float origin[3], float posScale, float uvScale) {
+	if (!gOgActive || m == nullptr) return;
+	gOgStats.verticesSubmitted += m->vertexCount;
+	for (u32 i = 0; i + 2 < m->indexCount; i += 3) {
+		const WorldVertex* vs[3] = {&m->vertices[m->indices[i]], &m->vertices[m->indices[i + 1]], &m->vertices[m->indices[i + 2]]};
+		OgVertex v[3];
+		for (int k = 0; k < 3; ++k) {
+			const WorldVertex& w = *vs[k];
+			v[k].pos[0] = origin[0] + float(w.x) * posScale;
+			v[k].pos[1] = origin[1] + float(w.y) * posScale;
+			v[k].pos[2] = origin[2] + float(w.z) * posScale;
+			v[k].u = float(w.u) * uvScale;
+			v[k].v = float(w.v) * uvScale;
+			v[k].r = float(w.r) * (1.0f / 255.0f);
+			v[k].g = float(w.g) * (1.0f / 255.0f);
+			v[k].b = float(w.b) * (1.0f / 255.0f);
+			v[k].a = 1.0f;
+		}
+		++gOgStats.trianglesSubmitted;
+		softOgEmit(v[0], v[1], v[2]);
+	}
+}
+
+static std::vector<WorldVertex> gMergedVerts;
+static std::vector<u16> gMergedIndices;
+static bool gMergedActive = false;
+static Mesh* gWriteMesh = nullptr;
+
+bool ogMergedBegin(u32 vertexCount, u32 indexCount, WorldVertex** verts, u16** indices) {
+	if (!gOgActive || gMergedActive || verts == nullptr || indices == nullptr) return false;
+	if (vertexCount == 0 || vertexCount > 0xFFFFu || indexCount < 3) return false;
+	gMergedVerts.resize(vertexCount);
+	gMergedIndices.resize(indexCount);
+	*verts = gMergedVerts.data();
+	*indices = gMergedIndices.data();
+	gMergedActive = true;
+	return true;
+}
+
+void ogMergedDraw(u32 firstIndex, u32 indexCount, const float origin[3], float posScale, float uvScale) {
+	if (!gOgActive || !gMergedActive) return;
+	if (indexCount < 3 || size_t(firstIndex) + indexCount > gMergedIndices.size()) return;
+	gOgStats.verticesSubmitted += u32(gMergedVerts.size());
+	for (u32 i = firstIndex; i + 2 < firstIndex + indexCount; i += 3) {
+		const u16 ids[3] = {gMergedIndices[i], gMergedIndices[i + 1], gMergedIndices[i + 2]};
+		OgVertex v[3];
+		bool ok = true;
+		for (int k = 0; k < 3; ++k) {
+			if (ids[k] >= gMergedVerts.size()) { ok = false; break; }
+			const WorldVertex& w = gMergedVerts[ids[k]];
+			v[k].pos[0] = origin[0] + float(w.x) * posScale;
+			v[k].pos[1] = origin[1] + float(w.y) * posScale;
+			v[k].pos[2] = origin[2] + float(w.z) * posScale;
+			v[k].u = float(w.u) * uvScale;
+			v[k].v = float(w.v) * uvScale;
+			v[k].r = float(w.r) * (1.0f / 255.0f);
+			v[k].g = float(w.g) * (1.0f / 255.0f);
+			v[k].b = float(w.b) * (1.0f / 255.0f);
+			v[k].a = 1.0f;
+		}
+		if (!ok) continue;
+		++gOgStats.trianglesSubmitted;
+		softOgEmit(v[0], v[1], v[2]);
+	}
+	++gOgStats.draws;
+	++gOgStats.batches;
+}
+
+void ogMergedEnd() { gMergedActive = false; }
+
+bool ogMeshWriteBegin(u32 vertexCount, u32 indexCount, WorldVertex** verts, u16** indices) {
+	if (verts == nullptr || indices == nullptr || vertexCount == 0 || vertexCount > 0xFFFFu || indexCount < 3)
+		return false;
+	const u32 bytes = vertexCount * u32(sizeof(WorldVertex)) + indexCount * u32(sizeof(u16));
+	if (!fits(bytes)) return false;
+	Mesh* m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
+	if (!m) return false;
+	m->vertices = static_cast<WorldVertex*>(malloc(size_t(vertexCount) * sizeof(WorldVertex)));
+	m->indices = static_cast<u16*>(malloc(size_t(indexCount) * sizeof(u16)));
+	if (!m->vertices || !m->indices) {
+		if (m->vertices) free(m->vertices);
+		if (m->indices) free(m->indices);
+		free(m);
+		return false;
+	}
+	m->vertexCount = vertexCount;
+	m->indexCount = indexCount;
+	gMem.meshBytes += bytes;
+	++gMem.meshCount;
+	*verts = m->vertices;
+	*indices = m->indices;
+	gWriteMesh = m;
+	return true;
+}
+
+Mesh* ogMeshWriteEnd() {
+	Mesh* m = gWriteMesh;
+	gWriteMesh = nullptr;
+	return m;
+}
+
+void ogCachedDrawRange(Mesh* m, u32 firstIndex, u32 indexCount, const float origin[3], float posScale, float uvScale) {
+	if (!gOgActive || m == nullptr || indexCount < 3) return;
+	if (size_t(firstIndex) + indexCount > m->indexCount) return;
+	gOgStats.verticesSubmitted += indexCount;
+	for (u32 i = firstIndex; i + 2 < firstIndex + indexCount; i += 3) {
+		const u16 ids[3] = {m->indices[i], m->indices[i + 1], m->indices[i + 2]};
+		OgVertex v[3];
+		bool ok = true;
+		for (int k = 0; k < 3; ++k) {
+			if (ids[k] >= m->vertexCount) { ok = false; break; }
+			const WorldVertex& w = m->vertices[ids[k]];
+			v[k].pos[0] = origin[0] + float(w.x) * posScale;
+			v[k].pos[1] = origin[1] + float(w.y) * posScale;
+			v[k].pos[2] = origin[2] + float(w.z) * posScale;
+			v[k].u = float(w.u) * uvScale;
+			v[k].v = float(w.v) * uvScale;
+			v[k].r = float(w.r) * (1.0f / 255.0f);
+			v[k].g = float(w.g) * (1.0f / 255.0f);
+			v[k].b = float(w.b) * (1.0f / 255.0f);
+			v[k].a = 1.0f;
+		}
+		if (!ok) continue;
+		++gOgStats.trianglesSubmitted;
+		softOgEmit(v[0], v[1], v[2]);
+	}
+	++gOgStats.draws;
+	++gOgStats.batches;
+}
+
+void ogEnd() {
+	if (gMergedActive) ogMergedEnd();
+	gOgActive = false;
+}
 
 const u8* ogFramebuffer() { return gColor; }
 

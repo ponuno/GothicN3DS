@@ -1671,6 +1671,11 @@ struct OgBatchState {
 	OgStats stats = {};
 };
 OgBatchState gOg;
+Mesh* gOgMerged = nullptr;
+bool gOgMergedActive = false;
+Mesh* gWriteMesh = nullptr;
+float gOgChunk[4] = {0, 0, 0, 0};
+bool gOgChunkValid = false;
 struct OgMeshRetire {
 	Mesh** items = nullptr;
 	u32 count = 0, capacity = 0;
@@ -1685,7 +1690,7 @@ OgMeshRetire gOgRetire[2];
 Mesh** gOgPoolItems = nullptr;
 u32   gOgPoolCount = 0, gOgPoolCap = 0;
 size_t gOgPoolBytes = 0;
-constexpr size_t kOgPoolBudget = 3u << 20;
+constexpr size_t kOgPoolBudget = 5u << 20;
 constexpr u32    kOgPoolQuantum = 256;
 
 u32 ogRoundCap(u32 n, u32 maxCap) {
@@ -1716,12 +1721,13 @@ void ogPoolPut(Mesh* m) {
 	gOgPoolBytes += bytes;
 }
 
-Mesh* ogAcquireMesh(u32 vertexCount, u32 indexCount) {
+Mesh* ogAcquireMesh(u32 vertexCount, u32 indexCount, u32 maxV = kOgMaxVerts, u32 maxI = kOgMaxIndices) {
 	Mesh* m = nullptr;
 	u32 best = 0xFFFFFFFFu;
 	for (u32 i = 0; i < gOgPoolCount; ++i) {
 		Mesh* c = gOgPoolItems[i];
 		if (c->vertexCap < vertexCount || c->indexCap < indexCount) continue;
+		if (c->vertexCap > maxV * 2u || c->indexCap > maxI * 2u) continue;
 		const u32 waste = (c->vertexCap - vertexCount) + (c->indexCap - indexCount);
 		if (waste < best) { best = waste; m = c; }
 	}
@@ -1736,8 +1742,8 @@ Mesh* ogAcquireMesh(u32 vertexCount, u32 indexCount) {
 	} else {
 		m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
 		if (m == nullptr) return nullptr;
-		m->vertexCap = ogRoundCap(vertexCount, kOgMaxVerts);
-		m->indexCap = ogRoundCap(indexCount, kOgMaxIndices);
+		m->vertexCap = ogRoundCap(vertexCount, maxV);
+		m->indexCap = ogRoundCap(indexCount, maxI);
 		const u32 vbytes = m->vertexCap * u32(sizeof(WorldVertex));
 		const u32 ibytes = m->indexCap * u32(sizeof(u16));
 		m->vertices = static_cast<WorldVertex*>(linearAlloc(vbytes));
@@ -1890,6 +1896,11 @@ void ogFlush() {
 	GSPGPU_FlushDataCache(m->indices, gOg.icount * u32(sizeof(u16)));
 	// setChunkTransform also updates the frame's fog terms for the PICA path.
 	setChunkTransform(origin, scale, 1.0f / 1024.0f);
+	gOgChunk[0] = origin[0] - gAnchor[0];
+	gOgChunk[1] = origin[1] - gAnchor[1];
+	gOgChunk[2] = origin[2] - gAnchor[2];
+	gOgChunk[3] = scale;
+	gOgChunkValid = true;
 	u32 flags = gOg.materialFlags | (gOg.alphaTest ? MATF_ALPHA_TEST : 0);
 	setMaterial(gOg.tex, flags, gOg.opacity, 0.0f, 0.0f);
 	draw(m, 0, gOg.icount);
@@ -2059,6 +2070,7 @@ bool ogBegin(const float viewProject[16]) {
 	gSkinned = false;
 	gWindy = false;
 	gWavy = false;
+	gOgChunkValid = false;
 	return true;
 }
 
@@ -2129,8 +2141,130 @@ void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
 	ogMesh(v, 3, idx, 3);
 }
 
+void ogCachedMaterial(Texture* t, u32 materialFlags, float opacity) {
+	if (!gOg.active) return;
+	if (gOg.vcount) ogFlush();
+	gOg.tex = t;
+	gOg.alphaTest = (materialFlags & MATF_ALPHA_TEST) != 0;
+	gOg.materialFlags = materialFlags & ~u32(MATF_ALPHA_TEST);
+	gOg.opacity = opacity;
+	setMaterial(t, materialFlags, opacity, 0.0f, 0.0f);
+}
+
+static inline void ogSetChunkUniform(const float origin[3], float posScale);
+
+void ogCachedDraw(Mesh* m, const float origin[3], float posScale, float uvScale) {
+	if (!gOg.active || !gInFrame || m == nullptr) return;
+	setParams(uvScale);
+	ogSetChunkUniform(origin, posScale);
+	draw(m, 0, m->indexCount);
+	gOg.stats.draws += 1;
+	gOg.stats.batches += 1;
+	gOg.stats.verticesSubmitted += m->vertexCount;
+	gOg.stats.trianglesSubmitted += m->indexCount / 3;
+}
+
+static inline void ogSetChunkUniform(const float origin[3], float posScale) {
+	const float c[4] = {origin[0] - gAnchor[0], origin[1] - gAnchor[1], origin[2] - gAnchor[2], posScale};
+	if (gOgChunkValid && memcmp(c, gOgChunk, sizeof(c)) == 0) return;
+	memcpy(gOgChunk, c, sizeof(c));
+	gOgChunkValid = true;
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocChunk, c[0], c[1], c[2], c[3]);
+}
+
+bool ogMergedBegin(u32 vertexCount, u32 indexCount, WorldVertex** outVerts, u16** outIndices) {
+	if (!gOg.active || gOgMergedActive || outVerts == nullptr || outIndices == nullptr) return false;
+	if (vertexCount == 0 || vertexCount > 0xFFFFu || indexCount < 3) return false;
+	Mesh* m = ogAcquireMesh(vertexCount, indexCount, 0xFFFFu, 1u << 20);
+	if (m == nullptr) return false;
+	m->vertexCount = vertexCount;
+	m->indexCount = indexCount;
+	gOgMerged = m;
+	gOgMergedActive = true;
+	*outVerts = m->vertices;
+	*outIndices = m->indices;
+	return true;
+}
+
+void ogMergedDraw(u32 firstIndex, u32 indexCount, const float origin[3], float posScale, float uvScale) {
+	if (!gOg.active || !gInFrame || !gOgMergedActive || gOgMerged == nullptr) return;
+	if (indexCount < 3 || firstIndex + indexCount > gOgMerged->indexCount) return;
+	setParams(uvScale);
+	ogSetChunkUniform(origin, posScale);
+	draw(gOgMerged, firstIndex, indexCount);
+	gOg.stats.draws += 1;
+	gOg.stats.batches += 1;
+	gOg.stats.trianglesSubmitted += indexCount / 3;
+}
+
+void ogMergedEnd() {
+	if (!gOgMergedActive) return;
+	Mesh* m = gOgMerged;
+	gOgMerged = nullptr;
+	gOgMergedActive = false;
+	if (m == nullptr) return;
+	GSPGPU_FlushDataCache(m->vertices, m->vertexCount * u32(sizeof(WorldVertex)));
+	GSPGPU_FlushDataCache(m->indices, m->indexCount * u32(sizeof(u16)));
+	ogRetireMesh(m);
+}
+
+bool ogMeshWriteBegin(u32 vertexCount, u32 indexCount, WorldVertex** outVerts, u16** outIndices) {
+	if (gWriteMesh != nullptr || outVerts == nullptr || outIndices == nullptr) return false;
+	if (vertexCount == 0 || vertexCount > 0xFFFFu || indexCount < 3) return false;
+	Mesh* m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
+	if (m == nullptr) return false;
+	const u32 vbytes = vertexCount * u32(sizeof(WorldVertex));
+	const u32 ibytes = indexCount * u32(sizeof(u16));
+	m->vertices = static_cast<WorldVertex*>(linearAlloc(vbytes));
+	m->indices = static_cast<u16*>(linearAlloc(ibytes));
+	if (!m->vertices || !m->indices) {
+		releaseDestroyed();
+		if (!m->vertices) m->vertices = static_cast<WorldVertex*>(linearAlloc(vbytes));
+		if (!m->indices) m->indices = static_cast<u16*>(linearAlloc(ibytes));
+	}
+	if (!m->vertices || !m->indices) {
+		if (m->vertices) linearFree(m->vertices);
+		if (m->indices) linearFree(m->indices);
+		free(m);
+		return false;
+	}
+	m->vertexCount = vertexCount;
+	m->indexCount = indexCount;
+	m->vertexCap = vertexCount;
+	m->indexCap = indexCount;
+	initBufInfo(&m->buf);
+	BufInfo_Add(&m->buf, m->vertices, sizeof(WorldVertex), 3, 0x210);
+	gWriteMesh = m;
+	*outVerts = m->vertices;
+	*outIndices = m->indices;
+	return true;
+}
+
+Mesh* ogMeshWriteEnd() {
+	Mesh* m = gWriteMesh;
+	gWriteMesh = nullptr;
+	if (m == nullptr) return nullptr;
+	GSPGPU_FlushDataCache(m->vertices, m->vertexCount * u32(sizeof(WorldVertex)));
+	GSPGPU_FlushDataCache(m->indices, m->indexCount * u32(sizeof(u16)));
+	gMem.meshBytes += m->vertexCap * u32(sizeof(WorldVertex)) + m->indexCap * u32(sizeof(u16));
+	++gMem.meshCount;
+	return m;
+}
+
+void ogCachedDrawRange(Mesh* m, u32 firstIndex, u32 indexCount, const float origin[3], float posScale, float uvScale) {
+	if (!gOg.active || !gInFrame || m == nullptr || indexCount < 3) return;
+	if (firstIndex + indexCount > m->indexCount) return;
+	setParams(uvScale);
+	ogSetChunkUniform(origin, posScale);
+	draw(m, firstIndex, indexCount);
+	gOg.stats.draws += 1;
+	gOg.stats.batches += 1;
+	gOg.stats.trianglesSubmitted += indexCount / 3;
+}
+
 void ogEnd() {
 	if (!gOg.active) return;
+	if (gOgMergedActive) ogMergedEnd();
 	ogFlush();
 	gOg.active = false;
 	gOg.vcount = gOg.icount = 0;

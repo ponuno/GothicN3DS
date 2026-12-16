@@ -88,9 +88,9 @@ struct PortCompPipeline final : AbstractGraphicsApi::CompPipeline {
 
 struct PortDescArray final : AbstractGraphicsApi::DescArray {};
 
-// InstanceStorage uploads patch buffers on a background thread while the
-// main thread records/executes CPU compute passes. Serialize access to the
-// CPU storage of adapter buffers across threads.
+// InstanceStorage uploads patch buffers on the main thread (see
+// og_instancestorage.cpp); access to CPU storage is still serialized because
+// InstanceStorage may be driven from a helper thread by other callers.
 std::recursive_mutex g_bufferSync;
 
 struct PortBuffer final : AbstractGraphicsApi::Buffer {
@@ -1442,11 +1442,28 @@ SoundEffect::~SoundEffect() {
 	if (impl && impl->out && impl->block) {
 		impl->out->stop(impl->channel);
 		impl->out->freeSamples(impl->block);
+		impl->block = nullptr;
 	}
 }
-SoundEffect& SoundEffect::operator=(SoundEffect&& s) = default;
+SoundEffect& SoundEffect::operator=(SoundEffect&& s) {
+	if (this == &s) return *this;
+	// unique_ptr::operator= would destroy the old Impl directly and leak the
+	// linear-heap sample block while the DSP channel still references it.
+	if (impl && impl->out && impl->block) {
+		impl->out->stop(impl->channel);
+		impl->out->freeSamples(impl->block);
+		impl->block = nullptr;
+	}
+	impl = std::move(s.impl);
+	return *this;
+}
 void SoundEffect::play() {
 	if (!impl || impl->pcm.empty()) return;
+	if (impl->out && impl->block) {
+		impl->out->stop(impl->channel);
+		impl->out->freeSamples(impl->block);
+		impl->block = nullptr;
+	}
 	impl->out = g_audioOut;
 	impl->playing = true;
 	impl->finished = false;
@@ -1458,6 +1475,7 @@ void SoundEffect::play() {
 		if (impl->block) {
 			std::memcpy(impl->block, impl->pcm.data(), impl->pcm.size());
 			uint64_t frames = impl->pcm.size() / (size_t(impl->channels) * 2u);
+			impl->out->publishSamples(impl->block, uint32_t(impl->pcm.size()));
 			impl->out->start(impl->channel, reinterpret_cast<const int16_t*>(impl->block), uint32_t(frames),
 			                 impl->frequency, false, impl->volume, impl->volume, 1.0f);
 		}

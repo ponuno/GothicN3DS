@@ -11,6 +11,7 @@
 #include "port_engine.h"
 #include "pak_vfs.h"
 #include "og_runtime.h"
+#include "og_ui.h"
 
 #include "audio_host.h"
 #include "app.h"
@@ -18,8 +19,13 @@
 #include "g3ds/pak.h"
 
 #include "game/gamesession.h"
+#include "gothic.h"
+#include "world/focus.h"
 #include "world/world.h"
+#include "world/objects/interactive.h"
 #include "world/objects/npc.h"
+#include "world/objects/item.h"
+#include "game/inventory.h"
 #include "graphics/shaders.h"
 
 #include <Tempest/Attachment>
@@ -99,11 +105,102 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 		args.push_back(defaultG);
 	}
 	const char* settingsPath = nullptr;
+	const char* bottomPath = nullptr;
 	bool openMenu = false;
+	bool uiSelect = false;
+	bool uiConfirm = false;
+	bool uiDialog = false;
+	bool uiContainer = false;
+	bool uiChestRoundtrip = false;
+	Interactive* containerTarget = nullptr;
+	int chestState = 0;
+	int chestWait = 0;
+	bool uiLock = false;
+	bool uiLockAuto = false;
+	bool uiTrade = false;
+	bool uiTradeTest = false;
+	int uiConfirmAt = 3;
+	std::string lockTurns;
+	int lockNextFrame = 0;
+	Npc* tradeTarget = nullptr;
+	int tradeChoiceIndex = 0;
+	int tradeChoiceCount = 0;
+	int tradeState = 0;
+	int tradeWait = 0;
+	int tradeNextFrame = 0;
+	int tradeDowns = 0;
+	uint32_t tradeGoldBefore = 0;
+	int tradeTry = 0;
+	int tapX = -1, tapY = -1;
 	for (int i = 1; i < argc; ++i) {
 		const char* a = argv[i];
 		if (std::strcmp(a, "--settings") == 0 && i + 1 < argc) {
 			settingsPath = argv[++i];
+			continue;
+		}
+		if (std::strcmp(a, "--bottom") == 0 && i + 1 < argc) {
+			bottomPath = argv[++i];
+			continue;
+		}
+		if (std::strcmp(a, "--frames") == 0 && i + 1 < argc) {
+			++i;
+			continue;
+		}
+		if (std::strcmp(a, "--out") == 0 && i + 1 < argc) {
+			++i;
+			continue;
+		}
+		if (std::strcmp(a, "--vfs-pak") == 0 && i + 1 < argc) {
+			++i;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-select") == 0) {
+			uiSelect = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-confirm") == 0) {
+			uiConfirm = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-confirm-at") == 0 && i + 1 < argc) {
+			uiConfirm = true;
+			uiConfirmAt = std::atoi(argv[++i]);
+			continue;
+		}
+		if (std::strcmp(a, "--ui-dialog") == 0) {
+			uiDialog = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-container") == 0) {
+			uiContainer = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-chest-roundtrip") == 0) {
+			uiContainer = true;
+			uiChestRoundtrip = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-lock") == 0) {
+			uiLock = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-lockauto") == 0) {
+			uiLock = true;
+			uiLockAuto = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-trade") == 0) {
+			uiTrade = true;
+			continue;
+		}
+		if (std::strcmp(a, "--ui-trade-test") == 0) {
+			uiTrade = true;
+			uiTradeTest = true;
+			continue;
+		}
+		if (std::strcmp(a, "--tap") == 0 && i + 2 < argc) {
+			tapX = std::atoi(argv[++i]);
+			tapY = std::atoi(argv[++i]);
 			continue;
 		}
 		if (std::strcmp(a, "--menu") == 0) {
@@ -123,6 +220,7 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	PortEngine::OpenGothicConfig cfg;
 	cfg.world = world.empty() ? nullptr : world.c_str();
 	cfg.settingsPath = settingsPath;
+	cfg.uiPakPath = vfsSource;
 	cfg.width = 400;
 	cfg.height = 240;
 	cfg.argc = int(args.size());
@@ -150,7 +248,249 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	int frames = 1;
 	for (int i = 1; i + 1 < argc; ++i)
 		if (std::strcmp(argv[i], "--frames") == 0) frames = std::atoi(argv[i + 1]);
-	for (int i = 1; i < frames; ++i) runtime.tick(33, PortEngine::OpenGothicInput {});
+	Npc* dialogTarget = nullptr;
+	for (int i = 1; i < frames; ++i) {
+		w = runtime.world();
+		pl = runtime.player();
+		PortEngine::OpenGothicInput tickIn {};
+		if (i == 2 && uiDialog && w && pl) {
+			for (uint32_t n = 0; n < w->npcCount(); ++n) {
+				Npc* npc = w->npcById(n);
+				if (!npc || npc == pl || npc->isPlayer() || npc->isMonster() || npc->isDown()) continue;
+				if (npc->displayName().empty()) continue;
+				if (npc->hasPerc(PERC_ASSESSTALK)) { dialogTarget = npc; break; }
+			}
+			if (dialogTarget) {
+				const Tempest::Vec3 p = dialogTarget->position();
+				pl->setPosition(Tempest::Vec3(p.x + 45.0f, p.y, p.z + 45.0f));
+				Tempest::Vec3 dp;
+				dp.x = p.x - pl->position().x;
+				dp.y = 0.0f;
+				dp.z = p.z - pl->position().z;
+				pl->setDirection(dp);
+				dialogTarget->startDialog(*pl);
+				std::printf("dialog target=%.*s npc=%u talk=1\n", int(dialogTarget->displayName().size()),
+				            dialogTarget->displayName().data(), unsigned(w->npcId(dialogTarget)));
+			} else {
+				std::printf("dialog target=none\n");
+			}
+		}
+		if (i == 2 && (uiContainer || uiLock) && w && pl && runtime.ui()) {
+			Interactive* cand = nullptr;
+			for (uint32_t n = 0;; ++n) {
+				Interactive* it = w->mobsiById(n);
+				if (!it) break;
+				if (!it->isContainer()) continue;
+				if (uiLock) {
+					if (it->isCracked() || it->pickLockCode().empty()) continue;
+				} else {
+					if (it->inventory().isEmpty() || !it->isAvailable()) continue;
+					it->setAsCracked(true);
+				}
+				if (!it->isAvailable()) continue;
+				cand = it;
+				break;
+			}
+			if (cand) {
+				if (uiLock) {
+					const uint32_t pid = w->script().lockPickId();
+					if (pid != 0xFFFFFFFFu && pl->inventory().itemCount(pid) == 0) pl->addItem(pid, 5);
+					for (char c : cand->pickLockCode())
+						if (c == 'l' || c == 'L' || c == 'r' || c == 'R') lockTurns.push_back((c == 'r' || c == 'R') ? 'R' : 'L');
+					lockNextFrame = 4;
+				}
+				const Tempest::Vec3 p = cand->nearestPoint(*pl);
+				pl->setPosition(p);
+				Focus f(*cand);
+				runtime.ui()->handleFocusAction(Gothic::inst(), f);
+				containerTarget = cand;
+				std::printf("container target=%.*s locked=%d combo=%.*s page=%u heroAttached=%d\n",
+				            int(cand->displayName().size()), cand->displayName().data(),
+				            cand->needToLockpick(*pl) ? 1 : 0, int(cand->pickLockCode().size()),
+				            cand->pickLockCode().data(), unsigned(runtime.uiPage()), pl->interactive() == cand ? 1 : 0);
+			} else {
+				std::printf("container target=none\n");
+			}
+		}
+		if (i == 2 && uiTrade && w && pl) {
+			for (uint32_t n = 0; n < w->npcCount(); ++n) {
+				Npc* npc = w->npcById(n);
+				if (!npc || npc == pl || npc->isPlayer() || npc->isMonster() || npc->isDown()) continue;
+				if (npc->displayName().empty() || !npc->hasPerc(PERC_ASSESSTALK)) continue;
+				std::vector<uint32_t> none;
+				auto a = npc->dialogChoices(*pl, none, true);
+				auto b = npc->dialogChoices(*pl, none, false);
+				if (a.size() != b.size()) continue;
+				int idx = -1;
+				for (size_t k = 0; k < b.size(); ++k) if (b[k].isTrade) { idx = int(k); break; }
+				if (idx < 0) continue;
+				tradeTarget = npc;
+				tradeChoiceIndex = idx;
+				tradeChoiceCount = int(b.size());
+				const Tempest::Vec3 p = npc->position();
+				pl->setPosition(Tempest::Vec3(p.x + 45.0f, p.y, p.z + 45.0f));
+				Tempest::Vec3 dp;
+				dp.x = p.x - pl->position().x;
+				dp.y = 0.0f;
+				dp.z = p.z - pl->position().z;
+				pl->setDirection(dp);
+				npc->startDialog(*pl);
+				std::printf("trade target=%.*s npc=%u idx=%d count=%d title=%.*s\n", int(npc->displayName().size()),
+				            npc->displayName().data(), unsigned(w->npcId(npc)), idx, int(b.size()),
+				            int(b[size_t(idx)].title.size()), b[size_t(idx)].title.data());
+				break;
+			}
+			if (!tradeTarget) std::printf("trade target=none\n");
+		}
+		if (uiTrade && tradeTarget) {
+			const auto heroGold = [&]() { return pl ? unsigned(pl->inventory().goldCount()) : 0u; };
+			const auto traderGold = [&]() { return tradeTarget ? unsigned(tradeTarget->inventory().goldCount()) : 0u; };
+			if (tradeState == 0) {
+				if (runtime.uiPage() == 6) {
+					if (uiTradeTest && w) {
+						const auto* gs = w->script().goldId();
+						const size_t gid = gs ? gs->index() : size_t(-1);
+						if (gid != size_t(-1)) {
+							if (pl->inventory().goldCount() < 5000) pl->addItem(gid, 5000 - pl->inventory().goldCount());
+							if (tradeTarget->inventory().goldCount() < 5000) tradeTarget->addItem(gid, 5000 - tradeTarget->inventory().goldCount());
+						}
+						std::printf("trade-test ready heroGold=%u traderGold=%u\n", heroGold(), traderGold());
+					}
+					tradeState = 1;
+					tradeWait = 12;
+				}
+			} else if (tradeState == 1) {
+				if (tradeWait > 0) {
+					--tradeWait;
+				} else if (i >= tradeNextFrame) {
+					if (tradeDowns < tradeChoiceIndex) {
+						tickIn.panel.down = true;
+						++tradeDowns;
+						tradeNextFrame = i + 2;
+					} else if (!tickIn.panel.confirm) {
+						tickIn.panel.confirm = true;
+						tradeState = 2;
+						std::printf("trade confirm index=%d frame=%d heroGold=%u traderGold=%u\n", tradeChoiceIndex, i, heroGold(), traderGold());
+					}
+				}
+			} else if (uiTradeTest) {
+				if (tradeState == 2) {
+					if (runtime.uiPage() == 4 && runtime.ui() && runtime.ui()->trading()) {
+						std::printf("trade-test open heroGold=%u traderGold=%u\n", heroGold(), traderGold());
+						tradeState = 3;
+						tradeWait = 3;
+					}
+				} else if (tradeState == 3) {
+					if (tradeWait > 0) --tradeWait;
+					else {
+						tradeGoldBefore = heroGold();
+						tickIn.panel.confirm = true;
+						tradeState = 4;
+						tradeWait = 3;
+						std::printf("trade-test buy input frame=%d gold=%u\n", i, tradeGoldBefore);
+					}
+				} else if (tradeState == 4) {
+					if (tradeWait > 0) --tradeWait;
+					else {
+						const int32_t dHero = int32_t(heroGold()) - int32_t(tradeGoldBefore);
+						const int32_t dTrader = int32_t(traderGold());
+						std::printf("trade-test after buy heroGold=%u traderGold=%u deltaHero=%d\n", heroGold(), traderGold(), int(dHero));
+						(void)dTrader;
+						tickIn.panel.nextTab = true;
+						tradeState = 5;
+						tradeWait = 3;
+						std::printf("trade-test switch to pack frame=%d\n", i);
+					}
+				} else if (tradeState == 5) {
+					if (tradeWait > 0) --tradeWait;
+					else {
+						tradeGoldBefore = heroGold();
+						tickIn.panel.confirm = true;
+						tradeState = 6;
+						tradeWait = 2;
+						std::printf("trade-test sell try=%d frame=%d gold=%u\n", tradeTry, i, tradeGoldBefore);
+					}
+				} else if (tradeState == 6) {
+					if (tradeWait > 0) --tradeWait;
+					else {
+						const int32_t dHero = int32_t(heroGold()) - int32_t(tradeGoldBefore);
+						if (dHero > 0) {
+							std::printf("trade-test after sell heroGold=%u traderGold=%u deltaHero=%d try=%d\n", heroGold(), traderGold(), int(dHero), tradeTry);
+							tradeState = 7;
+						} else if (tradeTry < 11) {
+							++tradeTry;
+							tickIn.panel.right = true;
+							tradeState = 5;
+							tradeWait = 2;
+						} else {
+							std::printf("trade-test sell failed heroGold=%u traderGold=%u\n", heroGold(), traderGold());
+							tradeState = 7;
+						}
+					}
+				}
+			}
+		}
+		if (uiChestRoundtrip && containerTarget) {
+			const auto chestCount = [&]() {
+				uint64_t n = 0;
+				auto it = containerTarget->inventory().iterator(Inventory::T_Inventory);
+				for (; it.isValid(); ++it) n += it.count();
+				return n;
+			};
+			if (chestState == 0) {
+				if (runtime.uiPage() == 4) { chestState = 1; chestWait = 6; }
+			} else if (chestState == 1) {
+				if (chestWait > 0) --chestWait;
+				else {
+					std::printf("chest-test take-all input chest=%llu frame=%d\n", (unsigned long long)chestCount(), i);
+					tickIn.panel.assign = true;
+					chestState = 2;
+					chestWait = 4;
+				}
+			} else if (chestState == 2) {
+				if (chestWait > 0) --chestWait;
+				else {
+					std::printf("chest-test after take-all chest=%llu frame=%d\n", (unsigned long long)chestCount(), i);
+					tickIn.panel.nextTab = true;
+					chestState = 3;
+					chestWait = 4;
+				}
+			} else if (chestState == 3) {
+				if (chestWait > 0) --chestWait;
+				else {
+					std::printf("chest-test put input page=%u frame=%d\n", unsigned(runtime.uiPage()), i);
+					tickIn.panel.confirm = true;
+					chestState = 4;
+					chestWait = 4;
+				}
+			} else if (chestState == 4) {
+				if (chestWait > 0) --chestWait;
+				else {
+					std::printf("chest-test after put chest=%llu page=%u frame=%d\n", (unsigned long long)chestCount(),
+					            unsigned(runtime.uiPage()), i);
+					chestState = 5;
+				}
+			}
+		}
+		if (uiLockAuto && !lockTurns.empty() && i >= lockNextFrame) {
+			const size_t idx = size_t((i - 4) / 2);
+			if (idx < lockTurns.size()) {
+				const char c = lockTurns[idx];
+				if (c == 'R') tickIn.panel.right = true; else tickIn.panel.left = true;
+				lockNextFrame = i + 2;
+			}
+		}
+		if (uiSelect && i == 1) tickIn.panel.select = true;
+		if (uiConfirm && i == uiConfirmAt) tickIn.panel.confirm = true;
+		if (tapX >= 0 && (i == 1 || i == 2)) {
+			tickIn.panel.touching = (i == 1);
+			tickIn.panel.touchX = tapX;
+			tickIn.panel.touchY = tapY;
+		}
+		runtime.tick(33, tickIn);
+	}
+	if (runtime.ui()) std::printf("ui viewVersion=%u page=%u open=%s\n", unsigned(runtime.ui()->viewVersion()),
+	                              unsigned(runtime.ui()->page()), runtime.ui()->pageOpen() ? "yes" : "no");
 	if (openMenu) runtime.openMenu();
 	const auto& cfgSettings = runtime.settings();
 	std::printf("settings=%s draw=%um objects=%u npc=%u antialias=%u stereo=%u wide=%u menu=%s\n",
@@ -158,6 +498,29 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	            unsigned(cfgSettings.npcDistance), unsigned(cfgSettings.antialias), unsigned(cfgSettings.stereo),
 	            unsigned(cfgSettings.wideScreen() ? 1 : 0), openMenu ? "open" : "closed");
 
+	if (bottomPath != nullptr && *bottomPath) {
+		runtime.updateBottomScreen();
+		if (const g3::Canvas* canvas = runtime.bottomCanvas()) {
+			Tempest::Pixmap bm(g3::Canvas::W, g3::Canvas::H, Tempest::TextureFormat::RGBA8);
+			g3::u8* dst = static_cast<g3::u8*>(bm.data());
+			unsigned nonBlack = 0;
+			for (int y = 0; y < g3::Canvas::H; ++y)
+				for (int x = 0; x < g3::Canvas::W; ++x) {
+					const g3::u16 c = canvas->pixel(x, y);
+					const unsigned r = ((c >> 11) & 31) * 255 / 31;
+					const unsigned g = ((c >> 5) & 63) * 255 / 63;
+					const unsigned b = (c & 31) * 255 / 31;
+					g3::u8* p = dst + (size_t(y) * g3::Canvas::W + size_t(x)) * 4;
+					p[0] = g3::u8(r); p[1] = g3::u8(g); p[2] = g3::u8(b); p[3] = 255;
+					if (c) ++nonBlack;
+				}
+			bm.save(bottomPath, "png");
+			std::printf("bottom=%s size=%dx%d page=%u open=%s nonblack=%u\n", bottomPath, g3::Canvas::W,
+			            g3::Canvas::H, unsigned(runtime.uiPage()), runtime.uiPageOpen() ? "yes" : "no", nonBlack);
+		} else {
+			std::printf("bottom=%s (no canvas)\n", bottomPath);
+		}
+	}
 	if (outPath && *outPath && session != nullptr && session->view() != nullptr) {
 		if (!runtime.render(0)) {
 			std::fprintf(stderr, "error: port renderer produced no frame\n");

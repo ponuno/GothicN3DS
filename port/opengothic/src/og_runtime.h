@@ -20,10 +20,17 @@ class GameSession;
 class World;
 class Npc;
 
+namespace g3 {
+class Canvas;
+}
+
 namespace PortEngine {
+
+class PortUi;
 
 struct OpenGothicConfig {
 	const char* pakPath = nullptr;     // optional G3PK data.pak (with vfs/ + baked assets)
+	const char* uiPakPath = nullptr;   // optional G3PK data.pak for legacy UI assets (defaults to pakPath)
 	const char* vfsRoot = nullptr;     // already materialized OpenGothic root
 	const char* tempParent = nullptr;  // optional parent directory for materialization
 	const char* world = nullptr;       // optional world override (default: Gothic::defaultWorld())
@@ -55,12 +62,24 @@ enum OpenGothicButton : uint32_t {
 	OGButton_FirstPerson = 1u << 15,
 };
 
+// Raw input for the Legacy 3DS UI (bottom touch screen and panel buttons).
+struct OpenGothicPanelInput {
+	bool touching = false;
+	int touchX = 0, touchY = 0;
+	bool up = false, down = false, left = false, right = false;
+	bool confirm = false, back = false, assign = false;
+	bool prevTab = false, nextTab = false;
+	bool drop = false, dropAll = false;
+	bool select = false; // SELECT pressed (opens/closes the panel)
+};
+
 struct OpenGothicInput {
 	float lookX = 0.0f; // -1..1 (right positive), applied to camera/hero
 	float lookY = 0.0f; // -1..1 (down positive)
 	float moveX = 0.0f; // free-camera movement, -1..1
 	float moveY = 0.0f;
 	uint32_t buttons = 0; // held OpenGothicButton bits
+	OpenGothicPanelInput panel;
 };
 
 // Input for the port's own settings menu (engine/menu.h).
@@ -107,6 +126,14 @@ public:
 	Tempest::Attachment* target();
 	Tempest::Device& device();
 	const std::string& rootPath() const;
+
+	// Legacy bottom screen: draw/update the panel and retrieve its canvas.
+	bool updateBottomScreen();
+	const g3::Canvas* bottomCanvas() const;
+	bool uiPageOpen() const;
+	uint32_t uiPage() const;
+	PortUi* ui();
+	const PortUi* ui() const;
 
 	GameSession* session();
 	World* world();

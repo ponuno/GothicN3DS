@@ -318,3 +318,44 @@ Submodule закреплён на проверенном commit, поэтому 
   ???????? ???? ? ????????? ????????; ?? ?? ???????? `test_og_pica` (9/0),
   `test_og_backend` (220/0), `test_og_script` (18/0), ?????? `oldmine.zen` ?
   ???? (??????? `--settings`).
+
+## 8. Legacy UI на 3DS (OpenGothic runtime)
+
+- `port/opengothic/src/og_ui.{h,cpp}`: `PortEngine::PortUi` — мост между OpenGothic
+  (`Gothic`/`World`/`Npc`/`Item`/`GameScript`/`QuestLog`) и готовыми Legacy-модулями
+  `g3::InventoryPanel`, `g3::Canvas`, `g3::ItemPictures`, `g3::PanelSkin`, `g3::Ui`.
+  Ассеты `pic/*`, `icon/<visual>`, `font/ui` читаются из `uiPakPath` (по умолчанию
+  `data.pak`); при их отсутствии остаётся fallback на встроенные иконки, цвета и шрифт.
+- Нижний экран: все страницы `InventoryPanel` — play (HP/мана, 10 быстрых слотов,
+  кнопки инвентаря/дневника/персонажа), inventory, diary, character, chest (сундук,
+  труп, торговля), lock (взлом), dialog (реплики), doc (страницы документов/карта).
+  Команды `PanelInput`/`PanelCommand` обрабатываются в `PortUi::preTick`, вывод — в
+  `PortUi::postTick`/`drawBottom` с dirty-контролем версии `view`.
+- Верхний экран (`drawTop`): субтитры диалога, info-box выбранного предмета, страницы
+  дневника и документов, карта с маркером героя, карточка главы, toast сообщения.
+- Диалоги: собственный `PortUi::Impl::DialogPipe` (логика upstream `DialogMenu`:
+  `dialogChoices`/`updateDialog`/`dialogExec`, выбор, пропуск, торговля по `isTrade`),
+  плюс `applyDialogCamera` и режим `Camera::Dialog` в `OpenGothicRuntime::tick`.
+- Контейнеры/трупы/торговля: `PANEL_CHEST_MOVE/ALL/CLOSE`; покупка/продажа проверяет
+  цену, количество и кошельки героя и торговца; замки повторяют правила
+  OpenGothic `processPickLock` (`pickLockCode`, ломание отмычек, `G_PickLock`).
+- Ввод 3DS (`platform/3ds/main.cpp`): `hidTouchRead` для нижнего экрана, D-pad/C-stick
+  для навигации, A/B/X/L/R, SELECT (инвентарь/назад), Y (отпускание — выбросить один,
+  удержание — всю стопку). Пока UI открыт, ввод героя подавляется (`uiCapture`),
+  A на контейнер/замок/труп маршрутизируется в `PortUi::wantsFocusAction/handleFocusAction`.
+- `port/opengothic/src/og_instancestorage.cpp` — порт-копия upstream `graphics/instancestorage.cpp`:
+  Tempest-адаптер порта исполняет compute-пассы синхронно, поэтому фоновый
+  upload-поток и busy-wait `InstanceStorage::join()` заменены на прямую загрузку
+  `patchGpu[fId].update(patchCpu)` на main-потоке до `cmd.dispatch(patch.comp.sprv)`.
+  Оригинальный `graphics/instancestorage.cpp` исключён из сборки в `Makefile` и
+  `port/opengothic/CMakeLists.txt`.
+- Исправлена утечка в `Tempest::SoundEffect::operator=(SoundEffect&&)` (и повторное
+  проигрывание): старый `Impl` теперь останавливает канал и освобождает linear-heap
+  блок; без этого linear heap на 3DS исчерпывался за несколько секунд игры.
+- Проверки: host `test_og_pica` 9/0, `test_og_script` 18/0, `test_og_backend` 220/0;
+  host-стенд (`--ui-select/--ui-confirm/--ui-dialog/--ui-container/--ui-lockauto/
+  --ui-trade-test/--ui-chest-roundtrip/--bottom`) проверяет все страницы, диалог,
+  сундук (74→0→1), замок, покупку/продажу (5000→4999→5000) и рисует PNG;
+  на Azahar `oldmine.zen` после синхронного `og_instancestorage.cpp` работает
+  стабильно: кадры 120/240/360, `fms=17` (~60 fps), `tick=3-5 ms`, `render=12-14 ms`,
+  linear heap без утечки, верхний и нижний экран видны на скриншоте.

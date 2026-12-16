@@ -523,6 +523,7 @@ static int runOpenGothic3ds() {
 
 	PortEngine::OpenGothicConfig cfg;
 	cfg.pakPath = kPakPath;
+	cfg.uiPakPath = kPakPath;
 	cfg.tempParent = "sdmc:/3ds/gothic3ds";
 	cfg.settingsPath = kSettingsPath;
 	cfg.width = g3::gfx::SCREEN_W;
@@ -572,6 +573,7 @@ static int runOpenGothic3ds() {
 	uint64_t last = g3::sys::timeMs();
 	uint8_t frameId = 0;
 	uint32_t frameCount = 0;
+	float panelYHeld = -1.0f;
 	while (aptMainLoop()) {
 		hidScanInput();
 		const u32 down = hidKeysDown();
@@ -610,6 +612,9 @@ static int runOpenGothic3ds() {
 				ogLog3dsMain("run: render returned false in menu at frame %u", unsigned(frameCount));
 				break;
 			}
+			if (runtime.updateBottomScreen()) {
+				if (const g3::Canvas* canvas = runtime.bottomCanvas()) showPanel(*canvas);
+			}
 			++frameId;
 			++frameCount;
 			continue;
@@ -623,9 +628,38 @@ static int runOpenGothic3ds() {
 		circlePosition pad {}, cpad {};
 		hidCircleRead(&pad);
 		hidCstickRead(&cpad);
+		touchPosition touch {};
+		hidTouchRead(&touch);
 		PortEngine::OpenGothicInput in;
 		const float padX = axis(pad.dx), padY = axis(pad.dy);
 		const float cpadX = axis(cpad.dx), cpadY = axis(cpad.dy);
+		// Legacy bottom screen (touch + panel buttons).
+		in.panel.touching = (held & KEY_TOUCH) != 0;
+		in.panel.touchX = touch.px;
+		in.panel.touchY = touch.py;
+		in.panel.up = (repeat & (KEY_DUP | KEY_CPAD_UP)) != 0;
+		in.panel.down = (repeat & (KEY_DDOWN | KEY_CPAD_DOWN)) != 0;
+		in.panel.left = (repeat & (KEY_DLEFT | KEY_CPAD_LEFT)) != 0;
+		in.panel.right = (repeat & (KEY_DRIGHT | KEY_CPAD_RIGHT)) != 0;
+		in.panel.confirm = (down & KEY_A) != 0;
+		in.panel.back = (down & KEY_B) != 0;
+		in.panel.assign = (down & KEY_X) != 0;
+		in.panel.prevTab = (down & KEY_L) != 0;
+		in.panel.nextTab = (down & KEY_R) != 0;
+		in.panel.select = (down & KEY_SELECT) != 0 && !(held & (KEY_R | KEY_START));
+		if (down & KEY_Y) panelYHeld = 0.0f;
+		if (panelYHeld >= 0.0f) {
+			if (held & KEY_Y) {
+				panelYHeld += float(dt > 50 ? 50 : dt) / 1000.0f;
+				if (panelYHeld >= 0.5f) {
+					in.panel.dropAll = true;
+					panelYHeld = -1.0f;
+				}
+			} else {
+				in.panel.drop = true;
+				panelYHeld = -1.0f;
+			}
+		}
 		// C-Stick looks/turns; Circle Pad walks forward/back and turns the hero.
 		in.lookX = cpadX;
 		in.lookY = cpadY;
@@ -657,22 +691,27 @@ static int runOpenGothic3ds() {
 			ogLog3dsMain("run: render returned false at frame %u", unsigned(frameCount));
 			break;
 		}
+		if (runtime.updateBottomScreen()) {
+			if (const g3::Canvas* canvas = runtime.bottomCanvas()) showPanel(*canvas);
+		}
+		const uint64_t tickT3 = g3::sys::timeMs();
 		if (frameCount < 4 || (frameCount % 120) == 0) {
 			const auto rs = PortEngine::renderStats();
 			const auto os = g3::gfx::ogStats();
 			const auto fs = g3::gfx::frameStats();
 			const auto mm = g3::gfx::memStats();
-			char buf[512];
+			char buf[640];
 			int n = snprintf(buf, sizeof(buf),
-			                 "run: frame %u dt=%llu tick=%llu render=%llu cpu=%.0f gpu=%.0f fms=%.0f cmd=%.2f lin=%u meshB=%u texB=%u "
+			                 "run: frame %u dt=%llu tick=%llu render=%llu bottom=%llu cpu=%.0f gpu=%.0f fms=%.0f cmd=%.2f lin=%u meshB=%u texB=%u "
 			                 "clusters=%llu/%llu culled=%llu tris=%llu batches=%u vsub=%u draws=%u skip=%u drop=%u",
 			                 unsigned(frameCount), (unsigned long long)dt, (unsigned long long)(tickT1 - tickT0),
-			                 (unsigned long long)(tickT2 - tickT1), double(fs.cpuMs), double(fs.gpuMs), double(fs.frameMs),
-			                 double(fs.commandBufferUse), unsigned(linearSpaceFree()), unsigned(mm.meshBytes),
-			                 unsigned(mm.textureBytes), (unsigned long long)rs.visibleClusters,
-			                 (unsigned long long)rs.visibilityClusters, (unsigned long long)rs.farCulledInstances,
-			                 (unsigned long long)rs.sceneTriangles, unsigned(os.batches), unsigned(os.verticesSubmitted),
-			                 unsigned(os.draws), unsigned(os.skipped), unsigned(fs.drawsDropped));
+			                 (unsigned long long)(tickT2 - tickT1), (unsigned long long)(tickT3 - tickT2),
+			                 double(fs.cpuMs), double(fs.gpuMs), double(fs.frameMs), double(fs.commandBufferUse),
+			                 unsigned(linearSpaceFree()), unsigned(mm.meshBytes), unsigned(mm.textureBytes),
+			                 (unsigned long long)rs.visibleClusters, (unsigned long long)rs.visibilityClusters,
+			                 (unsigned long long)rs.farCulledInstances, (unsigned long long)rs.sceneTriangles,
+			                 unsigned(os.batches), unsigned(os.verticesSubmitted), unsigned(os.draws), unsigned(os.skipped),
+			                 unsigned(fs.drawsDropped));
 			if (n > 0) ogLog3dsMain("%s", buf);
 		}
 		++frameId;

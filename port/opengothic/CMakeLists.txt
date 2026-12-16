@@ -54,8 +54,10 @@ add_library(og_miniz STATIC "${OG_UPSTREAM}/lib/miniz/miniz.c")
 target_include_directories(og_miniz PUBLIC "${OG_UPSTREAM}/lib/miniz")
 target_compile_definitions(og_miniz PUBLIC MINIZ_NO_STDIO)
 
-# Upstream logic is compiled as it is (no edits, no replacements).
+# Upstream logic is compiled as it is; the only exception is instancestorage.cpp,
+# replaced below by the port's synchronous-upload copy for the CPU Tempest adapter.
 file(GLOB_RECURSE OG_SOURCES "${OG_SRC}/common/*.cpp")
+list(FILTER OG_SOURCES EXCLUDE REGEX "/graphics/instancestorage\\.cpp$")
 
 add_library(g3og STATIC
     ${OG_SOURCES}
@@ -116,6 +118,8 @@ add_library(g3og_port OBJECT
     src/baked_world.cpp
     src/baked_model.cpp
     src/og_runtime.cpp
+    src/og_ui.cpp
+    src/og_instancestorage.cpp
     src/og_presenter.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)

@@ -77,6 +77,7 @@ INCLUDES += port/opengothic/src port/opengothic/compat
 # overlay for utils/string_frm.h (see compat/upstream/) does not touch the
 # upstream submodule.
 OG_COMMON_REL := $(patsubst $(OG_DIR)/common/%,%,$(call rwildcard,$(OG_DIR)/common/,*.cpp))
+OG_COMMON_REL := $(filter-out graphics/instancestorage.cpp,$(OG_COMMON_REL))
 OG_CPPS += $(addprefix $(BUILD)/og_src/common/,$(OG_COMMON_REL))
 OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc $(patsubst $(TOPDIR)/%,%,$(OG_ZENKIT)/src/Vfs.cc),$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(wildcard $(OG_ZENKIT)/vendor/libsquish/*.cpp))
@@ -93,6 +94,8 @@ OG_CPPS += port/opengothic/src/tempest_headless.cpp \
            port/opengothic/src/baked_world.cpp \
            port/opengothic/src/baked_model.cpp \
            port/opengothic/src/og_runtime.cpp \
+           port/opengothic/src/og_ui.cpp \
+           port/opengothic/src/og_instancestorage.cpp \
            port/opengothic/src/og_presenter.cpp \
            port/opengothic/src/zenkit_vfs_3ds.cpp \
            third_party/rg_etc1/rg_etc1.cpp

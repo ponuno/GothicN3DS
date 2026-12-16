@@ -1,5 +1,6 @@
 #include "og_runtime.h"
 #include "og_presenter.h"
+#include "og_ui.h"
 #include "port_engine.h"
 #include "pak_vfs.h"
 #include "gfx.h"
@@ -20,6 +21,7 @@
 #include "ui/dialogmenu.h"
 #include "ui/inventorymenu.h"
 #include "utils/keycodec.h"
+#include "world/focus.h"
 #include "world/objects/interactive.h"
 #include "world/objects/npc.h"
 #include "world/world.h"
@@ -96,6 +98,8 @@ struct OpenGothicRuntime::Impl {
 	std::unique_ptr<InventoryMenu> inventory;
 	std::unique_ptr<DialogMenu> dialogs;
 	std::unique_ptr<PlayerControl> playerControl;
+	std::unique_ptr<PortUi> portUi;
+	bool actionSwallowed = false;
 
 	OpenGothicPresenter presenter;
 	g3::Settings settings;
@@ -167,7 +171,8 @@ struct OpenGothicRuntime::Impl {
 		}
 		const float interLim = settings.drawMetres * 100.0f + 300.0f;
 		const float interLim2 = interLim * interLim;
-		for (Interactive* it : animatedInteractives) {
+		for (size_t j = 0; j < animatedInteractives.size(); ++j) {
+			Interactive* it = animatedInteractives[j];
 			if (it == nullptr) continue;
 			const Tempest::Vec3 pos = it->position();
 			const float dx = pos.x - eye.x, dy = pos.y - eye.y, dz = pos.z - eye.z;
@@ -198,12 +203,15 @@ struct OpenGothicRuntime::Impl {
 		animWorld = nullptr;
 #endif
 		menuOpen = false;
+		if (portUi && gothic) portUi->unbindGothic(*gothic);
+		if (portUi) portUi->reset();
 		ui.release();
 		playerControl.reset();
 		dialogs.reset();
 		inventory.reset();
 		keyCodec.reset();
 		prevButtons = 0;
+		actionSwallowed = false;
 		// GameSession lives inside Gothic (Gothic::setGame): release it while
 		// Gothic::instance is still valid (session/world destructors use it).
 		music.reset();
@@ -252,6 +260,8 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	impl_->inventory.reset();
 	impl_->dialogs.reset();
 	impl_->playerControl.reset();
+	impl_->portUi.reset();
+	impl_->actionSwallowed = false;
 	impl_->prevButtons = 0;
 	impl_->active = false;
 	impl_->cachedWorld.clear();
@@ -380,6 +390,10 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		OG_LOG("start: shaders ok");
 		impl_->gothic = std::make_unique<Gothic>();
 		OG_LOG("start: gothic ctor ok");
+		impl_->portUi = std::make_unique<PortUi>();
+		const char* uiPak = cfg.uiPakPath != nullptr ? cfg.uiPakPath : cfg.pakPath;
+		impl_->portUi->init(uiPak);
+		impl_->portUi->bindGothic(*impl_->gothic);
 		impl_->gothic->setupGlobalScripts();
 		OG_LOG("start: global scripts ok");
 		impl_->music = std::make_unique<GameMusic>();
@@ -423,6 +437,8 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 void OpenGothicRuntime::stop() {
 	if (!impl_) return;
 	impl_->resetObjects();
+	if (impl_->portUi) impl_->portUi->shutdown();
+	impl_->portUi.reset();
 	if (impl_->ownsTempDir && !impl_->tempDir.empty()) removeDirTree(impl_->tempDir);
 	impl_->tempDir.clear();
 	impl_->ownsTempDir = false;
@@ -433,6 +449,25 @@ void OpenGothicRuntime::stop() {
 }
 
 bool OpenGothicRuntime::active() const { return impl_ && impl_->active && impl_->gothic != nullptr; }
+
+bool OpenGothicRuntime::updateBottomScreen() {
+	return impl_ && impl_->portUi ? impl_->portUi->drawBottom() : false;
+}
+
+const g3::Canvas* OpenGothicRuntime::bottomCanvas() const {
+	return impl_ && impl_->portUi ? impl_->portUi->canvas() : nullptr;
+}
+
+bool OpenGothicRuntime::uiPageOpen() const {
+	return impl_ && impl_->portUi ? impl_->portUi->pageOpen() : false;
+}
+
+uint32_t OpenGothicRuntime::uiPage() const {
+	return impl_ && impl_->portUi ? impl_->portUi->page() : 0;
+}
+
+PortUi* OpenGothicRuntime::ui() { return impl_ ? impl_->portUi.get() : nullptr; }
+const PortUi* OpenGothicRuntime::ui() const { return impl_ ? impl_->portUi.get() : nullptr; }
 
 Tempest::Device& OpenGothicRuntime::device() { return PortEngine::device(); }
 Tempest::Attachment* OpenGothicRuntime::target() { return nullptr; }
@@ -524,6 +559,7 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	} else if (load != Gothic::LoadState::Idle) {
 		return;
 	}
+	if (impl_->portUi && load == Gothic::LoadState::Finalize) impl_->portUi->reset();
 
 	uint64_t dt = dtMs;
 	if (dt > 50) dt = 50;
@@ -551,31 +587,77 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		}
 	};
 
+	bool uiCapture = false;
+	if (impl_->portUi) impl_->portUi->preTick(g, uint32_t(dt), dtF, input.panel, uiCapture);
+
 	if (!g.isPause() && impl_->playerControl) {
 		const uint32_t cur = input.buttons;
 		const uint32_t changed = cur ^ impl_->prevButtons;
-		if (changed != 0) {
-			for (uint32_t bit = 1; bit != 0; bit <<= 1) {
-				if ((changed & bit) == 0) continue;
-				KeyCodec::Action action = KeyCodec::Idle;
-				if (!mapButton(bit, action)) continue;
-				if (cur & bit)
-					impl_->playerControl->onKeyPressed(action, Tempest::KeyEvent::K_NoKey,
-					                                   KeyCodec::Mapping::Primary);
-				else
-					impl_->playerControl->onKeyReleased(action, KeyCodec::Mapping::Primary);
+		if (!uiCapture) {
+			// Custom focus actions (containers/chests, locked doors, dead bodies)
+			// are handled by the Legacy UI instead of upstream InventoryMenu.
+			bool actionPress = (changed & cur & OGButton_Action) != 0;
+			bool actionHeld = (cur & OGButton_Action) != 0;
+			bool swallowThisAction = false;
+			if (actionHeld && impl_->portUi) {
+				const Focus prevFocus = impl_->playerControl->focus();
+				bool check = actionPress;
+				if (!check && (prevFocus.interactive != nullptr || (prevFocus.npc != nullptr && prevFocus.npc->isDown())))
+					check = true;
+				if (check) {
+					World* world = g.world();
+					Npc* player = g.player();
+					Focus fresh = (world && player) ? world->findFocus(prevFocus) : prevFocus;
+					if (world && player && impl_->portUi->wantsFocusAction(fresh, *player)) {
+						if (actionPress) {
+							impl_->portUi->handleFocusAction(g, fresh);
+						} else if (!impl_->actionSwallowed) {
+							impl_->playerControl->clearInput();
+						}
+						impl_->actionSwallowed = true;
+						swallowThisAction = true;
+					}
+				}
+			} else if (!actionHeld && impl_->actionSwallowed) {
+				impl_->actionSwallowed = false;
 			}
+			if (changed != 0) {
+				for (uint32_t bit = 1; bit != 0; bit <<= 1) {
+					if ((changed & bit) == 0) continue;
+					if (bit == OGButton_Action) {
+						if (cur & bit) {
+							if (swallowThisAction || impl_->actionSwallowed) continue;
+							impl_->playerControl->onKeyPressed(KeyCodec::ActionGeneric, Tempest::KeyEvent::K_NoKey,
+							                                   KeyCodec::Mapping::Primary);
+						} else {
+							if (impl_->actionSwallowed) {
+								impl_->actionSwallowed = false;
+								continue;
+							}
+							impl_->playerControl->onKeyReleased(KeyCodec::ActionGeneric, KeyCodec::Mapping::Primary);
+						}
+						continue;
+					}
+					KeyCodec::Action action = KeyCodec::Idle;
+					if (!mapButton(bit, action)) continue;
+					if (cur & bit)
+						impl_->playerControl->onKeyPressed(action, Tempest::KeyEvent::K_NoKey,
+						                                   KeyCodec::Mapping::Primary);
+					else
+						impl_->playerControl->onKeyReleased(action, KeyCodec::Mapping::Primary);
+				}
+			}
+		} else {
+			// Legacy UI owns the buttons: latch held keys and stand still.
+			impl_->actionSwallowed = false;
+			impl_->playerControl->clearInput();
 		}
 		impl_->prevButtons = cur;
 
-		// Match MainWindow's tick order: dialogs, inventory, session, focus,
-		// mouse look, then player movement.
-		if (impl_->dialogs) impl_->dialogs->tick(dt);
-		if (impl_->inventory) impl_->inventory->tick(dt);
 		g.tick(dt);
 		impl_->playerControl->tickFocus();
 
-		if (input.lookX != 0.0f || input.lookY != 0.0f) {
+		if (!uiCapture && (input.lookX != 0.0f || input.lookY != 0.0f)) {
 			constexpr float lookSpeed = 180.0f;
 			const float lx = input.lookX * lookSpeed * dtF;
 			const float ly = input.lookY * lookSpeed * dtF;
@@ -590,16 +672,20 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		g.updateAnimation(dt);
 #endif
 	}
+	if (impl_->portUi) impl_->portUi->postTick(g, uint32_t(dt), dtF);
 
 	Camera* cam = g.camera();
 	if (cam == nullptr || cam->isCutscene()) return;
-	if (auto* pl = g.player()) {
-		if (!cam->isFree()) {
-			auto spin = cam->spin();
-			if (pl->interactive() == nullptr && !pl->isDown()) spin.y = pl->rotation();
-			if (pl->isDive() && !cam->isMarvin()) spin.x = -pl->rotationY();
-			cam->setSpin(spin);
-			cam->setTarget(pl->cameraBone(cam->isFirstPerson()));
+	const bool dlgCamera = impl_->portUi && impl_->portUi->applyDialogCamera(*cam);
+	if (!dlgCamera) {
+		if (auto* pl = g.player()) {
+			if (!cam->isFree()) {
+				auto spin = cam->spin();
+				if (pl->interactive() == nullptr && !pl->isDown()) spin.y = pl->rotation();
+				if (pl->isDive() && !cam->isMarvin()) spin.x = -pl->rotationY();
+				cam->setSpin(spin);
+				cam->setTarget(pl->cameraBone(cam->isFirstPerson()));
+			}
 		}
 	}
 	if (cam->isFree()) {
@@ -608,6 +694,35 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		else if (input.moveY < -0.25f) cam->moveBack(moveDt);
 		if (input.moveX > 0.25f) cam->moveRight(moveDt);
 		else if (input.moveX < -0.25f) cam->moveLeft(moveDt);
+	}
+	if (cam->isToggleEnabled() && !cam->isCutscene()) {
+		Camera::Mode mode = Camera::Normal;
+		if (!cam->isFree() && impl_->portUi && impl_->portUi->dialogActive()) {
+			mode = Camera::Dialog;
+		} else if (!cam->isFree() && cam->isFirstPerson()) {
+			mode = Camera::FirstPerson;
+		} else if (!cam->isFree()) {
+			if (Npc* pl = g.player()) {
+				if (pl->interactive() != nullptr) mode = Camera::Mobsi;
+				else if (pl->isDead()) mode = Camera::Death;
+				else if (pl->isDive()) mode = Camera::Dive;
+				else if (pl->isSwim()) mode = Camera::Swim;
+				else if (pl->isFallingDeep()) mode = Camera::Fall;
+				else {
+					const bool g2 = g.version().game == 2;
+					switch (pl->weaponState()) {
+					case WeaponState::Fist:
+					case WeaponState::W1H:
+					case WeaponState::W2H: mode = Camera::Melee; break;
+					case WeaponState::Bow:
+					case WeaponState::CBow: mode = g2 ? Camera::Ranged : Camera::Normal; break;
+					case WeaponState::Mage: mode = g2 ? Camera::Ranged : Camera::Melee; break;
+					case WeaponState::NoWeapon: mode = Camera::Normal; break;
+					}
+				}
+			}
+		}
+		cam->setMode(mode);
 	}
 	cam->tick(dt);
 	if (GameSession* s = session(); s != nullptr) s->updateListenerPos(cam->listenerPosition());
@@ -670,7 +785,8 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 	}
 
 	g3::gfx::frameBegin(fd);
-	if (!impl_->presenter.render(*w, *wview, *cam, impl_->settings, vp.data())) {
+	const bool presentOk = impl_->presenter.render(*w, *wview, *cam, impl_->settings, vp.data());
+	if (!presentOk) {
 		g3::gfx::frameEnd();
 		return false;
 	}
@@ -681,12 +797,15 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 			std::snprintf(status, sizeof(status), "%s", impl_->cachedWorld.empty() ? "OpenGothic" : impl_->cachedWorld.c_str());
 			impl_->menu.draw(impl_->ui, impl_->settings, status,
 			                 impl_->menuMessage.empty() ? nullptr : impl_->menuMessage.c_str(), nullptr);
-		} else if (impl_->settings.showFps) {
-			const g3::gfx::FrameStats fs = g3::gfx::frameStats();
-			char line[64];
-			const float fps = fs.frameMs > 0.0f ? 1000.0f / fs.frameMs : 0.0f;
-			std::snprintf(line, sizeof(line), "%.0f FPS", double(fps));
-			impl_->ui.text(6, 6, line, g3::ui::WHITE);
+		} else {
+			if (impl_->portUi) impl_->portUi->drawTop(impl_->ui, *impl_->gothic);
+			if (impl_->settings.showFps) {
+				const g3::gfx::FrameStats fs = g3::gfx::frameStats();
+				char line[64];
+				const float fps = fs.frameMs > 0.0f ? 1000.0f / fs.frameMs : 0.0f;
+				std::snprintf(line, sizeof(line), "%.0f FPS", double(fps));
+				impl_->ui.text(6, 6, line, g3::ui::WHITE);
+			}
 		}
 		impl_->ui.flush();
 	}

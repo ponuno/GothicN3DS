@@ -1,9 +1,10 @@
 // Reusable OpenGothic runtime loop for the port's platform entry points.
 //
-// The host harness and the 3DS main both use the same Gothic/Resources/
-// CommandLine/GameSession/Renderer lifecycle; the platform supplies the
-// Tempest adapter (CPU/PICA), audio output and the data.pak source.
+// OpenGothic owns the world, objects and game logic; the port's own renderer
+// (gfx_c3d / gfx_soft) presents the scene and the port's settings/UI over it.
 #pragma once
+
+#include "settings.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,22 +23,57 @@ class Npc;
 namespace PortEngine {
 
 struct OpenGothicConfig {
-	const char* pakPath = nullptr;    // optional G3PK data.pak (with vfs/ + baked assets)
-	const char* vfsRoot = nullptr;    // already materialized OpenGothic root
-	const char* tempParent = nullptr; // optional parent directory for materialization
-	const char* world = nullptr;      // optional world override (default: Gothic::defaultWorld())
-	int argc = 0;                     // optional explicit OpenGothic CommandLine arguments
+	const char* pakPath = nullptr;     // optional G3PK data.pak (with vfs/ + baked assets)
+	const char* vfsRoot = nullptr;     // already materialized OpenGothic root
+	const char* tempParent = nullptr;  // optional parent directory for materialization
+	const char* world = nullptr;       // optional world override (default: Gothic::defaultWorld())
+	const char* settingsPath = nullptr; // optional port settings.bin
+	int argc = 0;                      // optional explicit OpenGothic CommandLine arguments
 	const char** argv = nullptr;
 	uint32_t width = 400;
 	uint32_t height = 240;
 	bool forceG1 = true; // added when arguments are generated from vfsRoot
 };
 
+// Platform-neutral held buttons mapped to OpenGothic actions by the runtime.
+enum OpenGothicButton : uint32_t {
+	OGButton_Forward     = 1u << 0,
+	OGButton_Back        = 1u << 1,
+	OGButton_Left        = 1u << 2,
+	OGButton_Right       = 1u << 3,
+	OGButton_RotateL     = 1u << 4,
+	OGButton_RotateR     = 1u << 5,
+	OGButton_Jump        = 1u << 6,
+	OGButton_Action      = 1u << 7,
+	OGButton_Weapon      = 1u << 8,
+	OGButton_Parade      = 1u << 9,
+	OGButton_Walk        = 1u << 10,
+	OGButton_Sneak       = 1u << 11,
+	OGButton_ActionLeft  = 1u << 12,
+	OGButton_ActionRight = 1u << 13,
+	OGButton_LookBack    = 1u << 14,
+	OGButton_FirstPerson = 1u << 15,
+};
+
 struct OpenGothicInput {
-	float lookX = 0.0f; // -1..1 (right positive), applied to the camera
+	float lookX = 0.0f; // -1..1 (right positive), applied to camera/hero
 	float lookY = 0.0f; // -1..1 (down positive)
 	float moveX = 0.0f; // free-camera movement, -1..1
 	float moveY = 0.0f;
+	uint32_t buttons = 0; // held OpenGothicButton bits
+};
+
+// Input for the port's own settings menu (engine/menu.h).
+struct OpenGothicMenuInput {
+	bool up = false, down = false, left = false, right = false;
+	bool confirm = false, back = false, close = false, rename = false;
+};
+
+enum class OpenGothicMenuResult : uint8_t {
+	None,
+	Closed,
+	Changed,
+	Exit,
 };
 
 class OpenGothicRuntime {
@@ -54,8 +90,19 @@ public:
 	// Advances OpenGothic by dtMs. Safe after a world transition: the
 	// session is looked up through Gothic::inst() every time.
 	void tick(uint32_t dtMs, const OpenGothicInput& input = OpenGothicInput {});
-	// Encodes and submits one Renderer::draw call into the runtime target.
+	// Presents the OpenGothic world through the port's renderer and draws
+	// the port's UI (settings menu/HUD) inside one gfx frame.
 	bool render(uint8_t frameId = 0);
+
+	// Port settings and the pause/settings menu (engine/settings.h, menu.h).
+	g3::Settings& settings();
+	const g3::Settings& settings() const;
+	void applySettings();
+	bool saveSettings();
+	bool menuOpen() const;
+	void openMenu();
+	void closeMenu();
+	OpenGothicMenuResult menuInput(const OpenGothicMenuInput& in);
 
 	Tempest::Attachment* target();
 	Tempest::Device& device();

@@ -835,9 +835,9 @@ void softOgBegin() {
 	// Dawn/outdoor sky-ish backdrop so the rendered world is easy to tell
 	// apart from the uninitialised pass-through surface.
 	for (int i = 0; i < SCREEN_W * SCREEN_H; ++i) {
-		gColor[i * 4 + 0] = 58;
-		gColor[i * 4 + 1] = 86;
-		gColor[i * 4 + 2] = 128;
+		gColor[i * 4 + 0] = gFrame.clearColor[0];
+		gColor[i * 4 + 1] = gFrame.clearColor[1];
+		gColor[i * 4 + 2] = gFrame.clearColor[2];
 		gColor[i * 4 + 3] = 255;
 		gDepth[i] = 1.0f;
 	}
@@ -891,6 +891,11 @@ Texture* ogTextureCreateRGBA(u16 w, u16 h, const u8* rgba) {
 	return t;
 }
 
+Texture* ogTextureCreateETC1(u16, u16, const u8*, bool) {
+	// The host adapter keeps top-down RGBA textures and never calls this.
+	return nullptr;
+}
+
 bool ogBegin(const float viewProject[16]) {
 	softOgBegin();
 	if (viewProject) memcpy(gOgViewProj, viewProject, sizeof(gOgViewProj));
@@ -905,8 +910,15 @@ void ogSetTexture(Texture* t, bool alphaTest) {
 	softOgSetTexture(t, alphaTest);
 }
 
-void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
-	if (!gOgActive) { ++gOgStats.skipped; return; }
+void ogSetMaterial(u32 materialFlags, float opacity) {
+	if (!gOgActive) return;
+	gMaterialFlags = (gMaterialFlags & MATF_ALPHA_TEST) | materialFlags;
+	gOpacity = opacity;
+}
+
+void ogFlushBatch() {}
+
+static void softOgEmit(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
 	const float* m = gOgViewProj;
 	const OgVertex* in[3] = {&a, &b, &c};
 	SoftOgVertex sv[3];
@@ -920,11 +932,50 @@ void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
 		sv[k].clip[3] = m[3] * v.pos[0] + m[7] * v.pos[1] + m[11] * v.pos[2] + m[15];
 		sv[k].u = v.u; sv[k].v = v.v;
 		sv[k].r = v.r; sv[k].g = v.g; sv[k].b = v.b; sv[k].a = v.a;
-		sv[k].fog = 1.0f;
+		const float range = gFrame.fogEnd - gFrame.fogStart;
+		sv[k].fog = range > 0.0f ? clamp((gFrame.fogEnd - sv[k].clip[3]) / range, 0.0f, 1.0f) : 1.0f;
 	}
+	softOgTriangle(sv[0], sv[1], sv[2]);
+}
+
+void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
+	if (!gOgActive) { ++gOgStats.skipped; return; }
 	++gOgStats.trianglesSubmitted;
 	gOgStats.verticesSubmitted += 3;
-	softOgTriangle(sv[0], sv[1], sv[2]);
+	softOgEmit(a, b, c);
+}
+
+void ogMesh(const OgVertex* verts, u32 vertexCount, const u16* indices, u32 indexCount) {
+	if (!gOgActive) { ++gOgStats.skipped; return; }
+	if (!verts || !indices) return;
+	gOgStats.verticesSubmitted += vertexCount;
+	for (u32 i = 0; i + 2 < indexCount; i += 3) {
+		const u16 i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+		if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+		++gOgStats.trianglesSubmitted;
+		softOgEmit(verts[i0], verts[i1], verts[i2]);
+	}
+}
+
+static OgVertex gDirectVerts[3072];
+static u16 gDirectIndices[3072];
+static bool gDirectActive = false;
+
+bool ogMeshBegin(u32 vertexCount, u32 indexCount, OgMeshSlice* out) {
+	if (!gOgActive || out == nullptr || vertexCount == 0 || indexCount < 3 || vertexCount > 3072 ||
+	    indexCount > 3072)
+		return false;
+	out->verts = gDirectVerts;
+	out->indices = gDirectIndices;
+	out->vertexBase = 0;
+	gDirectActive = true;
+	return true;
+}
+
+void ogMeshCommit(u32 vertexCount, u32 indexCount) {
+	if (!gDirectActive) return;
+	gDirectActive = false;
+	ogMesh(gDirectVerts, vertexCount, gDirectIndices, indexCount);
 }
 
 void ogEnd() { gOgActive = false; }

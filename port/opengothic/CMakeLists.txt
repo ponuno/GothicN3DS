@@ -116,6 +116,7 @@ add_library(g3og_port OBJECT
     src/baked_world.cpp
     src/baked_model.cpp
     src/og_runtime.cpp
+    src/og_presenter.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(g3og_port PUBLIC
@@ -133,10 +134,11 @@ target_include_directories(g3og_port PUBLIC
     "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/dmusic/src"
     "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/edd-dbg/include"
     "${CMAKE_SOURCE_DIR}/third_party/stb"
+    "${CMAKE_SOURCE_DIR}/third_party/rg_etc1"
     "${CMAKE_SOURCE_DIR}/engine"
     "${CMAKE_SOURCE_DIR}/platform/host"
     "${CMAKE_SOURCE_DIR}/core/include")
-target_link_libraries(g3og_port PUBLIC g3og g3soft)
+target_link_libraries(g3og_port PUBLIC g3og g3soft rg_etc1)
 if (WIN32)
     target_link_libraries(g3og_port PUBLIC shlwapi)
 endif ()
@@ -190,12 +192,14 @@ if (G3DS_BUILD_TESTS)
         "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/Tempest/Engine/include"
         "${CMAKE_SOURCE_DIR}/third_party/OpenGothic/lib/Tempest/Engine"
         "${CMAKE_SOURCE_DIR}/third_party/stb"
+        "${CMAKE_SOURCE_DIR}/third_party/rg_etc1"
         "${CMAKE_SOURCE_DIR}/engine"
         "${CMAKE_SOURCE_DIR}/core/include"
         "${CMAKE_SOURCE_DIR}/platform/3ds"
         "${CMAKE_SOURCE_DIR}/tests/mock3ds")
     target_compile_definitions(test_og_pica PRIVATE _USE_MATH_DEFINES)
     target_compile_options(test_og_pica PRIVATE -Wall -Wextra)
+    target_link_libraries(test_og_pica PRIVATE rg_etc1)
     if (WIN32)
         target_link_libraries(test_og_pica PRIVATE shlwapi)
     endif ()

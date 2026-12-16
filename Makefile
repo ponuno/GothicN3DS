@@ -78,7 +78,7 @@ INCLUDES += port/opengothic/src port/opengothic/compat
 # upstream submodule.
 OG_COMMON_REL := $(patsubst $(OG_DIR)/common/%,%,$(call rwildcard,$(OG_DIR)/common/,*.cpp))
 OG_CPPS += $(addprefix $(BUILD)/og_src/common/,$(OG_COMMON_REL))
-OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc,$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
+OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc $(patsubst $(TOPDIR)/%,%,$(OG_ZENKIT)/src/Vfs.cc),$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(wildcard $(OG_ZENKIT)/vendor/libsquish/*.cpp))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletDynamics/,*.cpp))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletCollision/,*.cpp))
@@ -92,7 +92,10 @@ OG_CPPS += port/opengothic/src/tempest_headless.cpp \
            port/opengothic/src/pak_vfs.cpp \
            port/opengothic/src/baked_world.cpp \
            port/opengothic/src/baked_model.cpp \
-           port/opengothic/src/og_runtime.cpp
+           port/opengothic/src/og_runtime.cpp \
+           port/opengothic/src/og_presenter.cpp \
+           port/opengothic/src/zenkit_vfs_3ds.cpp \
+           third_party/rg_etc1/rg_etc1.cpp
 
 # Pure Tempest engine files (the renderer/UI part is supplied by
 # port/opengothic/src/tempest_{headless,port_backend}.cpp).
@@ -139,11 +142,13 @@ OG_INCLUDES := \
 	-I$(OG_DIR)/lib/dmusic/vendor/TinySoundFont \
 	-I$(OG_DIR)/lib/edd-dbg/include \
 	-I$(OG_ZENKIT)/include \
+	-I$(OG_ZENKIT)/src \
 	-I$(OG_ZENKIT)/vendor/libsquish \
 	-I$(TOPDIR)/engine \
 	-I$(TOPDIR)/platform/3ds \
 	-I$(TOPDIR)/core/include \
-	-I$(TOPDIR)/third_party/stb
+	-I$(TOPDIR)/third_party/stb \
+	-I$(TOPDIR)/third_party/rg_etc1
 
 OG_CPPFLAGS := -D_USE_MATH_DEFINES -DDM_STATIC=1 -DDM_BUILD=1 -DC11THREADS_NO_TIMED_MUTEX -DMINIZ_NO_STDIO -DZKNO_REM=1 -D_ZKEXPORT=1
 OG_CXXFLAGS := $(CFLAGS) -Wextra -std=gnu++20 -fexceptions -frtti -include $(TOPDIR)/port/opengothic/compat/og_3ds_compat.h $(INT32_FLAGS) -Wno-deprecated-declarations -Wno-unused-parameter -Wno-ignored-qualifiers

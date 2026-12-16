@@ -21,6 +21,9 @@ struct PakVfsStats {
 };
 
 bool dataPakHasVfs(const char* pakPath, uint32_t* entryCount = nullptr);
+// Stable cache key derived from the pak header/table/names. Changes whenever
+// the archive is rebuilt with different entries or offsets.
+std::string dataPakFingerprint(const char* pakPath);
 bool materializeDataPakVfs(const char* pakPath, const std::string& destDir,
                            PakVfsStats* stats = nullptr, std::string* error = nullptr);
 // Translates baked ASSET_TEXTURE entries (G3TX PICA textures) into plain DDS

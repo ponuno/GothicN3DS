@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -53,6 +54,52 @@ bool dataPakHasVfs(const char* pakPath, uint32_t* entryCount) {
 	return n != 0;
 }
 
+std::string dataPakFingerprint(const char* pakPath) {
+	if (pakPath == nullptr || !*pakPath) return {};
+	FILE* f = std::fopen(pakPath, "rb");
+	if (!f) return {};
+	g3::PakHeader hdr {};
+	if (std::fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != g3::PAK_MAGIC || hdr.version != g3::PAK_VERSION) {
+		std::fclose(f);
+		return {};
+	}
+	uint64_t hash = 1469598103934665603ull;
+	auto mix = [&](const void* data, std::size_t n) {
+		const unsigned char* p = static_cast<const unsigned char*>(data);
+		for (std::size_t i = 0; i < n; ++i) {
+			hash ^= p[i];
+			hash *= 1099511628211ull;
+		}
+	};
+	auto mixRange = [&](uint32_t off, uint32_t size) -> bool {
+		if (std::fseek(f, long(off), SEEK_SET) != 0) return false;
+		std::vector<unsigned char> buf(64 * 1024);
+		while (size > 0) {
+			const uint32_t n = std::min<uint32_t>(size, uint32_t(buf.size()));
+			if (std::fread(buf.data(), 1, n, f) != n) return false;
+			mix(buf.data(), n);
+			size -= n;
+		}
+		return true;
+	};
+	mix(&hdr, sizeof(hdr));
+	const uint64_t tableBytes = uint64_t(hdr.entryCount) * sizeof(g3::PakEntry);
+	if (tableBytes > 0xFFFFFFFFull || !mixRange(hdr.tableOffset, uint32_t(tableBytes)) ||
+	    (hdr.namesSize != 0 && !mixRange(hdr.namesOffset, hdr.namesSize))) {
+		std::fclose(f);
+		return {};
+	}
+	if (std::fseek(f, 0, SEEK_END) == 0) {
+		const long sz = std::ftell(f);
+		if (sz >= 0) mix(&sz, sizeof(sz));
+	}
+	std::fclose(f);
+	char out[64];
+	std::snprintf(out, sizeof(out), "v3-%08llx%08llx", (unsigned long long)(hash >> 32),
+	              (unsigned long long)(hash & 0xFFFFFFFFull));
+	return out;
+}
+
 bool materializeDataPakVfs(const char* pakPath, const std::string& destDir,
                            PakVfsStats* stats, std::string* error) {
 	auto fail = [&](const std::string& msg) {
@@ -65,6 +112,10 @@ bool materializeDataPakVfs(const char* pakPath, const std::string& destDir,
 	fs::create_directories(destDir, ec);
 	if (ec) return fail("cannot create VFS directory: " + ec.message());
 	PakVfsStats st;
+	// The vfs/ tree carries the original Gothic .VDF archives (the largest is
+	// textures.VDF at >100 MB). Copy raw entries in small pieces instead of
+	// allocating the whole entry on the console heap.
+	std::vector<uint8_t> chunk(4 * 1024 * 1024);
 	for (uint32_t i = 0; i < pak.count(); ++i) {
 		const g3::PakEntry& e = pak.entry(i);
 		const char* name = pak.name(e);
@@ -76,11 +127,21 @@ bool materializeDataPakVfs(const char* pakPath, const std::string& destDir,
 		const fs::path dst = fs::path(destDir) / rel;
 		fs::create_directories(dst.parent_path(), ec);
 		if (ec) return fail("cannot create directory for " + std::string(sv) + ": " + ec.message());
-		std::vector<uint8_t> buf(e.size ? e.size : 1);
-		if (e.size && !pak.read(e, buf.data())) return fail("cannot read pak entry " + std::string(sv));
 		std::ofstream out(dst, std::ios::binary | std::ios::trunc);
 		if (!out) return fail("cannot create " + dst.string());
-		if (e.size) out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(e.size));
+		if (e.codec == g3::PAK_RAW && e.packedSize == e.size) {
+			for (uint64_t off = 0; off < e.size;) {
+				const uint32_t n = uint32_t(std::min<uint64_t>(chunk.size(), uint64_t(e.size) - off));
+				if (!pak.readRange(e, uint32_t(off), chunk.data(), n))
+					return fail("cannot read pak entry " + std::string(sv));
+				out.write(reinterpret_cast<const char*>(chunk.data()), std::streamsize(n));
+				off += n;
+			}
+		} else {
+			std::vector<uint8_t> buf(e.size ? e.size : 1);
+			if (e.size && !pak.read(e, buf.data())) return fail("cannot read pak entry " + std::string(sv));
+			if (e.size) out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(e.size));
+		}
 		out.close();
 		if (!out) return fail("cannot write " + dst.string());
 		++st.entries;

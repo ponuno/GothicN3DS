@@ -106,8 +106,11 @@ static const char* kSlopePath = "sdmc:/3ds/gothic3ds/slope.txt";
 // 32 MB and the rest to the ordinary heap: on a New 3DS with 124 MB that is 32 + 90 (HUD `sys`). The world's cache
 // of chunks lives in the linear heap, and `rej`/`ev` of a long walk in the market showed it too small, so it takes
 // 42 MB here (48 before fix95: the ordinary heap ran dry at 60 of 74 MB, `nj`), if the system gave enough to leave the ordinary heap at least 56 MB (else the library's split).
-static const u32 kLinearWanted = 42u << 20, kHeapLeast = 56u << 20;
+static const u32 kLinearWanted = 16u << 20, kHeapLeast = 56u << 20;
 extern "C" {
+// OpenGothic's world/loading/render call depth is far larger than the 32 KB
+// default homebrew stack. The stack is carved from the application heap.
+u32 __stacksize__ = 512 * 1024;
 extern char* fake_heap_start;
 extern char* fake_heap_end;
 extern u32 __ctru_heap, __ctru_linear_heap, __ctru_heap_size, __ctru_linear_heap_size;
@@ -459,11 +462,32 @@ static void waitForStart() {
 }
 
 #ifdef G3DS_OPENGOTHIC_RUNTIME
-// OpenGothic-driven console entry: unmodified Gothic/Resources/GameSession/
-// Renderer from g3og, with the port's PICA backend (gfx_c3d) behind the
-// Tempest adapter. data.pak supplies the materialized VFS root (packed
-// alongside the baked G3 assets) or a temporary tree is extracted to the SD.
+static void ogLog3dsMain(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static s64 gMainLogT0 = 0;
+static void ogLog3dsMain(const char* fmt, ...) {
+	FILE* f = fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
+	if (!f) return;
+	if (gMainLogT0 == 0) gMainLogT0 = osGetTime();
+	fprintf(f, "[m %lld] ", (long long)(osGetTime() - gMainLogT0));
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(f, fmt, ap);
+	va_end(ap);
+	fputc('\n', f);
+	fclose(f);
+}
+
+// OpenGothic-driven console entry: unmodified Gothic/Resources/GameSession
+// from g3og, presented by the port's OpenGothicPresenter through its PICA
+// backend (gfx_c3d) and Tempest CPU adapter. data.pak supplies the
+// materialized VFS root (packed alongside the baked G3 assets) or a temporary
+// tree is extracted to the SD.
 static int runOpenGothic3ds() {
+	if (FILE* f = fopen("sdmc:/3ds/gothic3ds/g3og.log", "w")) {
+		fputs("# gothic3ds OpenGothic runtime\n", f);
+		fclose(f);
+	}
+	ogLog3dsMain("run: begin");
 	osSetSpeedupEnable(true);
 	gfxInitDefault();
 	gfxSet3D(false);
@@ -471,25 +495,58 @@ static int runOpenGothic3ds() {
 	printf("Gothic 3DS - OpenGothic runtime\n");
 
 	g3::Audio3ds audio;
-	audio.open();
+	const bool audioOk = audio.open();
+	ogLog3dsMain("run: audio open=%d backend=%s result=0x%08X", audioOk ? 1 : 0, audio.backendName(), audio.openResult());
 	PortEngine::setAudioOut(&audio);
+
+	// The port's own graphics settings (settings.bin) drive the renderer and
+	// the pause menu. Options that select PICA shaders/targets must be applied
+	// before gfx::init(), as in the legacy entry point.
+	g3::Settings bootSettings;
+	bootSettings.load(kSettingsPath);
+	bootSettings.sanitize();
+	gfx::c3dSetClassicFrames(false);
+	gfx::c3dSetPlainShader(false);
+	gfx::c3dSetFadeShader(bootSettings.dissolve != 0);
+	gfx::c3dSetSupersampleMode(bootSettings.antialias);
+	gfx::c3dSetWide(bootSettings.wideScreen());
+	gfx::c3dSetStereo(bootSettings.stereo3D() && bootSettings.antialias == 0);
 	if (!g3::gfx::init()) {
+		ogLog3dsMain("run: gfx init failed");
 		printf("gfx init failed\n");
 		audio.close();
 		osSetSpeedupEnable(false);
 		gfxExit();
 		return 1;
 	}
+	ogLog3dsMain("run: gfx init ok");
 
 	PortEngine::OpenGothicConfig cfg;
 	cfg.pakPath = kPakPath;
 	cfg.tempParent = "sdmc:/3ds/gothic3ds";
+	cfg.settingsPath = kSettingsPath;
 	cfg.width = g3::gfx::SCREEN_W;
 	cfg.height = g3::gfx::SCREEN_H;
 	cfg.forceG1 = true;
+	// World selection for bring-up: sdmc:/3ds/gothic3ds/world.txt may name a
+	// world file (e.g. oldmine.zen, cave.zen); otherwise use oldmine.
+	static char worldName[128] = {};
+	if (FILE* wf = fopen("sdmc:/3ds/gothic3ds/world.txt", "rb")) {
+		if (fgets(worldName, sizeof(worldName), wf)) {
+			for (char* p = worldName; *p; ++p) {
+				if (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') { *p = 0; break; }
+			}
+		}
+		fclose(wf);
+	}
+	// Bring-up world: oldmine is compact enough to load on the console. The
+	// default Gothic 1 overworld (WORLD.ZEN, >100 MB after translation) comes
+	// after the renderer/input path is verified.
+	cfg.world = worldName[0] ? worldName : "oldmine.zen";
 	PortEngine::OpenGothicRuntime runtime;
 	std::string error;
 	if (!runtime.start(cfg, &error)) {
+		ogLog3dsMain("run: runtime.start failed: %s", error.c_str());
 		printf("%s\nexpected at %s\n\nPress START to exit.\n", error.c_str(), kPakPath);
 		waitForStart();
 		audio.close();
@@ -498,6 +555,8 @@ static int runOpenGothic3ds() {
 		gfxExit();
 		return 1;
 	}
+	ogLog3dsMain("run: runtime.start ok world=%s npcs=%u hero=%d root=%s", runtime.worldName().c_str(),
+	              unsigned(runtime.npcCount()), runtime.hasPlayer() ? 1 : 0, runtime.rootPath().c_str());
 	printf("world: %s npcs=%u hero=%s\n", runtime.worldName().empty() ? "(loading)" : runtime.worldName().c_str(),
 	       unsigned(runtime.npcCount()), runtime.hasPlayer() ? "yes" : "no");
 	printf("RUNNING OpenGothic (tick/render loop)\n");
@@ -509,12 +568,52 @@ static int runOpenGothic3ds() {
 		f = (f > 0 ? f - dead : f + dead) / (140.0f - dead);
 		return clamp(f, -1.0f, 1.0f);
 	};
+	hidSetRepeatParameters(24, 6);
 	uint64_t last = g3::sys::timeMs();
 	uint8_t frameId = 0;
+	uint32_t frameCount = 0;
 	while (aptMainLoop()) {
 		hidScanInput();
+		const u32 down = hidKeysDown();
 		const u32 held = hidKeysHeld();
-		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) break;
+		const u32 repeat = hidKeysDownRepeat();
+		if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) {
+			ogLog3dsMain("run: exit chord at frame %u", unsigned(frameCount));
+			break;
+		}
+
+		// START opens the port's own pause/settings menu. While it is open
+		// the world is frozen and the buttons navigate the menu (drawn by
+		// g3::Ui over the OpenGothic scene).
+		bool justOpenedMenu = false;
+		if (!runtime.menuOpen() && (down & KEY_START)) {
+			runtime.openMenu();
+			justOpenedMenu = true;
+		}
+		if (runtime.menuOpen()) {
+			PortEngine::OpenGothicMenuInput mi;
+			if (!justOpenedMenu) {
+				mi.up = (repeat & (KEY_DUP | KEY_CPAD_UP)) != 0;
+				mi.down = (repeat & (KEY_DDOWN | KEY_CPAD_DOWN)) != 0;
+				mi.left = (repeat & (KEY_DLEFT | KEY_CPAD_LEFT)) != 0;
+				mi.right = (repeat & (KEY_DRIGHT | KEY_CPAD_RIGHT)) != 0;
+				mi.confirm = (down & KEY_A) != 0;
+				mi.back = (down & KEY_B) != 0;
+				mi.close = (down & KEY_START) != 0;
+				mi.rename = (down & KEY_X) != 0;
+			}
+			if (!justOpenedMenu) {
+				const auto mr = runtime.menuInput(mi);
+				if (mr == PortEngine::OpenGothicMenuResult::Exit) break;
+			}
+			if (!runtime.render(frameId)) {
+				ogLog3dsMain("run: render returned false in menu at frame %u", unsigned(frameCount));
+				break;
+			}
+			++frameId;
+			++frameCount;
+			continue;
+		}
 
 		const uint64_t now = g3::sys::timeMs();
 		uint64_t dt = now >= last ? now - last : 0;
@@ -525,19 +624,64 @@ static int runOpenGothic3ds() {
 		hidCircleRead(&pad);
 		hidCstickRead(&cpad);
 		PortEngine::OpenGothicInput in;
-		in.lookX = axis(cpad.dx != 0 ? cpad.dx : pad.dx);
-		in.lookY = axis(cpad.dy != 0 ? cpad.dy : pad.dy);
-		if (held & KEY_DUP) in.moveY = 1.0f;
-		if (held & KEY_DDOWN) in.moveY = -1.0f;
-		if (held & KEY_DRIGHT) in.moveX = 1.0f;
-		if (held & KEY_DLEFT) in.moveX = -1.0f;
+		const float padX = axis(pad.dx), padY = axis(pad.dy);
+		const float cpadX = axis(cpad.dx), cpadY = axis(cpad.dy);
+		// C-Stick looks/turns; Circle Pad walks forward/back and turns the hero.
+		in.lookX = cpadX;
+		in.lookY = cpadY;
+		in.moveX = padX;
+		in.moveY = padY;
+		if (padY > 0.35f) in.buttons |= PortEngine::OGButton_Forward;
+		else if (padY < -0.35f) in.buttons |= PortEngine::OGButton_Back;
+		if (padX > 0.35f) in.buttons |= PortEngine::OGButton_RotateR;
+		else if (padX < -0.35f) in.buttons |= PortEngine::OGButton_RotateL;
+		if (held & KEY_A) in.buttons |= PortEngine::OGButton_Action;
+		if (held & KEY_B) in.buttons |= PortEngine::OGButton_Jump;
+		if (held & KEY_X) in.buttons |= PortEngine::OGButton_Weapon;
+		if (held & KEY_Y) in.buttons |= PortEngine::OGButton_Parade;
+		if (held & KEY_L) in.buttons |= PortEngine::OGButton_Left;
+		if (held & KEY_R) in.buttons |= PortEngine::OGButton_Right;
+		if (held & KEY_ZL) in.buttons |= PortEngine::OGButton_Walk;
+		if (held & KEY_ZR) in.buttons |= PortEngine::OGButton_Sneak;
+		if (held & KEY_DUP) in.buttons |= PortEngine::OGButton_FirstPerson;
+		if (held & KEY_DDOWN) in.buttons |= PortEngine::OGButton_LookBack;
+		if (held & KEY_DLEFT) in.buttons |= PortEngine::OGButton_ActionLeft;
+		if (held & KEY_DRIGHT) in.buttons |= PortEngine::OGButton_ActionRight;
 
+		const uint64_t tickT0 = g3::sys::timeMs();
 		runtime.tick(uint32_t(dt > 50 ? 50 : dt), in);
-		if (!runtime.render(frameId)) break;
+		const uint64_t tickT1 = g3::sys::timeMs();
+		const bool renderedOk = runtime.render(frameId);
+		const uint64_t tickT2 = g3::sys::timeMs();
+		if (!renderedOk) {
+			ogLog3dsMain("run: render returned false at frame %u", unsigned(frameCount));
+			break;
+		}
+		if (frameCount < 4 || (frameCount % 120) == 0) {
+			const auto rs = PortEngine::renderStats();
+			const auto os = g3::gfx::ogStats();
+			const auto fs = g3::gfx::frameStats();
+			const auto mm = g3::gfx::memStats();
+			char buf[512];
+			int n = snprintf(buf, sizeof(buf),
+			                 "run: frame %u dt=%llu tick=%llu render=%llu cpu=%.0f gpu=%.0f fms=%.0f cmd=%.2f lin=%u meshB=%u texB=%u "
+			                 "clusters=%llu/%llu culled=%llu tris=%llu batches=%u vsub=%u draws=%u skip=%u drop=%u",
+			                 unsigned(frameCount), (unsigned long long)dt, (unsigned long long)(tickT1 - tickT0),
+			                 (unsigned long long)(tickT2 - tickT1), double(fs.cpuMs), double(fs.gpuMs), double(fs.frameMs),
+			                 double(fs.commandBufferUse), unsigned(linearSpaceFree()), unsigned(mm.meshBytes),
+			                 unsigned(mm.textureBytes), (unsigned long long)rs.visibleClusters,
+			                 (unsigned long long)rs.visibilityClusters, (unsigned long long)rs.farCulledInstances,
+			                 (unsigned long long)rs.sceneTriangles, unsigned(os.batches), unsigned(os.verticesSubmitted),
+			                 unsigned(os.draws), unsigned(os.skipped), unsigned(fs.drawsDropped));
+			if (n > 0) ogLog3dsMain("%s", buf);
+		}
 		++frameId;
+		++frameCount;
 	}
+	ogLog3dsMain("run: loop ended frames=%u aptLoop=%d", unsigned(frameCount), aptMainLoop() ? 1 : 0);
 
 	runtime.stop();
+	ogLog3dsMain("run: stopped");
 	audio.close();
 	g3::gfx::shutdown();
 	osSetSpeedupEnable(false);

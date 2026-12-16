@@ -6,6 +6,22 @@
 #include "audio.h"
 #include "gfx.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+// The presentation bridge reads the CPU storage of Tempest buffers and
+// textures directly. They are adapter-internal resources whose only public
+// API is the opaque Tempest handle; expose the handful of fields we need in
+// this translation unit without touching upstream Tempest.
+#define private public
 #include <Tempest/AbstractGraphicsApi>
 #include <Tempest/RenderState>
 #include <Tempest/AccelerationStructure>
@@ -23,15 +39,9 @@
 #include <Tempest/StorageImage>
 #include <Tempest/Swapchain>
 #include <Tempest/Texture2d>
+#undef private
 
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <memory>
-#include <string>
-#include <vector>
+#include "rg_etc1.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
@@ -46,6 +56,10 @@ struct PortTexture final : AbstractGraphicsApi::Texture {
 	TextureFormat frm = TextureFormat::RGBA8;
 	std::vector<uint8_t> bytes;
 	g3::gfx::Texture* ogTex = nullptr;
+	bool ogTexFailed = false;
+	std::vector<uint8_t> etc;
+	uint16_t etcW = 0, etcH = 0;
+	bool etcAlpha = false;
 	~PortTexture() override {
 		if (ogTex != nullptr) g3::gfx::textureDestroy(ogTex);
 	}
@@ -74,13 +88,20 @@ struct PortCompPipeline final : AbstractGraphicsApi::CompPipeline {
 
 struct PortDescArray final : AbstractGraphicsApi::DescArray {};
 
+// InstanceStorage uploads patch buffers on a background thread while the
+// main thread records/executes CPU compute passes. Serialize access to the
+// CPU storage of adapter buffers across threads.
+std::recursive_mutex g_bufferSync;
+
 struct PortBuffer final : AbstractGraphicsApi::Buffer {
 	std::vector<uint8_t> bytes;
 	void update(const void* data, size_t off, size_t size) override {
+		std::lock_guard<std::recursive_mutex> lock(g_bufferSync);
 		if (off + size > bytes.size()) bytes.resize(off + size);
 		if (size && data) std::memcpy(bytes.data() + off, data, size);
 	}
 	void read(void* data, size_t off, size_t size) override {
+		std::lock_guard<std::recursive_mutex> lock(g_bufferSync);
 		if (!data) return;
 		if (off >= bytes.size()) { std::memset(data, 0, size); return; }
 		size_t n = std::min(size, bytes.size() - off);
@@ -90,6 +111,8 @@ struct PortBuffer final : AbstractGraphicsApi::Buffer {
 };
 
 PortEngine::RenderStats g_stats;
+float g_camPos[3] = {0, 0, 0};
+bool g_camValid = false;
 
 static uint32_t rdU32(const std::vector<uint8_t>& b, size_t off, uint32_t def = 0) {
 	if (off + 4 > b.size()) return def;
@@ -141,22 +164,22 @@ static void decodeBcColorBlock(const uint8_t* src, bool dxt1, BcColor out[16]) {
 		out[i] = {pal[idx][0], pal[idx][1], pal[idx][2], pal[idx][3]};
 	}
 }
-static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, uint32_t& ow, uint32_t& oh) {
-	ow = std::max(1u, t.w);
-	oh = std::max(1u, t.h);
-	if (t.frm == TextureFormat::DXT1 || t.frm == TextureFormat::DXT3 || t.frm == TextureFormat::DXT5) {
+static bool decodePortPixels(const uint8_t* srcBytes, size_t srcSize, uint32_t width, uint32_t height,
+                             TextureFormat frm, std::vector<uint8_t>& out, uint32_t& ow, uint32_t& oh) {
+	ow = std::max(1u, width);
+	oh = std::max(1u, height);
+	if (frm == TextureFormat::DXT1 || frm == TextureFormat::DXT3 || frm == TextureFormat::DXT5) {
 		const int bw = (int(ow) + 3) / 4, bh = (int(oh) + 3) / 4;
-		const int blockBytes = t.frm == TextureFormat::DXT1 ? 8 : 16;
-		if (t.bytes.size() < size_t(bw) * size_t(bh) * size_t(blockBytes)) return false;
+		const int blockBytes = frm == TextureFormat::DXT1 ? 8 : 16;
+		if (srcBytes == nullptr || srcSize < size_t(bw) * size_t(bh) * size_t(blockBytes)) return false;
 		out.assign(size_t(ow) * oh * 4, 0);
 		for (int by = 0; by < bh; ++by) {
 			for (int bx = 0; bx < bw; ++bx) {
-				const uint8_t* src = t.bytes.data() + (size_t(by) * bw + bx) * blockBytes;
+				const uint8_t* src = srcBytes + (size_t(by) * bw + bx) * blockBytes;
 				uint8_t alpha[16];
-				if (t.frm == TextureFormat::DXT1) {
+				if (frm == TextureFormat::DXT1) {
 					for (int i = 0; i < 16; ++i) alpha[i] = 255;
-				} else if (t.frm == TextureFormat::DXT3) {
-					const uint64_t a = 0; (void)a;
+				} else if (frm == TextureFormat::DXT3) {
 					for (int i = 0; i < 16; ++i) {
 						const uint8_t nib = (src[i / 2] >> ((i & 1) * 4)) & 15;
 						alpha[i] = uint8_t(nib * 17);
@@ -176,7 +199,7 @@ static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, u
 					for (int i = 0; i < 16; ++i) alpha[i] = ap[(abits >> (3 * i)) & 7u];
 				}
 				BcColor col[16];
-				decodeBcColorBlock(src + (t.frm == TextureFormat::DXT1 ? 0 : 8), t.frm == TextureFormat::DXT1, col);
+				decodeBcColorBlock(src + (frm == TextureFormat::DXT1 ? 0 : 8), frm == TextureFormat::DXT1, col);
 				for (int py = 0; py < 4; ++py) {
 					const int y = by * 4 + py;
 					if (y >= int(oh)) continue;
@@ -186,34 +209,34 @@ static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, u
 						uint8_t* d = out.data() + (size_t(y) * ow + x) * 4;
 						const BcColor& c = col[py * 4 + px];
 						d[0] = c.r; d[1] = c.g; d[2] = c.b;
-						d[3] = t.frm == TextureFormat::DXT1 ? c.a : alpha[py * 4 + px];
+						d[3] = frm == TextureFormat::DXT1 ? c.a : alpha[py * 4 + px];
 					}
 				}
 			}
 		}
 		return true;
 	}
-	if (t.frm == TextureFormat::RGBA8) {
-		if (t.bytes.size() < size_t(ow) * oh * 4) return false;
-		out.assign(t.bytes.begin(), t.bytes.begin() + size_t(ow) * oh * 4);
+	if (frm == TextureFormat::RGBA8) {
+		if (srcBytes == nullptr || srcSize < size_t(ow) * oh * 4) return false;
+		out.assign(srcBytes, srcBytes + size_t(ow) * oh * 4);
 		return true;
 	}
-	if (t.frm == TextureFormat::RGB8) {
-		if (t.bytes.size() < size_t(ow) * oh * 3) return false;
+	if (frm == TextureFormat::RGB8) {
+		if (srcBytes == nullptr || srcSize < size_t(ow) * oh * 3) return false;
 		out.resize(size_t(ow) * oh * 4);
 		for (size_t i = 0; i < size_t(ow) * oh; ++i) {
-			out[i * 4 + 0] = t.bytes[i * 3 + 0];
-			out[i * 4 + 1] = t.bytes[i * 3 + 1];
-			out[i * 4 + 2] = t.bytes[i * 3 + 2];
+			out[i * 4 + 0] = srcBytes[i * 3 + 0];
+			out[i * 4 + 1] = srcBytes[i * 3 + 1];
+			out[i * 4 + 2] = srcBytes[i * 3 + 2];
 			out[i * 4 + 3] = 255;
 		}
 		return true;
 	}
-	if (t.frm == TextureFormat::R8) {
-		if (t.bytes.size() < size_t(ow) * oh) return false;
+	if (frm == TextureFormat::R8) {
+		if (srcBytes == nullptr || srcSize < size_t(ow) * oh) return false;
 		out.resize(size_t(ow) * oh * 4);
 		for (size_t i = 0; i < size_t(ow) * oh; ++i) {
-			out[i * 4 + 0] = out[i * 4 + 1] = out[i * 4 + 2] = t.bytes[i];
+			out[i * 4 + 0] = out[i * 4 + 1] = out[i * 4 + 2] = srcBytes[i];
 			out[i * 4 + 3] = 255;
 		}
 		return true;
@@ -221,9 +244,176 @@ static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, u
 	return false;
 }
 
+static bool decodePortTexture(const PortTexture& t, std::vector<uint8_t>& out, uint32_t& ow, uint32_t& oh) {
+	return decodePortPixels(t.bytes.data(), t.bytes.size(), t.w, t.h, t.frm, out, ow, oh);
+}
+
+static void encodeEtc1Texture(PortTexture& t, const uint8_t* rgba, uint32_t w, uint32_t h) {
+	const auto nextPot = [](uint32_t v) {
+		uint32_t r = 8;
+		while (r < v && r < 1024) r <<= 1;
+		return r;
+	};
+	const uint32_t tw = nextPot(w);
+	const uint32_t th = nextPot(h);
+	std::vector<uint8_t> resampled;
+	const uint8_t* px = rgba;
+	uint32_t sw = w, sh = h;
+	if (w != tw || h != th) {
+		resampled.resize(size_t(tw) * th * 4);
+		for (uint32_t y = 0; y < th; ++y) {
+			const uint32_t sy = uint32_t(y) * h / th;
+			for (uint32_t x = 0; x < tw; ++x) {
+				const uint32_t sx = uint32_t(x) * w / tw;
+				std::memcpy(&resampled[(size_t(y) * tw + x) * 4], &rgba[(size_t(sy) * w + sx) * 4], 4);
+			}
+		}
+		px = resampled.data();
+		sw = tw;
+		sh = th;
+	}
+	size_t transparent = 0;
+	for (size_t i = 3; i < size_t(sw) * sh * 4; i += 4)
+		if (px[i] < 250) ++transparent;
+	const bool alpha = transparent * 500 > size_t(sw) * sh;
+
+	static std::once_flag once;
+	std::call_once(once, [] { rg_etc1::pack_etc1_block_init(); });
+	rg_etc1::etc1_pack_params params;
+	params.m_quality = rg_etc1::cLowQuality;
+	params.m_dithering = false;
+
+	const size_t blockBytes = alpha ? 16 : 8;
+	const uint32_t cols = sw / 8, rows = sh / 8;
+	t.etcW = uint16_t(sw);
+	t.etcH = uint16_t(sh);
+	t.etcAlpha = alpha;
+	t.etc.resize(size_t(cols) * rows * 4 * blockBytes);
+	uint8_t* o = t.etc.data();
+	for (uint32_t ty = 0; ty < rows; ++ty) {
+		for (uint32_t tx = 0; tx < cols; ++tx) {
+			for (uint32_t sub = 0; sub < 4; ++sub) {
+				const uint32_t bx = tx * 8 + (sub & 1) * 4;
+				const uint32_t by = ty * 8 + (sub >> 1) * 4; // stored bottom-up
+				uint32_t block[16];
+				uint8_t alpha4[16];
+				for (uint32_t y = 0; y < 4; ++y) {
+					const uint32_t srcY = sh - 1 - (by + y);
+					for (uint32_t x = 0; x < 4; ++x) {
+						const uint8_t* p = &px[(size_t(srcY) * sw + bx + x) * 4];
+						uint8_t q[4] = {p[0], p[1], p[2], 255};
+						std::memcpy(&block[y * 4 + x], q, 4);
+						alpha4[x * 4 + y] = uint8_t((p[3] * 15 + 127) / 255);
+					}
+				}
+				if (alpha) {
+					for (int i = 0; i < 8; ++i) *o++ = uint8_t(alpha4[i * 2] | (alpha4[i * 2 + 1] << 4));
+				}
+				uint8_t etc[8];
+				rg_etc1::pack_etc1_block(etc, block, params);
+				for (int i = 7; i >= 0; --i) *o++ = etc[i];
+			}
+		}
+	}
+}
+
+// ---- Persistent ETC1 cache ------------------------------------------------
+// Encoding is dominated by rg_etc1 per 4x4 block and is far too slow on the
+// console CPU (seconds per 512x512 texture). The host harness fills the same
+// cache directory with identical keys; the console only encodes misses.
+static std::string g_texCacheDir;
+
+static void pixmapKey(const Pixmap& pm, uint32_t out[4]) {
+	uint32_t h1 = 2166136261u, h2 = 0x9e3779b9u;
+	auto mixWord = [&](uint32_t v) {
+		h1 = (h1 ^ v) * 16777619u;
+		h2 ^= v + 0x7f4a7c15u + (h2 << 6) + (h2 >> 2);
+		h2 = (h2 << 13) | (h2 >> 19);
+	};
+	const uint32_t w = pm.w(), h = pm.h();
+	mixWord(w); mixWord(h); mixWord(uint32_t(pm.format())); mixWord(uint32_t(pm.dataSize()));
+	const uint8_t* p = static_cast<const uint8_t*>(pm.data());
+	const size_t n = pm.dataSize();
+	if (p != nullptr) {
+		size_t i = 0;
+		for (; i + 4 <= n; i += 4) {
+			uint32_t v = uint32_t(p[i]) | (uint32_t(p[i + 1]) << 8) | (uint32_t(p[i + 2]) << 16) | (uint32_t(p[i + 3]) << 24);
+			mixWord(v);
+		}
+		for (; i < n; ++i) mixWord(p[i]);
+	}
+	out[0] = w; out[1] = h; out[2] = h1; out[3] = h2;
+}
+
+static std::string etcCachePath(const uint32_t key[4]) {
+	char name[64];
+	std::snprintf(name, sizeof(name), "etc_%08x_%08x_%08x_%08x.etc1", key[0], key[1], key[2], key[3]);
+	return g_texCacheDir + "/" + name;
+}
+
+static bool loadEtcCache(const uint32_t key[4], PortTexture& t) {
+	if (g_texCacheDir.empty()) return false;
+	FILE* f = std::fopen(etcCachePath(key).c_str(), "rb");
+	if (f == nullptr) return false;
+	uint8_t hdr[16] = {};
+	bool ok = std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr) && std::memcmp(hdr, "G3E1", 4) == 0;
+	if (ok) {
+		const uint16_t w = uint16_t(hdr[4] | (hdr[5] << 8));
+		const uint16_t h = uint16_t(hdr[6] | (hdr[7] << 8));
+		const uint8_t alpha = hdr[8];
+		uint32_t size = 0;
+		std::memcpy(&size, hdr + 12, 4);
+		const size_t want = size_t(w / 4) * size_t(h / 4) * (alpha ? 16 : 8);
+		if (w >= 8 && h >= 8 && (w & 7u) == 0 && (h & 7u) == 0 && w <= 1024 && h <= 1024 && size == want) {
+			t.etcW = w; t.etcH = h; t.etcAlpha = alpha != 0;
+			t.etc.resize(size);
+			ok = size == 0 || std::fread(t.etc.data(), 1, size, f) == size;
+		} else {
+			ok = false;
+		}
+	}
+	std::fclose(f);
+	if (!ok) { t.etc.clear(); t.etcW = t.etcH = 0; t.etcAlpha = false; }
+	return ok;
+}
+
+static void saveEtcCache(const uint32_t key[4], const PortTexture& t) {
+	if (g_texCacheDir.empty() || t.etc.empty()) return;
+	std::error_code ec;
+	std::filesystem::create_directories(g_texCacheDir, ec);
+	FILE* f = std::fopen(etcCachePath(key).c_str(), "wb");
+	if (f == nullptr) return;
+	uint8_t hdr[16] = {'G', '3', 'E', '1', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+	hdr[4] = uint8_t(t.etcW & 0xff); hdr[5] = uint8_t(t.etcW >> 8);
+	hdr[6] = uint8_t(t.etcH & 0xff); hdr[7] = uint8_t(t.etcH >> 8);
+	hdr[8] = t.etcAlpha ? 1 : 0;
+	const uint32_t size = uint32_t(t.etc.size());
+	std::memcpy(hdr + 12, &size, 4);
+	std::fwrite(hdr, 1, sizeof(hdr), f);
+	std::fwrite(t.etc.data(), 1, t.etc.size(), f);
+	std::fclose(f);
+}
+
+static bool etcCacheExists(const uint32_t key[4]) {
+	if (g_texCacheDir.empty()) return false;
+	FILE* f = std::fopen(etcCachePath(key).c_str(), "rb");
+	if (!f) return false;
+	std::fclose(f);
+	return true;
+}
+
 static g3::gfx::Texture* portOgTexture(PortTexture* t) {
 	if (t == nullptr) return nullptr;
 	if (t->ogTex != nullptr) return t->ogTex;
+	if (t->ogTexFailed) return nullptr;
+#ifdef __3DS__
+	if (!t->etc.empty()) {
+		t->ogTex = g3::gfx::ogTextureCreateETC1(t->etcW, t->etcH, t->etc.data(), t->etcAlpha);
+		if (t->ogTex == nullptr) t->ogTexFailed = true;
+		return t->ogTex;
+	}
+	return nullptr;
+#else
 	std::vector<uint8_t> rgba;
 	uint32_t w = 0, h = 0;
 	if (!decodePortTexture(*t, rgba, w, h)) {
@@ -232,6 +422,7 @@ static g3::gfx::Texture* portOgTexture(PortTexture* t) {
 	}
 	t->ogTex = g3::gfx::ogTextureCreateRGBA(uint16_t(w), uint16_t(h), rgba.data());
 	return t->ogTex;
+#endif
 }
 
 struct SceneUbo {
@@ -336,6 +527,7 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 			const bool isDepth = fbo.desc[i].zbuffer != nullptr;
 			if (isDepth) depthTarget = tex;
 			else if (tex != nullptr) colors.push_back(tex);
+#ifndef __3DS__
 			if (fbo.desc[i].load == Tempest::AccessOp::Clear && tex != nullptr) {
 				const Vec4 c = fbo.desc[i].clear;
 				const uint8_t rgba[4] = {
@@ -363,6 +555,7 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 							tex->bytes[px * bpp + ch] = rgba[ch < 4 ? ch : 3];
 				}
 			}
+#endif
 		}
 		colorTargets = std::move(colors);
 		if (colorTargets.size() == 2 && colorTargets[0] != nullptr && colorTargets[1] != nullptr &&
@@ -466,7 +659,18 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 
 		g3::gfx::Texture* ogTex = portOgTexture(bindTex[6]);
 		g3::gfx::ogSetTexture(ogTex, alphaTest);
+#ifndef __3DS__
+		static int gDbgPipeCount = 0;
+		if (gDbgPipeCount < 24) {
+			++gDbgPipeCount;
+			std::fprintf(stderr, "ogdraw#%d vs=%s fs=%s inst=%u isLnd=%d isAni=%d tex=%p\n", gDbgPipeCount,
+			             pipe.vsName.c_str(), pipe.fsName.c_str(), instanceCount, isLnd ? 1 : 0, isAni ? 1 : 0,
+			             (void*)ogTex);
+		}
+#endif
 
+		constexpr float kFarCullDist = 5000.0f;
+		const float farCull2 = kFarCullDist * kFarCullDist;
 		for (uint32_t ii = 0; ii < instanceCount; ++ii) {
 			const size_t po = size_t(payloadBase + ii) * 16;
 			if (po + 16 > payload->bytes.size()) break;
@@ -482,6 +686,15 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 				obj.fatness = rdF32(instBuf->bytes, io + 48);
 				obj.animPtr = rdU32(instBuf->bytes, io + 52);
 				obj.valid = true;
+				if (g_camValid) {
+					const float dx = obj.m[9] - g_camPos[0];
+					const float dy = obj.m[10] - g_camPos[1];
+					const float dz = obj.m[11] - g_camPos[2];
+					if (dx * dx + dy * dy + dz * dz > farCull2) {
+						++g_stats.farCulledInstances;
+						continue;
+					}
+				}
 			}
 			const size_t iboBase = size_t(meshletId) * 64 * 4;
 			if (iboBase + 64 * 4 > iboBuf->bytes.size()) continue;
@@ -492,7 +705,6 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 				if (primCount == 0) continue;
 				if (primCount > 64) primCount = 64;
 			}
-			uint32_t idx3[3];
 			auto fetchVertex = [&](uint32_t vi, float pos[3], float norm[3], float uv[2]) -> bool {
 				const size_t base = (size_t(meshletId) * 64 + vi) * 9 * 4;
 				if (base + 9 * 4 > vboBuf->bytes.size()) return false;
@@ -569,32 +781,49 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 				outPos[2] = sum[2] + outNorm[2] * obj.fatness;
 				return true;
 			};
+			// Decode each meshlet vertex once; meshlet indices address 64 slots.
+			uint8_t vmap[64];
+			std::memset(vmap, 0xff, sizeof(vmap));
+			g3::gfx::OgVertex localV[64];
+			uint16_t localI[192];
+			uint32_t localVCount = 0, localICount = 0;
 			for (uint32_t p = 0; p < primCount; ++p) {
 				const uint32_t w = rdU32(iboBuf->bytes, iboBase + size_t(p) * 4);
-				idx3[0] = w & 0xffu;
-				idx3[1] = (w >> 8) & 0xffu;
-				idx3[2] = (w >> 16) & 0xffu;
-				g3::gfx::OgVertex svOut[3];
-				bool ok[3] = {false, false, false};
+				const uint32_t idx3[3] = {w & 0xffu, (w >> 8) & 0xffu, (w >> 16) & 0xffu};
+				uint16_t triMap[3] = {};
+				bool ok = true;
 				for (int k = 0; k < 3; ++k) {
-					float wp[3], wn[3], uv[2];
-					if (!worldVertex(idx3[k], wp, wn, uv)) continue;
-					ok[k] = true;
-					svOut[k].pos[0] = wp[0]; svOut[k].pos[1] = wp[1]; svOut[k].pos[2] = wp[2];
-					const float ndl = std::max(0.0f, wn[0] * scene.sunDir[0] + wn[1] * scene.sunDir[1] + wn[2] * scene.sunDir[2]);
-					const float hemi = 0.75f + 0.25f * wn[1];
-					for (int ch = 0; ch < 3; ++ch) {
-						float l = scene.ambCol[ch] * hemi + scene.sunCol[ch] * (0.85f * ndl);
-						l = std::clamp(l, 0.0f, 1.0f);
-						(&svOut[k].r)[ch] = l;
+					const uint32_t vi = idx3[k];
+					if (vi >= 64) { ok = false; break; }
+					if (vmap[vi] == 0xff) {
+						float wp[3], wn[3], uv[2];
+						if (!worldVertex(vi, wp, wn, uv) || localVCount >= 64) { ok = false; break; }
+						g3::gfx::OgVertex& sv = localV[localVCount];
+						sv.pos[0] = wp[0]; sv.pos[1] = wp[1]; sv.pos[2] = wp[2];
+						const float ndl = std::max(0.0f, wn[0] * scene.sunDir[0] + wn[1] * scene.sunDir[1] + wn[2] * scene.sunDir[2]);
+						const float hemi = 0.75f + 0.25f * wn[1];
+						for (int ch = 0; ch < 3; ++ch) {
+							float l = scene.ambCol[ch] * hemi + scene.sunCol[ch] * (0.85f * ndl);
+							(&sv.r)[ch] = std::clamp(l, 0.0f, 1.0f);
+						}
+						sv.a = 1.0f;
+						sv.u = uv[0];
+						sv.v = uv[1];
+						vmap[vi] = uint8_t(localVCount);
+						triMap[k] = uint16_t(localVCount);
+						++localVCount;
+					} else {
+						triMap[k] = vmap[vi];
 					}
-					svOut[k].a = 1.0f;
-					svOut[k].u = uv[0];
-					svOut[k].v = uv[1];
 				}
-				if (!ok[0] || !ok[1] || !ok[2]) continue;
-				g3::gfx::ogTriangle(svOut[0], svOut[1], svOut[2]);
-				++g_stats.sceneTriangles;
+				if (!ok) continue;
+				localI[localICount++] = triMap[0];
+				localI[localICount++] = triMap[1];
+				localI[localICount++] = triMap[2];
+			}
+			if (localICount > 0) {
+				g3::gfx::ogMesh(localV, localVCount, localI, localICount);
+				g_stats.sceneTriangles += localICount / 3;
 			}
 			++g_stats.sceneInstances;
 		}
@@ -627,6 +856,7 @@ struct PortCommandBuffer final : AbstractGraphicsApi::CommandBuffer {
 
 	void runCompute(size_t gx, size_t gy, size_t gz) {
 		if (curComp == nullptr) return;
+		std::lock_guard<std::recursive_mutex> lock(g_bufferSync);
 		const std::string& n = curComp->name;
 		if (n == "copy.comp.sprv") {
 			auto* dst = bindBuf[0];
@@ -914,9 +1144,41 @@ Texture2d Device::texture(const Pixmap& pm, const bool) {
 	auto* t = new PortTexture();
 	t->w = std::max(1u, pm.w()); t->h = std::max(1u, pm.h()); t->d = 1; t->mips = 1;
 	t->frm = pm.format() == TextureFormat::Undefined ? TextureFormat::RGBA8 : pm.format();
+#ifdef __3DS__
+	uint32_t key[4] = {};
+	pixmapKey(pm, key);
+	const bool cached = pm.data() && pm.dataSize() && loadEtcCache(key, *t);
+	if (!cached) {
+		std::vector<uint8_t> rgba;
+		uint32_t dw = 0, dh = 0;
+		bool ok = pm.data() && pm.dataSize() &&
+		          decodePortPixels(static_cast<const uint8_t*>(pm.data()), pm.dataSize(), t->w, t->h, t->frm, rgba, dw, dh);
+		if (ok) {
+			encodeEtc1Texture(*t, rgba.data(), dw, dh);
+		} else {
+			const uint8_t white[4] = {255, 255, 255, 255};
+			encodeEtc1Texture(*t, white, 1, 1);
+		}
+		if (pm.data() && pm.dataSize()) saveEtcCache(key, *t);
+	}
+#else
 	const size_t want = bytesFor(t->frm, t->w, t->h, 1, 1);
 	t->bytes.assign(want, 0);
 	if (pm.data() && pm.dataSize()) std::memcpy(t->bytes.data(), pm.data(), std::min(want, pm.dataSize()));
+	if (!g_texCacheDir.empty() && pm.data() && pm.dataSize()) {
+		uint32_t key[4] = {};
+		pixmapKey(pm, key);
+		if (!etcCacheExists(key)) {
+			std::vector<uint8_t> rgba;
+			uint32_t dw = 0, dh = 0;
+			if (decodePortPixels(static_cast<const uint8_t*>(pm.data()), pm.dataSize(), t->w, t->h, t->frm, rgba, dw, dh)) {
+				PortTexture tmp;
+				encodeEtc1Texture(tmp, rgba.data(), dw, dh);
+				saveEtcCache(key, tmp);
+			}
+		}
+	}
+#endif
 	AbstractGraphicsApi::PTexture p(t);
 	return Texture2d(std::move(p), t->w, t->h, 1, t->frm);
 }
@@ -925,7 +1187,9 @@ Attachment Device::attachment(TextureFormat frm, const uint32_t w, const uint32_
 	auto* t = new PortTexture();
 	t->w = std::max(1u, w); t->h = std::max(1u, h); t->d = 1; t->mips = 1;
 	t->frm = frm == TextureFormat::Undefined ? TextureFormat::RGBA8 : frm;
+#ifndef __3DS__
 	t->bytes.assign(bytesFor(t->frm, t->w, t->h, 1, 1), 0);
+#endif
 	AbstractGraphicsApi::PTexture p(t);
 	Texture2d tx(std::move(p), t->w, t->h, 1, t->frm);
 	return Attachment(std::move(tx));
@@ -937,7 +1201,10 @@ Attachment Device::attachment(TextureFormat frm, const Size sz, const bool mips)
 ZBuffer Device::zbuffer(TextureFormat frm, const uint32_t w, const uint32_t h) {
 	auto* t = new PortTexture();
 	t->w = std::max(1u, w); t->h = std::max(1u, h); t->d = 1; t->mips = 1;
-	t->frm = frm; t->bytes.assign(size_t(t->w) * t->h * 4, 0);
+	t->frm = frm;
+#ifndef __3DS__
+	t->bytes.assign(size_t(t->w) * t->h * 4, 0);
+#endif
 	AbstractGraphicsApi::PTexture p(t);
 	Texture2d tx(std::move(p), t->w, t->h, 1, frm);
 	return ZBuffer(std::move(tx), false);
@@ -949,7 +1216,10 @@ ZBuffer Device::zbuffer(TextureFormat frm, const Size sz) {
 StorageImage Device::image2d(TextureFormat frm, const uint32_t w, const uint32_t h, const bool) {
 	auto* t = new PortTexture();
 	t->w = std::max(1u, w); t->h = std::max(1u, h); t->d = 1; t->mips = 1;
-	t->frm = frm; t->bytes.assign(bytesFor(frm, t->w, t->h, 1, 1), 0);
+	t->frm = frm;
+#ifndef __3DS__
+	t->bytes.assign(bytesFor(frm, t->w, t->h, 1, 1), 0);
+#endif
 	AbstractGraphicsApi::PTexture p(t);
 	Texture2d tx(std::move(p), t->w, t->h, 1, frm);
 	return StorageImage(std::move(tx));
@@ -960,7 +1230,10 @@ StorageImage Device::image2d(TextureFormat frm, const Size sz, const bool mips) 
 StorageImage Device::image3d(TextureFormat frm, const uint32_t w, const uint32_t h, const uint32_t d, const bool) {
 	auto* t = new PortTexture();
 	t->w = std::max(1u, w); t->h = std::max(1u, h); t->d = std::max(1u, d); t->mips = 1;
-	t->frm = frm; t->bytes.assign(bytesFor(frm, t->w, t->h, t->d, 1), 0);
+	t->frm = frm;
+#ifndef __3DS__
+	t->bytes.assign(bytesFor(frm, t->w, t->h, t->d, 1), 0);
+#endif
 	AbstractGraphicsApi::PTexture p(t);
 	Texture2d tx(std::move(p), t->w, t->h, t->d, frm);
 	return StorageImage(std::move(tx));
@@ -1141,6 +1414,10 @@ struct SoundEffect::Impl {
 	void* block = nullptr;
 	g3::AudioOut* out = nullptr;
 	uint64_t durationMs = 0;
+	// SoundDevice::load(unique_ptr<SoundProducer>) transfers ownership; the
+	// music provider in OpenGothic keeps a raw pointer to this producer, so it
+	// must stay alive for as long as the SoundEffect does.
+	std::unique_ptr<SoundProducer> producer;
 };
 
 SoundEffect::SoundEffect() : impl(new Impl()) {}
@@ -1155,6 +1432,10 @@ SoundEffect::SoundEffect(SoundDevice&, const Sound& src) : impl(new Impl()) {
 		uint64_t frames = impl->pcm.size() / (size_t(impl->channels) * 2u);
 		impl->durationMs = frames * 1000u / impl->frequency;
 	}
+}
+SoundEffect::SoundEffect(SoundDevice&, std::unique_ptr<SoundProducer>&& src) : impl(new Impl()) {
+	impl->producer = std::move(src);
+	impl->finished = true;
 }
 SoundEffect::SoundEffect(SoundEffect&& s) = default;
 SoundEffect::~SoundEffect() {
@@ -1221,7 +1502,7 @@ SoundEffect SoundDevice::load(IDevice& input) {
 	return load(snd);
 }
 SoundEffect SoundDevice::load(const Sound& snd) { return SoundEffect(*this, snd); }
-SoundEffect SoundDevice::load(std::unique_ptr<SoundProducer>&&) { return SoundEffect(); }
+SoundEffect SoundDevice::load(std::unique_ptr<SoundProducer>&& p) { return SoundEffect(*this, std::move(p)); }
 void SoundDevice::process() {}
 void SoundDevice::suspend() {}
 void SoundDevice::setListenerPosition(const Vec3&) {}
@@ -1236,4 +1517,25 @@ namespace PortEngine {
 void setAudioOut(g3::AudioOut* out) { Tempest::g_audioOut = out; }
 g3::AudioOut* audioOut() { return Tempest::g_audioOut; }
 RenderStats renderStats() { return Tempest::g_stats; }
+void setRenderStats(const RenderStats& stats) { Tempest::g_stats = stats; }
+const uint8_t* tempestBufferData(const Tempest::StorageBuffer& buf, size_t* size) {
+	if (size) *size = 0;
+	auto* pb = dynamic_cast<Tempest::PortBuffer*>(buf.impl.impl.handler);
+	if (pb == nullptr) return nullptr;
+	if (size) *size = pb->bytes.size();
+	return pb->bytes.data();
+}
+g3::gfx::Texture* tempestTextureGfx(const Tempest::Texture2d* tex) {
+	if (tex == nullptr || tex->impl.handler == nullptr) return nullptr;
+	auto* pt = dynamic_cast<Tempest::PortTexture*>(tex->impl.handler);
+	if (pt == nullptr) return nullptr;
+	return Tempest::portOgTexture(pt);
+}
+void setTextureCacheDir(const std::string& dir) { Tempest::g_texCacheDir = dir; }
+void setSceneCamera(float x, float y, float z) {
+	Tempest::g_camPos[0] = x;
+	Tempest::g_camPos[1] = y;
+	Tempest::g_camPos[2] = z;
+	Tempest::g_camValid = true;
+}
 } // namespace PortEngine

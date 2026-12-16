@@ -91,11 +91,13 @@ void picaHook(const mock3ds::DrawCall& call, void* user) {
 		++h.vertices;
 		const unsigned k = i; // our test appends 3 vertices and indices 0,1,2 in order
 		const float px = gWorld[k][0], py = gWorld[k][1], pz = gWorld[k][2];
-		double want[4] = {};
-		for (int r = 0; r < 4; ++r) {
-			want[r] = double(gMat[r][0]) * px + double(gMat[r][1]) * py + double(gMat[r][2]) * pz + double(gMat[r][3]);
-			if (r == 1) want[r] = -want[r];
-		}
+		// ogBegin converts the Vulkan-style view-projection to the PICA
+		// tilted-screen layout:
+		//   row0 = -row1, row1 = -row0, row2 = row2 - row3, row3 = row3.
+		double src[4];
+		for (int r = 0; r < 4; ++r)
+			src[r] = double(gMat[r][0]) * px + double(gMat[r][1]) * py + double(gMat[r][2]) * pz + double(gMat[r][3]);
+		double want[4] = {-src[1], -src[0], src[2] - src[3], src[3]};
 		for (int r = 0; r < 4; ++r)
 			h.worstClip = std::max(h.worstClip, std::fabs(double(v.position[r]) - want[r]));
 		if (std::fabs(v.position[0] - want[0]) > 0.02 || std::fabs(v.position[1] - want[1]) > 0.02 ||

@@ -98,11 +98,16 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 		args.push_back("-g");
 		args.push_back(defaultG);
 	}
+	const char* settingsPath = nullptr;
+	bool openMenu = false;
 	for (int i = 1; i < argc; ++i) {
 		const char* a = argv[i];
-		if (std::strcmp(a, "--pak") == 0 || std::strcmp(a, "--world") == 0 || std::strcmp(a, "--frames") == 0 ||
-		    std::strcmp(a, "--out") == 0 || std::strcmp(a, "--og-pak") == 0 || std::strcmp(a, "--vfs-pak") == 0) {
-			++i; // skip port option and its value
+		if (std::strcmp(a, "--settings") == 0 && i + 1 < argc) {
+			settingsPath = argv[++i];
+			continue;
+		}
+		if (std::strcmp(a, "--menu") == 0) {
+			openMenu = true;
 			continue;
 		}
 		args.push_back(a);
@@ -110,9 +115,14 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 
 	g3::HostAudio audio;
 	PortEngine::setAudioOut(&audio);
+	if (!g3::gfx::init()) {
+		std::fprintf(stderr, "error: gfx init failed\n");
+		return 1;
+	}
 
 	PortEngine::OpenGothicConfig cfg;
 	cfg.world = world.empty() ? nullptr : world.c_str();
+	cfg.settingsPath = settingsPath;
 	cfg.width = 400;
 	cfg.height = 240;
 	cfg.argc = int(args.size());
@@ -122,12 +132,12 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	std::string err;
 	if (!runtime.start(cfg, &err)) {
 		std::fprintf(stderr, "error: %s\n", err.c_str());
+		g3::gfx::shutdown();
 		return 1;
 	}
 	if (vfsSource != nullptr && *vfsSource)
 		std::printf("data.pak=%s vfs=yes\n", vfsSource);
 	std::printf("shaders=real options=%d\n", int(Shaders::options().doShadows));
-	Tempest::Device& device = runtime.device();
 
 	auto* session = runtime.session();
 	auto* w = runtime.world();
@@ -136,54 +146,122 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	            w ? w->npcCount() : 0u, pl ? "yes" : "no");
 
 	// Optional multi-frame host smoke test (the 3DS main drives the same
-	// tick/render loop continuously). A single frame keeps the old static
-	// harness output bit-for-bit.
+	// tick/render loop continuously).
 	int frames = 1;
 	for (int i = 1; i + 1 < argc; ++i)
 		if (std::strcmp(argv[i], "--frames") == 0) frames = std::atoi(argv[i + 1]);
 	for (int i = 1; i < frames; ++i) runtime.tick(33, PortEngine::OpenGothicInput {});
+	if (openMenu) runtime.openMenu();
+	const auto& cfgSettings = runtime.settings();
+	std::printf("settings=%s draw=%um objects=%u npc=%u antialias=%u stereo=%u wide=%u menu=%s\n",
+	            settingsPath ? settingsPath : "(defaults)", unsigned(cfgSettings.drawMetres), unsigned(cfgSettings.objects),
+	            unsigned(cfgSettings.npcDistance), unsigned(cfgSettings.antialias), unsigned(cfgSettings.stereo),
+	            unsigned(cfgSettings.wideScreen() ? 1 : 0), openMenu ? "open" : "closed");
 
 	if (outPath && *outPath && session != nullptr && session->view() != nullptr) {
 		if (!runtime.render(0)) {
-			std::fprintf(stderr, "error: OpenGothic renderer produced no frame\n");
+			std::fprintf(stderr, "error: port renderer produced no frame\n");
+			runtime.stop();
+			g3::gfx::shutdown();
 			return 3;
 		}
-		Tempest::Pixmap frame = device.readPixels(*runtime.target());
+		const g3::u8* fb = g3::gfx::softFramebuffer();
+		Tempest::Pixmap frame(g3::gfx::SCREEN_W, g3::gfx::SCREEN_H, Tempest::TextureFormat::RGBA8);
+		const size_t bytes = size_t(g3::gfx::SCREEN_W) * g3::gfx::SCREEN_H * 4;
+		std::memcpy(frame.data(), fb, bytes);
 		unsigned nonBlack = 0, distinctBuckets = 0;
 		unsigned buckets[256] = {};
-		if (const auto* px = static_cast<const uint8_t*>(frame.data())) {
-			for (size_t i = 0; i + 3 < frame.dataSize(); i += 4) {
-				if (px[i] || px[i + 1] || px[i + 2]) ++nonBlack;
-				const unsigned rgb = (unsigned(px[i]) << 16) | (unsigned(px[i + 1]) << 8) | px[i + 2];
-				const unsigned h = (rgb * 2654435761u) & 255u;
-				if (buckets[h] == 0) ++distinctBuckets;
-				if (buckets[h] < 256) ++buckets[h];
-			}
+		for (size_t i = 0; i + 3 < bytes; i += 4) {
+			if (fb[i] || fb[i + 1] || fb[i + 2]) ++nonBlack;
+			const unsigned rgb = (unsigned(fb[i]) << 16) | (unsigned(fb[i + 1]) << 8) | fb[i + 2];
+			const unsigned h = (rgb * 2654435761u) & 255u;
+			if (buckets[h] == 0) ++distinctBuckets;
+			if (buckets[h] < 256) ++buckets[h];
 		}
 		const auto rs = PortEngine::renderStats();
+		const auto os = g3::gfx::ogStats();
 		const auto ss = g3::gfx::softStats();
 		frame.save(outPath, "png");
-		std::printf("renderer=OpenGothic frame=%s size=%ux%u nonblack=%u distinctColors=%u\n",
-		            outPath, frame.w(), frame.h(), nonBlack, distinctBuckets);
-		std::printf("raster=soft clusters=%llu/%llu draws=%llu instances=%llu tris=%llu submitted=%u clipped=%u backface=%u rasterised=%u pixelsWritten=%u fullscreen=%llu\n",
+		std::printf("renderer=port frame=%s size=%ux%u nonblack=%u distinctColors=%u\n",
+		            outPath, g3::gfx::SCREEN_W, g3::gfx::SCREEN_H, nonBlack, distinctBuckets);
+		std::printf("raster=soft clusters=%llu/%llu batches=%u tris=%llu submitted=%u clipped=%u backface=%u rasterised=%u pixelsWritten=%u\n",
 		            (unsigned long long)rs.visibleClusters, (unsigned long long)rs.visibilityClusters,
-		            (unsigned long long)rs.sceneDrawCalls, (unsigned long long)rs.sceneInstances,
-		            (unsigned long long)rs.sceneTriangles, ss.trianglesSubmitted, ss.trianglesClipped,
-		            ss.trianglesBackface, ss.trianglesRasterised, ss.pixelsWritten,
-		            (unsigned long long)rs.fullscreenPasses);
+		            unsigned(os.batches), (unsigned long long)rs.sceneTriangles, ss.trianglesSubmitted,
+		            ss.trianglesClipped, ss.trianglesBackface, ss.trianglesRasterised, ss.pixelsWritten);
 		if (rs.visibleClusters == 0 || rs.sceneTriangles == 0 || nonBlack == 0 || distinctBuckets < 8) {
-			std::fprintf(stderr, "error: OpenGothic renderer produced no rasterized geometry\n");
+			std::fprintf(stderr, "error: port renderer produced no rasterized geometry\n");
 			runtime.stop();
+			g3::gfx::shutdown();
 			return 3;
 		}
 	}
 	runtime.stop();
+	g3::gfx::shutdown();
+	return 0;
+}
+
+int materializeCache(const char* pak, const char* parent) {
+	if (pak == nullptr || parent == nullptr) {
+		std::fprintf(stderr, "usage: g3ds-og-host --materialize-cache <data.pak> <parent-dir>\n");
+		return 2;
+	}
+	uint32_t vfsEntries = 0;
+	if (!PortEngine::dataPakHasVfs(pak, &vfsEntries)) {
+		std::fprintf(stderr, "error: data.pak has no OpenGothic vfs/ tree: %s\n", pak);
+		return 1;
+	}
+	const std::string fingerprint = PortEngine::dataPakFingerprint(pak);
+	if (fingerprint.empty()) {
+		std::fprintf(stderr, "error: cannot fingerprint %s\n", pak);
+		return 1;
+	}
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	const fs::path dir = fs::path(parent) / ("g3og-" + fingerprint);
+	fs::remove_all(dir, ec);
+	ec.clear();
+	fs::create_directories(dir, ec);
+	if (ec) {
+		std::fprintf(stderr, "error: cannot create %s: %s\n", dir.string().c_str(), ec.message().c_str());
+		return 1;
+	}
+	const std::string root = dir.string();
+	PortEngine::PakVfsStats st;
+	std::string err;
+	auto step = [&](const char* what, bool ok) {
+		if (!ok) {
+			std::fprintf(stderr, "error: cannot materialize %s: %s\n", what, err.c_str());
+			return false;
+		}
+		std::printf("%s: entries=%u bytes=%llu\n", what, st.entries, (unsigned long long)st.bytes);
+		return true;
+	};
+	if (!step("vfs", PortEngine::materializeDataPakVfs(pak, root, &st, &err))) return 1;
+	err.clear();
+	if (!step("textures", PortEngine::materializeBakedTextures(pak, root, &st, &err))) return 1;
+	err.clear();
+	if (!step("scripts", PortEngine::materializeBakedScripts(pak, root, &st, &err))) return 1;
+	err.clear();
+	if (!step("models", PortEngine::materializeBakedModels(pak, root, &st, &err))) return 1;
+	err.clear();
+	if (!step("worlds", PortEngine::materializeBakedWorlds(pak, root, &st, &err))) return 1;
+	std::ofstream ok(dir / ".ok", std::ios::binary | std::ios::trunc);
+	ok << "g3og vfs cache\n";
+	ok.close();
+	if (!ok) {
+		std::fprintf(stderr, "error: cannot write marker\n");
+		return 1;
+	}
+	std::printf("materialized %s (vfs_entries=%u fingerprint=%s)\n", root.c_str(), vfsEntries,
+	            fingerprint.c_str());
 	return 0;
 }
 
 } // namespace
 
 int main(int argc, const char** argv) {
+	if (argc >= 4 && std::strcmp(argv[1], "--materialize-cache") == 0)
+		return materializeCache(argv[2], argv[3]);
 	const char* pakPath = nullptr;
 	const char* ogPak = nullptr;
 	const char* vfsPak = nullptr;

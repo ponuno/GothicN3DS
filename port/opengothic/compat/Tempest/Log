@@ -3,43 +3,69 @@
 // those calls to its own logger instead of pulling in the whole Tempest engine.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace Tempest {
 
 struct Log {
+	enum Mode : uint8_t {
+		Info,
+		Error,
+		Debug
+	};
+
 	template <class... A> static void d(const A&... a) { write("D", a...); }
 	template <class... A> static void w(const A&... a) { write("W", a...); }
 	template <class... A> static void e(const A&... a) { write("E", a...); }
 	template <class... A> static void i(const A&... a) { write("I", a...); }
 
+	static void setOutputCallback(std::function<void(Mode, const char*)> f) {
+		outputFn() = std::move(f);
+	}
+
 	template <class... A> static void write(const char* level, const A&... a) {
-		std::fputs("[og:", stderr);
-		std::fputs(level, stderr);
-		std::fputs("] ", stderr);
-		(writeOne(a), ...);
+		std::string line;
+		line.reserve(128);
+		line += "[og:";
+		line += level;
+		line += "] ";
+		(appendOne(line, a), ...);
+		std::fputs(line.c_str(), stderr);
 		std::fputc('\n', stderr);
+		auto& cb = outputFn();
+		if (cb) {
+			const Mode m = level[0] == 'E' ? Error : (level[0] == 'D' ? Debug : Info);
+			cb(m, line.c_str());
+		}
 	}
 
 private:
-	template <class T> static void writeOne(const T& v) {
+	static std::function<void(Mode, const char*)>& outputFn() {
+		static std::function<void(Mode, const char*)> f;
+		return f;
+	}
+
+	template <class T> static void appendOne(std::string& dst, const T& v) {
 		if constexpr (std::is_convertible_v<const T&, std::string_view>) {
 			const std::string_view s = std::string_view(v);
-			if (const void* p = s.data()) std::fwrite(p, 1, s.size(), stderr);
+			if (const void* p = s.data()) dst.append(static_cast<const char*>(p), s.size());
 		} else if constexpr (std::is_arithmetic_v<T>) {
 			char buf[64];
 			if constexpr (std::is_integral_v<T>)
 				std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
 			else
 				std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
-			std::fputs(buf, stderr);
+			dst += buf;
 		} else {
 			(void)v;
-			std::fputs("<?>", stderr);
+			dst += "<?>";
 		}
 	}
 };

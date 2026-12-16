@@ -353,12 +353,32 @@ struct OgStats {
 // Creates a PICA/RGBA8 texture from top-down RGBA8 pixels (POT textures are
 // resampled to the allowed 8..1024 range). Freed with textureDestroy.
 Texture* ogTextureCreateRGBA(u16 w, u16 h, const u8* rgba);
+// Creates a PICA ETC1/ETC1A4 texture from data already in PICA tile order
+// (8x8 tiles, bottom-up rows; ETC1A4 carries 8 alpha bytes before the reversed
+// ETC1 block). Used on the console to fit OpenGothic's textures in memory.
+Texture* ogTextureCreateETC1(u16 w, u16 h, const u8* data, bool alpha);
 // viewProject is in Tempest's column-major storage: element (row r, col c) is
 // viewProject[c * 4 + r]. Must run inside frameBegin..frameEnd on the PICA
 // backend; the host software backend starts immediately.
 bool ogBegin(const float viewProject[16]);
 void ogSetTexture(Texture* t, bool alphaTest);
+// Material state of the following ogMesh/ogTriangle batches. A change flushes
+// the current batch, as a texture change does. `materialFlags` is MaterialFlags.
+void ogSetMaterial(u32 materialFlags, float opacity = 1.0f);
+// Flushes the accumulated batch (e.g. before switching the gfx pass).
+void ogFlushBatch();
 void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c);
+// Indexed batch of transformed world-space vertices (indices refer to verts[]).
+void ogMesh(const OgVertex* verts, u32 vertexCount, const u16* indices, u32 indexCount);
+// Slice of the current batch for callers that fill vertices/indices in place.
+// The pointers are valid until ogMeshCommit; indices must include vertexBase.
+struct OgMeshSlice {
+	OgVertex* verts = nullptr;
+	u16* indices = nullptr;
+	u16 vertexBase = 0;
+};
+bool ogMeshBegin(u32 vertexCount, u32 indexCount, OgMeshSlice* out);
+void ogMeshCommit(u32 vertexCount, u32 indexCount);
 void ogEnd();
 // Host software backend: 400x240 RGBA8 image, row 0 at the top. PICA: null
 // (the frame goes straight to the screen).

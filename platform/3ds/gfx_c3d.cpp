@@ -51,6 +51,7 @@ struct Mesh {
 	WorldVertex* vertices;
 	u16* indices;
 	u32 vertexCount, indexCount;
+	u32 vertexCap, indexCap;
 };
 
 namespace {
@@ -1152,6 +1153,8 @@ Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indice
 	BufInfo_Add(&m->buf, m->vertices, sizeof(WorldVertex), 3, 0x210);
 	m->vertexCount = vertexCount;
 	m->indexCount = indexCount;
+	m->vertexCap = vertexCount;
+	m->indexCap = indexCount;
 	gMem.meshBytes += vbytes + ibytes;
 	++gMem.meshCount;
 	return m;
@@ -1159,7 +1162,7 @@ Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indice
 
 void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount) {
 	if (!m || !vertices) return;
-	if (vertexCount > m->vertexCount) vertexCount = m->vertexCount;
+	if (vertexCount > m->vertexCap) vertexCount = m->vertexCap;
 	const u32 bytes = vertexCount * u32(sizeof(WorldVertex));
 	memcpy(m->vertices, vertices, bytes);
 	GSPGPU_FlushDataCache(m->vertices, bytes);
@@ -1168,7 +1171,7 @@ void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount) {
 void meshDestroy(Mesh* m) {
 	if (!m) return;
 	if (gBoundMesh == m) gBoundMesh = nullptr;
-	gMem.meshBytes -= m->vertexCount * u32(sizeof(WorldVertex)) + m->indexCount * u32(sizeof(u16));
+	gMem.meshBytes -= m->vertexCap * u32(sizeof(WorldVertex)) + m->indexCap * u32(sizeof(u16));
 	--gMem.meshCount;
 	if (!bury(gDeadMeshes, m)) freeMesh(m);
 }
@@ -1654,15 +1657,17 @@ void drawSkinned(Mesh* m, u32 firstIndex, u32 indexCount, const SkinDraw& skin) 
 // on the console's GPU instead of the host gfx_soft fallback.
 namespace {
 constexpr u32 kOgMaxVerts = 3072; // multiple of 3 (~166 KB of batch buffers)
+constexpr u32 kOgMaxIndices = 3072;
 struct OgBatchState {
 	bool inited = false;
 	bool active = false;
 	Texture* tex = nullptr;
 	bool alphaTest = false;
+	u32 materialFlags = 0;
+	float opacity = 1.0f;
 	u32 vcount = 0, icount = 0;
 	OgVertex* verts = nullptr;
 	u16* idx = nullptr;
-	WorldVertex* packed = nullptr;
 	OgStats stats = {};
 };
 OgBatchState gOg;
@@ -1672,10 +1677,96 @@ struct OgMeshRetire {
 };
 OgMeshRetire gOgRetire[2];
 
+// Pool of linear-heap meshes reused across frames by the OpenGothic bridge.
+// The camera moves every frame and batch boundaries drift; without reuse
+// every batch does malloc + two linearAllocs + two cache flushes and the
+// reverse on the next frame. Buffers are only returned to the pool after the
+// GPU finished the frame that drew with them (see frameEnd()).
+Mesh** gOgPoolItems = nullptr;
+u32   gOgPoolCount = 0, gOgPoolCap = 0;
+size_t gOgPoolBytes = 0;
+constexpr size_t kOgPoolBudget = 3u << 20;
+constexpr u32    kOgPoolQuantum = 256;
+
+u32 ogRoundCap(u32 n, u32 maxCap) {
+	if (n < kOgPoolQuantum) n = kOgPoolQuantum;
+	const u32 r = (n + kOgPoolQuantum - 1u) & ~(kOgPoolQuantum - 1u);
+	return r > maxCap ? maxCap : r;
+}
+
+u32 ogMeshAllocBytes(const Mesh* m) {
+	return m->vertexCap * u32(sizeof(WorldVertex)) + m->indexCap * u32(sizeof(u16));
+}
+
+void ogPoolPut(Mesh* m) {
+	if (m == nullptr) return;
+	const size_t bytes = ogMeshAllocBytes(m);
+	if (gOgPoolCount >= 192 || gOgPoolBytes + bytes > kOgPoolBudget) {
+		freeMesh(m);
+		return;
+	}
+	if (gOgPoolCount == gOgPoolCap) {
+		const u32 cap = gOgPoolCap ? gOgPoolCap * 2 : 32;
+		Mesh** p = static_cast<Mesh**>(realloc(gOgPoolItems, cap * sizeof(Mesh*)));
+		if (p == nullptr) { freeMesh(m); return; }
+		gOgPoolItems = p;
+		gOgPoolCap = cap;
+	}
+	gOgPoolItems[gOgPoolCount++] = m;
+	gOgPoolBytes += bytes;
+}
+
+Mesh* ogAcquireMesh(u32 vertexCount, u32 indexCount) {
+	Mesh* m = nullptr;
+	u32 best = 0xFFFFFFFFu;
+	for (u32 i = 0; i < gOgPoolCount; ++i) {
+		Mesh* c = gOgPoolItems[i];
+		if (c->vertexCap < vertexCount || c->indexCap < indexCount) continue;
+		const u32 waste = (c->vertexCap - vertexCount) + (c->indexCap - indexCount);
+		if (waste < best) { best = waste; m = c; }
+	}
+	if (m != nullptr) {
+		for (u32 i = 0; i < gOgPoolCount; ++i) {
+			if (gOgPoolItems[i] == m) {
+				gOgPoolItems[i] = gOgPoolItems[--gOgPoolCount];
+				break;
+			}
+		}
+		gOgPoolBytes -= ogMeshAllocBytes(m);
+	} else {
+		m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
+		if (m == nullptr) return nullptr;
+		m->vertexCap = ogRoundCap(vertexCount, kOgMaxVerts);
+		m->indexCap = ogRoundCap(indexCount, kOgMaxIndices);
+		const u32 vbytes = m->vertexCap * u32(sizeof(WorldVertex));
+		const u32 ibytes = m->indexCap * u32(sizeof(u16));
+		m->vertices = static_cast<WorldVertex*>(linearAlloc(vbytes));
+		m->indices = static_cast<u16*>(linearAlloc(ibytes));
+		if (!m->vertices || !m->indices) {
+			releaseDestroyed();
+			if (!m->vertices) m->vertices = static_cast<WorldVertex*>(linearAlloc(vbytes));
+			if (!m->indices) m->indices = static_cast<u16*>(linearAlloc(ibytes));
+		}
+		if (!m->vertices || !m->indices) {
+			if (m->vertices) linearFree(m->vertices);
+			if (m->indices) linearFree(m->indices);
+			free(m);
+			return nullptr;
+		}
+		initBufInfo(&m->buf);
+		BufInfo_Add(&m->buf, m->vertices, sizeof(WorldVertex), 3, 0x210);
+	}
+	m->vertexCount = vertexCount;
+	m->indexCount = indexCount;
+	gMem.meshBytes += ogMeshAllocBytes(m);
+	++gMem.meshCount;
+	return m;
+}
+
 void ogRetireMesh(Mesh* m) {
 	if (m == nullptr) return;
 	if (gBoundMesh == m) gBoundMesh = nullptr;
-	gMem.meshBytes -= m->vertexCount * u32(sizeof(WorldVertex)) + m->indexCount * u32(sizeof(u16));
+	gMem.meshBytes -= ogMeshAllocBytes(m);
 	--gMem.meshCount;
 	OgMeshRetire& list = gOgRetire[gOwnIndex & 1];
 	if (list.count == list.capacity) {
@@ -1691,13 +1782,19 @@ void ogRetireMesh(Mesh* m) {
 void ogReapOtherMeshes(int keep) {
 	const int idx = keep & 1;
 	OgMeshRetire& list = gOgRetire[idx];
-	for (u32 i = 0; i < list.count; ++i) freeMesh(list.items[i]);
+	for (u32 i = 0; i < list.count; ++i) ogPoolPut(list.items[i]);
 	list.count = 0;
 }
 
 void ogReapAllMeshes() {
-	ogReapOtherMeshes(0);
-	ogReapOtherMeshes(1);
+	for (int k = 0; k < 2; ++k) {
+		OgMeshRetire& list = gOgRetire[k];
+		for (u32 i = 0; i < list.count; ++i) freeMesh(list.items[i]);
+		list.count = 0;
+	}
+	for (u32 i = 0; i < gOgPoolCount; ++i) freeMesh(gOgPoolItems[i]);
+	gOgPoolCount = 0;
+	gOgPoolBytes = 0;
 }
 
 void ogReleaseBuffers() {
@@ -1705,87 +1802,96 @@ void ogReleaseBuffers() {
 		free(gOgRetire[i].items);
 		gOgRetire[i] = {};
 	}
+	free(gOgPoolItems);
+	gOgPoolItems = nullptr;
+	gOgPoolCap = 0;
 	if (gOg.verts) free(gOg.verts);
 	if (gOg.idx) free(gOg.idx);
-	if (gOg.packed) free(gOg.packed);
 	gOg = {};
 }
 
 bool ogEnsureBuffers() {
 	if (gOg.inited) return true;
 	gOg.verts = static_cast<OgVertex*>(malloc(sizeof(OgVertex) * kOgMaxVerts));
-	gOg.idx = static_cast<u16*>(malloc(sizeof(u16) * kOgMaxVerts));
-	gOg.packed = static_cast<WorldVertex*>(malloc(sizeof(WorldVertex) * kOgMaxVerts));
-	if (!gOg.verts || !gOg.idx || !gOg.packed) {
-		free(gOg.verts); free(gOg.idx); free(gOg.packed);
-		gOg.verts = nullptr; gOg.idx = nullptr; gOg.packed = nullptr;
+	gOg.idx = static_cast<u16*>(malloc(sizeof(u16) * kOgMaxIndices));
+	if (!gOg.verts || !gOg.idx) {
+		free(gOg.verts); free(gOg.idx);
+		gOg.verts = nullptr; gOg.idx = nullptr;
 		return false;
 	}
 	gOg.inited = true;
 	return true;
 }
 
-i16 ogPackI16(float v) {
-	if (v > 32767.0f) v = 32767.0f;
-	if (v < -32767.0f) v = -32767.0f;
-	return i16(lroundf(v));
+// Values passed here are already in range (positions by construction of the
+// batch scale, UVs after wrapping to +-32, colours clamped by the presenter).
+// No branches: a data-dependent branch per coordinate was a large cost on the
+// in-order ARM11.
+inline i16 ogPackI16(float v) {
+	return i16(int(v + 0.5f));
 }
 
-u8 ogPackU8(float v) {
-	if (v <= 0.0f) return 0;
-	if (v >= 1.0f) return 255;
-	return u8(v * 255.0f + 0.5f);
+inline u8 ogPackU8(float v) {
+	return u8(int(v * 255.0f + 0.5f));
 }
 
 void ogFlush() {
 	if (!gOg.active || gOg.vcount == 0) return;
 	if (!gInFrame) { gOg.vcount = gOg.icount = 0; ++gOg.stats.skipped; return; }
-	float lo[3] = {gOg.verts[0].pos[0], gOg.verts[0].pos[1], gOg.verts[0].pos[2]};
-	float hi[3] = {lo[0], lo[1], lo[2]};
+	float lox = gOg.verts[0].pos[0], loy = gOg.verts[0].pos[1], loz = gOg.verts[0].pos[2];
+	float hix = lox, hiy = loy, hiz = loz;
 	for (u32 i = 1; i < gOg.vcount; ++i) {
-		for (int a = 0; a < 3; ++a) {
-			const float v = gOg.verts[i].pos[a];
-			if (v < lo[a]) lo[a] = v;
-			if (v > hi[a]) hi[a] = v;
-		}
+		const float x = gOg.verts[i].pos[0];
+		const float y = gOg.verts[i].pos[1];
+		const float z = gOg.verts[i].pos[2];
+		lox = x < lox ? x : lox; hix = x > hix ? x : hix;
+		loy = y < loy ? y : loy; hiy = y > hiy ? y : hiy;
+		loz = z < loz ? z : loz; hiz = z > hiz ? z : hiz;
 	}
-	float origin[3], extent = 0.0f;
-	for (int a = 0; a < 3; ++a) {
-		origin[a] = (lo[a] + hi[a]) * 0.5f;
-		const float e = hi[a] - lo[a];
-		if (e > extent) extent = e;
-	}
+	const float origin[3] = {(lox + hix) * 0.5f, (loy + hiy) * 0.5f, (loz + hiz) * 0.5f};
+	float extent = hix - lox;
+	if (hiy - loy > extent) extent = hiy - loy;
+	if (hiz - loz > extent) extent = hiz - loz;
 	float scale = extent / 60000.0f; // pack into [-30000, 30000]
 	if (scale < 1.0f / 16384.0f) scale = 1.0f / 16384.0f;
 	const float invScale = 1.0f / scale;
-	for (u32 i = 0; i < gOg.vcount; ++i) {
-		const OgVertex& v = gOg.verts[i];
-		WorldVertex& w = gOg.packed[i];
-		w.x = ogPackI16((v.pos[0] - origin[0]) * invScale);
-		w.y = ogPackI16((v.pos[1] - origin[1]) * invScale);
-		w.z = ogPackI16((v.pos[2] - origin[2]) * invScale);
+	Mesh* m = ogAcquireMesh(gOg.vcount, gOg.icount);
+	if (m == nullptr) {
+		gOg.vcount = gOg.icount = 0;
+		++gOg.stats.skipped;
+		return;
+	}
+	WorldVertex* dst = m->vertices;
+	const float ox = origin[0], oy = origin[1], oz = origin[2];
+	// Straight-line, two vertices at a time: the VFP has a long pipeline and an
+	// in-order ARM11 otherwise stalls on each dependent conversion chain.
+	auto packOne = [&](const OgVertex& v, WorldVertex& w) {
+		w.x = ogPackI16((v.pos[0] - ox) * invScale);
+		w.y = ogPackI16((v.pos[1] - oy) * invScale);
+		w.z = ogPackI16((v.pos[2] - oz) * invScale);
 		w.w = 1; // no Graphics+ AO/wind flags in the bridge path
-		float u = v.u, vv = v.v;
-		// WorldVertex stores signed 1/1024 fixed-point UVs (+-32 repeats).
-		if (u > 31.5f || u < -31.5f) u = fmodf(u, 32.0f);
-		if (vv > 31.5f || vv < -31.5f) vv = fmodf(vv, 32.0f);
+		const float u = v.u - 32.0f * float(int(v.u * (1.0f / 32.0f)));
+		const float vv = v.v - 32.0f * float(int(v.v * (1.0f / 32.0f)));
 		w.u = ogPackI16(u * 1024.0f);
 		w.v = ogPackI16(vv * 1024.0f);
 		w.r = ogPackU8(v.r);
 		w.g = ogPackU8(v.g);
 		w.b = ogPackU8(v.b);
 		w.a = 255; // daylight weight (dayDelta is zeroed in ogBegin)
+	};
+	u32 pi = 0;
+	for (; pi + 1 < gOg.vcount; pi += 2) {
+		packOne(gOg.verts[pi], dst[pi]);
+		packOne(gOg.verts[pi + 1], dst[pi + 1]);
 	}
-
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocChunk, origin[0] - gAnchor[0], origin[1] - gAnchor[1],
-	              origin[2] - gAnchor[2], scale);
-	setMaterial(gOg.tex, gOg.alphaTest ? MATF_ALPHA_TEST : 0, 1.0f, 0.0f, 0.0f);
-	Mesh* m = meshCreate(gOg.packed, gOg.vcount, gOg.idx, gOg.icount);
-	if (m == nullptr) {
-		gOg.vcount = gOg.icount = 0;
-		++gOg.stats.skipped;
-		return;
-	}
+	if (pi < gOg.vcount) packOne(gOg.verts[pi], dst[pi]);
+	memcpy(m->indices, gOg.idx, gOg.icount * u32(sizeof(u16)));
+	GSPGPU_FlushDataCache(m->vertices, gOg.vcount * u32(sizeof(WorldVertex)));
+	GSPGPU_FlushDataCache(m->indices, gOg.icount * u32(sizeof(u16)));
+	// setChunkTransform also updates the frame's fog terms for the PICA path.
+	setChunkTransform(origin, scale, 1.0f / 1024.0f);
+	u32 flags = gOg.materialFlags | (gOg.alphaTest ? MATF_ALPHA_TEST : 0);
+	setMaterial(gOg.tex, flags, gOg.opacity, 0.0f, 0.0f);
 	draw(m, 0, gOg.icount);
 	ogRetireMesh(m);
 	++gOg.stats.batches;
@@ -1846,6 +1952,36 @@ Texture* ogTextureCreateRGBA(u16 w, u16 h, const u8* rgba) {
 	return t;
 }
 
+Texture* ogTextureCreateETC1(u16 w, u16 h, const u8* data, bool alpha) {
+	if (!data || w < 8 || h < 8 || w > 1024 || h > 1024 || (w & 7u) != 0 || (h & 7u) != 0) return nullptr;
+	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
+	if (!t) return nullptr;
+	C3D_TexInitParams p {};
+	p.width = w;
+	p.height = h;
+	p.maxLevel = 0;
+	p.format = alpha ? GPU_ETC1A4 : GPU_ETC1;
+	p.type = GPU_TEX_2D;
+	p.onVram = false;
+	if (!C3D_TexInitWithParams(&t->tex, nullptr, p)) {
+		releaseDestroyed();
+		if (!C3D_TexInitWithParams(&t->tex, nullptr, p)) {
+			free(t);
+			return nullptr;
+		}
+	}
+	const u32 blocks = (u32(w) / 4u) * (u32(h) / 4u);
+	const u32 bytes = blocks * (alpha ? 16u : 8u);
+	if (t->tex.data != nullptr) memcpy(t->tex.data, data, bytes);
+	C3D_TexFlush(&t->tex);
+	C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetWrap(&t->tex, GPU_REPEAT, GPU_REPEAT);
+	t->bytes = bytes;
+	gMem.textureBytes += t->bytes;
+	++gMem.textureCount;
+	return t;
+}
+
 bool ogBegin(const float viewProject[16]) {
 	if (!gReady || !gInFrame || viewProject == nullptr) return false;
 	if (gOg.active) ogEnd();
@@ -1854,24 +1990,45 @@ bool ogBegin(const float viewProject[16]) {
 	gOg.vcount = gOg.icount = 0;
 	gOg.tex = nullptr;
 	gOg.alphaTest = false;
+	gOg.materialFlags = 0;
+	gOg.opacity = 1.0f;
 	gOg.stats = {};
 	setPass(PASS_WORLD);
 	C3D_CullFace(GPU_CULL_NONE);
 	gLamps = LampSet {};
 	gLampsSent = false;
-	// The classic shader expects projection/modelView; the four-entry shader
-	// uses a combined mvp. Both receive V(flipped Y)*T(anchor), while chunk
-	// carries (origin-anchor, step), so outpos = V(worldPos).
+	// OpenGothic's viewProjection is a standard Vulkan-style matrix: x right,
+	// y down, z in [0,1] (near -> 0, far -> 1). PICA needs the sideways top
+	// screen rotation (as Mtx_PerspTilt does for the legacy path) and its
+	// depth range [-1,0]. Fold the anchor translation into each row first:
+	//   pica.row0 =  row1
+	//   pica.row1 = -row0
+	//   pica.row2 =  row2 - row3   (maps [0,1] to [-1,0])
+	//   pica.row3 =  row3
+	// chunk carries (origin-anchor, step), so rel = worldPos - anchor and
+	// outpos = PICA(VP(worldPos)).
 	const float ax = gAnchor[0], ay = gAnchor[1], az = gAnchor[2];
+	float vp[4][4];
 	for (int r = 0; r < 4; ++r) {
 		float row[4];
 		for (int c = 0; c < 4; ++c) row[c] = viewProject[c * 4 + r];
-		if (r == 1) for (int c = 0; c < 4; ++c) row[c] = -row[c];
-		const float wcol = row[0] * ax + row[1] * ay + row[2] * az + row[3];
+		row[3] = row[0] * ax + row[1] * ay + row[2] * az + row[3];
+		for (int c = 0; c < 4; ++c) vp[r][c] = row[c];
+	}
+	float out[4][4];
+	for (int c = 0; c < 4; ++c) {
+		// OpenGothic's clip-space Y points down (Vulkan); PICA's tilted
+		// screen wants -clip.y on its up axis and -clip.x on its right axis.
+		out[0][c] = -vp[1][c];
+		out[1][c] = -vp[0][c];
+		out[2][c] = vp[2][c] - vp[3][c];
+		out[3][c] = vp[3][c];
+	}
+	for (int r = 0; r < 4; ++r) {
 		if (gMvpShader)
-			C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocMvp + r, row[0], row[1], row[2], wcol);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocMvp + r, out[r][0], out[r][1], out[r][2], out[r][3]);
 		else
-			C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocProjection + r, row[0], row[1], row[2], wcol);
+			C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocProjection + r, out[r][0], out[r][1], out[r][2], out[r][3]);
 	}
 	if (!gMvpShader) {
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocModelView + 0, 1.0f, 0.0f, 0.0f, 0.0f);
@@ -1892,6 +2049,8 @@ bool ogBegin(const float viewProject[16]) {
 	if (gLocWavy >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocWavy, false);
 	if (gLocReflon >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, gLocReflon, false);
 	if (gMvpShader) {
+		// ogFlush() calls setChunkTransform, which sets the fog row from this
+		// frame's fog range; keep a clear value until the first batch.
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocFogRow, 0.0f, 0.0f, 0.0f, 1.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocLightK, 0.0f, 0.0f, 0.0f, 0.5f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocAoK, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -1911,21 +2070,63 @@ void ogSetTexture(Texture* t, bool alphaTest) {
 	gOg.alphaTest = alphaTest;
 }
 
-void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
+void ogSetMaterial(u32 materialFlags, float opacity) {
+	if (!gOg.active) return;
+	if (gOg.materialFlags == materialFlags && gOg.opacity == opacity) return;
+	ogFlush();
+	gOg.materialFlags = materialFlags;
+	gOg.opacity = opacity;
+}
+
+void ogFlushBatch() {
+	if (!gOg.active) return;
+	ogFlush();
+}
+
+void ogMesh(const OgVertex* verts, u32 vertexCount, const u16* indices, u32 indexCount) {
 	if (!gOg.active) { ++gOg.stats.skipped; return; }
-	if (gOg.vcount + 3 > kOgMaxVerts) ogFlush();
-	if (gOg.vcount + 3 > kOgMaxVerts) { ++gOg.stats.skipped; return; }
-	const OgVertex* in[3] = {&a, &b, &c};
-	for (int k = 0; k < 3; ++k) {
-		const u32 at = gOg.vcount + u32(k);
-		gOg.verts[at] = *in[k];
-		gOg.idx[at] = u16(at);
+	if (verts == nullptr || indices == nullptr || vertexCount == 0 || indexCount < 3) return;
+	if (vertexCount > kOgMaxVerts || indexCount > kOgMaxIndices) { ++gOg.stats.skipped; return; }
+	if (gOg.vcount + vertexCount > kOgMaxVerts || gOg.icount + indexCount > kOgMaxIndices) ogFlush();
+	if (gOg.vcount + vertexCount > kOgMaxVerts || gOg.icount + indexCount > kOgMaxIndices) {
+		++gOg.stats.skipped;
+		return;
 	}
-	gOg.vcount += 3;
-	gOg.icount += 3;
-	gOg.stats.trianglesSubmitted += 1;
-	gOg.stats.verticesSubmitted += 3;
-	if (gOg.vcount >= kOgMaxVerts) ogFlush();
+	memcpy(gOg.verts + gOg.vcount, verts, sizeof(OgVertex) * vertexCount);
+	const u16 base = u16(gOg.vcount);
+	u16* dst = gOg.idx + gOg.icount;
+	for (u32 i = 0; i < indexCount; ++i) dst[i] = u16(base + indices[i]);
+	gOg.vcount += vertexCount;
+	gOg.icount += indexCount;
+	gOg.stats.trianglesSubmitted += indexCount / 3;
+	gOg.stats.verticesSubmitted += vertexCount;
+	if (gOg.vcount == kOgMaxVerts || gOg.icount >= kOgMaxIndices) ogFlush();
+}
+
+bool ogMeshBegin(u32 vertexCount, u32 indexCount, OgMeshSlice* out) {
+	if (!gOg.active || out == nullptr || vertexCount == 0 || indexCount < 3) return false;
+	if (vertexCount > kOgMaxVerts || indexCount > kOgMaxIndices) return false;
+	if (gOg.vcount + vertexCount > kOgMaxVerts || gOg.icount + indexCount > kOgMaxIndices) ogFlush();
+	if (gOg.vcount + vertexCount > kOgMaxVerts || gOg.icount + indexCount > kOgMaxIndices) return false;
+	out->verts = gOg.verts + gOg.vcount;
+	out->indices = gOg.idx + gOg.icount;
+	out->vertexBase = u16(gOg.vcount);
+	return true;
+}
+
+void ogMeshCommit(u32 vertexCount, u32 indexCount) {
+	if (!gOg.active) return;
+	gOg.vcount += vertexCount;
+	gOg.icount += indexCount;
+	gOg.stats.trianglesSubmitted += indexCount / 3;
+	gOg.stats.verticesSubmitted += vertexCount;
+	if (gOg.vcount == kOgMaxVerts || gOg.icount >= kOgMaxIndices) ogFlush();
+}
+
+void ogTriangle(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
+	const OgVertex v[3] = {a, b, c};
+	const u16 idx[3] = {0, 1, 2};
+	ogMesh(v, 3, idx, 3);
 }
 
 void ogEnd() {

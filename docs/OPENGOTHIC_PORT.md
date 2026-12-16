@@ -358,4 +358,36 @@ Submodule закреплён на проверенном commit, поэтому 
   сундук (74→0→1), замок, покупку/продажу (5000→4999→5000) и рисует PNG;
   на Azahar `oldmine.zen` после синхронного `og_instancestorage.cpp` работает
   стабильно: кадры 120/240/360, `fms=17` (~60 fps), `tick=3-5 ms`, `render=12-14 ms`,
-  linear heap без утечки, верхний и нижний экран видны на скриншоте.
+  linear heap без утечки, верхний и нижний экран видны на скриншоте.﻿
+## 9. Запуск `world.zen` (Gothic 1) на 3DS
+
+- `World` для 3DS вынесен в `port/opengothic/src/og_world.cpp`: последовательная
+  загрузка без `std::async`, освобождение визуальных массивов до Bullet, ленивый
+  прокси-`WorldView`, освобождение `way_net`/файлового буфера.
+- Рельеф загружается в компактный `PortEngine::Terrain` (`og_terrain.{h,cpp}`):
+  14-байтные вершины (uint16-позиции в локальной системе чанка, half-UV,
+  int8-нормали), uint16-индексы, сортировка по материалу; рендер в
+  `og_presenter.cpp` с frustum/дистанционным отсечением чанков.
+- Bullet для 3DS использует `MAX_NUM_PARTS_IN_BITS=12` (квантованное BVH вместо
+  16-частного лимита): экономия ~10 МБ на столкновениях ландшафта.
+- Буферы моделей (vertex/index) выгружаются в последовательный SD-файл
+  `.mesh.tmp` и читаются в scratch при первом декодировании Presenter'ом;
+  текстуры ETC1 читаются с диска лениво, DDS декодируется напрямую в ETC1 без
+  промежуточных копий `Pixmap`.
+- Убраны постоянные резервы памяти: неиспользуемый `ddsBuf` (8 МБ), GPU-patch
+  `InstanceStorage` (4 МБ); `InstanceStorage::dataCpu` читается Presenter'ом
+  напрямую без дублирующего SSBO.
+- Уменьшены объекты: `ObjVisual` хранит только указатель на активный тип,
+  `Pose` использует динамические массивы и откладывает `base/prev` до анимации,
+  `Animation` парсит только заголовки MAN и грузит сэмплы по первому запуску,
+  `VisualObjects::Object` вынес `morphAnim[4]` из массива объектов.
+- Проверено в Azahar:
+  `start: GameSession ok world=world.zen npcs=1026 player=yes`,
+  `run: frame 0 ... clusters=134/20755 culled=20413 tris=15157 batches=59`,
+  кадры 0–3 стабильно рисуются (ландшафт, объекты, персонаж, Legacy UI на
+  нижнем экране). Host-тесты: `test_og_pica` 9/0, `test_og_script` 18/0,
+  `test_og_backend` 220/0; `g3ds-og-host -w world.zen` даёт
+  `world=world.zen npcs=1026 hero=yes`.
+- Следующие задачи: убрать текст `not implemented call` (`NPC_SETKNOWPLAYER`) с
+  игрового экрана, проверить управление/взаимодействия/сохранение, затем
+  перейти к Gothic 2 и Archolos.

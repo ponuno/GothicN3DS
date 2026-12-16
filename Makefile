@@ -60,6 +60,7 @@ OG_DIR       := $(TOPDIR)/third_party/OpenGothic
 OG_ZENKIT    := $(OG_DIR)/lib/ZenKit
 OG_BUILD     := $(TOPDIR)/$(BUILD)/og
 OG_SRC       := $(TOPDIR)/$(BUILD)/og_src
+OG_BVH       := BulletCollision/BroadphaseCollision/btQuantizedBvh.h
 OG_CPPS      :=
 OG_CCS       :=
 OG_CS        :=
@@ -77,7 +78,7 @@ INCLUDES += port/opengothic/src port/opengothic/compat
 # overlay for utils/string_frm.h (see compat/upstream/) does not touch the
 # upstream submodule.
 OG_COMMON_REL := $(patsubst $(OG_DIR)/common/%,%,$(call rwildcard,$(OG_DIR)/common/,*.cpp))
-OG_COMMON_REL := $(filter-out graphics/instancestorage.cpp,$(OG_COMMON_REL))
+OG_COMMON_REL := $(filter-out graphics/instancestorage.cpp world/world.cpp,$(OG_COMMON_REL))
 OG_CPPS += $(addprefix $(BUILD)/og_src/common/,$(OG_COMMON_REL))
 OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc $(patsubst $(TOPDIR)/%,%,$(OG_ZENKIT)/src/Vfs.cc),$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(wildcard $(OG_ZENKIT)/vendor/libsquish/*.cpp))
@@ -94,6 +95,8 @@ OG_CPPS += port/opengothic/src/tempest_headless.cpp \
            port/opengothic/src/baked_world.cpp \
            port/opengothic/src/baked_model.cpp \
            port/opengothic/src/og_runtime.cpp \
+           port/opengothic/src/og_world.cpp \
+           port/opengothic/src/og_terrain.cpp \
            port/opengothic/src/og_ui.cpp \
            port/opengothic/src/og_instancestorage.cpp \
            port/opengothic/src/og_presenter.cpp \
@@ -136,6 +139,7 @@ OG_INCLUDES := \
 	-I$(OG_DIR)/game \
 	-I$(OG_DIR)/lib/Tempest/Engine/include \
 	-I$(OG_DIR)/lib/Tempest/Engine \
+	-I$(OG_SRC) \
 	-I$(OG_DIR)/lib/bullet3/src \
 	-I$(OG_DIR)/lib/miniz \
 	-I$(OG_DIR)/lib/rapidjson/include \
@@ -211,6 +215,16 @@ ifeq ($(OPENGOTHIC),1)
 	@mkdir -p $(OG_SRC)/common
 	@cp -a $(OG_DIR)/common/. $(OG_SRC)/common/
 	@cp -p $(TOPDIR)/port/opengothic/compat/upstream/utils/string_frm.h $(OG_SRC)/common/utils/string_frm.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/pose.* $(OG_SRC)/common/graphics/mesh/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/animation.* $(OG_SRC)/common/graphics/mesh/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/meshobjects.cpp $(OG_SRC)/common/graphics/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/objvisual.* $(OG_SRC)/common/graphics/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/visualobjects.* $(OG_SRC)/common/graphics/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/resources.cpp $(OG_SRC)/common/resources.cpp
+	@mkdir -p $(dir $(OG_SRC)/$(OG_BVH))
+	@sed 's/^#define MAX_NUM_PARTS_IN_BITS 4$$/#define MAX_NUM_PARTS_IN_BITS 12 \/\/ 3DS: 4096 sectors, 524288 triangles per sector/' $(OG_DIR)/lib/bullet3/src/$(OG_BVH) > $(OG_SRC)/$(OG_BVH).tmp
+	@cmp -s $(OG_SRC)/$(OG_BVH).tmp $(OG_SRC)/$(OG_BVH) || cp $(OG_SRC)/$(OG_BVH).tmp $(OG_SRC)/$(OG_BVH)
+	@rm -f $(OG_SRC)/$(OG_BVH).tmp
 endif
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
@@ -236,6 +250,11 @@ $(OUTPUT).3dsx: $(OUTPUT).elf $(OUTPUT).smdh
 $(OUTPUT).elf: $(OFILES)
 
 ifneq ($(strip $(OG_OBJS)),)
+# Bullet's default 16-part limit forces the whole landscape into an
+# uncompressed BVH. Use the same part ID layout for packing and traversal.
+# btQuantizedBvh.cpp includes its sibling by basename, bypassing -I.
+$(filter %/btQuantizedBvh.o,$(OG_OBJS)): OG_CPPFLAGS += -include $(OG_SRC)/$(OG_BVH)
+$(filter %/btQuantizedBvh.o %/btOptimizedBvh.o %/btInternalEdgeUtility.o %/physicvbo.o,$(OG_OBJS)): $(OG_SRC)/$(OG_BVH)
 # Upstream OpenGothic/ZenKit/Bullet/DirectMusic and port/opengothic need
 # C++20 with exceptions and RTTI and path-preserving object names (upstream
 # has duplicate basenames across subdirectories).

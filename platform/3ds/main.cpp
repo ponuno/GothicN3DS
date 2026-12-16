@@ -528,22 +528,18 @@ static int runOpenGothic3ds() {
 	cfg.settingsPath = kSettingsPath;
 	cfg.width = g3::gfx::SCREEN_W;
 	cfg.height = g3::gfx::SCREEN_H;
-	cfg.forceG1 = true;
-	// World selection for bring-up: sdmc:/3ds/gothic3ds/world.txt may name a
-	// world file (e.g. oldmine.zen, cave.zen); otherwise use oldmine.
-	static char worldName[128] = {};
-	if (FILE* wf = fopen("sdmc:/3ds/gothic3ds/world.txt", "rb")) {
-		if (fgets(worldName, sizeof(worldName), wf)) {
-			for (char* p = worldName; *p; ++p) {
-				if (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') { *p = 0; break; }
-			}
+	// Let OpenGothic select the game, scripts and starting world. world.txt
+	// is an explicit test override, including when a mod is selected.
+	auto readOverride = [](const char* path, char (&name)[128]) -> const char* {
+		if (FILE* f = fopen(path, "rb")) {
+			if (fgets(name, sizeof(name), f)) name[strcspn(name, "\r\n")] = 0;
+			fclose(f);
 		}
-		fclose(wf);
-	}
-	// Bring-up world: oldmine is compact enough to load on the console. The
-	// default Gothic 1 overworld (WORLD.ZEN, >100 MB after translation) comes
-	// after the renderer/input path is verified.
-	cfg.world = worldName[0] ? worldName : "oldmine.zen";
+		return name[0] ? name : nullptr;
+	};
+	char worldName[128] = {}, modIni[128] = {};
+	cfg.world = readOverride("sdmc:/3ds/gothic3ds/world.txt", worldName);
+	cfg.modIni = readOverride("sdmc:/3ds/gothic3ds/mod.txt", modIni);
 	PortEngine::OpenGothicRuntime runtime;
 	std::string error;
 	if (!runtime.start(cfg, &error)) {

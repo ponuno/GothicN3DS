@@ -58,6 +58,7 @@ target_compile_definitions(og_miniz PUBLIC MINIZ_NO_STDIO)
 # replaced below by the port's synchronous-upload copy for the CPU Tempest adapter.
 file(GLOB_RECURSE OG_SOURCES "${OG_SRC}/common/*.cpp")
 list(FILTER OG_SOURCES EXCLUDE REGEX "/graphics/instancestorage\\.cpp$")
+list(FILTER OG_SOURCES EXCLUDE REGEX "/world/world\\.cpp$")
 
 add_library(g3og STATIC
     ${OG_SOURCES}
@@ -118,6 +119,8 @@ add_library(g3og_port OBJECT
     src/baked_world.cpp
     src/baked_model.cpp
     src/og_runtime.cpp
+    src/og_world.cpp
+    src/og_terrain.cpp
     src/og_ui.cpp
     src/og_instancestorage.cpp
     src/og_presenter.cpp

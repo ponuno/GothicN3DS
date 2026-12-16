@@ -19,6 +19,7 @@ struct Texture;
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Port engine boundary used by the headless host harness.
 namespace PortEngine {
@@ -55,7 +56,16 @@ void setSceneCamera(float x, float y, float z);
 // created by the port adapter. Used by the presentation bridge to read the
 // meshes and per-object/bone data owned by OpenGothic's world objects without
 // going through OpenGothic's GPU-driven Renderer.
-const uint8_t* tempestBufferData(const Tempest::StorageBuffer& buf, size_t* size);
+// For SD-backed meshes scratch owns the returned bytes until decoding finishes.
+const uint8_t* tempestBufferData(const Tempest::StorageBuffer& buf, size_t* size,
+                                 std::vector<uint8_t>* scratch = nullptr);
+// Console-only: backs a Tempest storage buffer with an existing CPU array.
+void bindCpuStorage(const Tempest::StorageBuffer& buf, const void* data, size_t size);
+#ifdef __3DS__
+// Console-only: builds/caches an ETC1 texture directly from DDS bytes without
+// temp copies through MemReader/Pixmap.
+Tempest::Texture2d textureFromDds3ds(const void* data, size_t size);
+#endif
 
 // Converts/caches a Tempest texture as a renderer texture (ETC1 cache on the
 // console, RGBA8 on the host). Returns null for a missing texture.

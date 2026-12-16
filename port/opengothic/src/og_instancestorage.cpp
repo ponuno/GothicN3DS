@@ -1,5 +1,6 @@
 #include "graphics/instancestorage.h"
 #include "graphics/shaders.h"
+#include "port_engine.h"
 
 #include <Tempest/Log>
 #include <cstdint>
@@ -111,13 +112,20 @@ InstanceStorage::InstanceStorage() {
   dataCpu.resize(sizeof(Matrix4x4)); // also avoid null-ssbo
   reinterpret_cast<Matrix4x4*>(dataCpu.data())->identity();
 
+#ifndef __3DS__
   patchCpu.reserve(4*1024*1024);
   patchBlock.reserve(16*1024);
+#endif
   }
 
 InstanceStorage::~InstanceStorage() {}
 
 bool InstanceStorage::commit(Encoder<CommandBuffer>& cmd, uint8_t fId) {
+#ifdef __3DS__
+  (void)cmd;
+  (void)fId;
+  return false;
+#else
   auto& device = Resources::device();
 
   const size_t dataSize = (dataCpu.size() + 0xFFF) & ~size_t(0xFFF);
@@ -194,6 +202,7 @@ bool InstanceStorage::commit(Encoder<CommandBuffer>& cmd, uint8_t fId) {
   cmd.setPipeline(Shaders::inst().patch);
   cmd.dispatch(patchBlock.size());
   return false;
+#endif
   }
 
 void InstanceStorage::join() {}
@@ -230,7 +239,17 @@ InstanceStorage::Id InstanceStorage::alloc(const size_t size) {
   r.size  = nsize;
   r.asize = size;
 
+#ifdef __3DS__
+  const size_t need = dataCpu.size() + nsize;
+  if(need > dataCpu.capacity()) {
+    size_t want = std::max(need, dataCpu.capacity() + (1024u*1024u));
+    want = (want + 4095u) & ~size_t(4095u);
+    dataCpu.reserve(want);
+    }
+  dataCpu.resize(need);
+#else
   dataCpu.resize(dataCpu.size() + nsize);
+#endif
 
   blockCnt = (dataCpu.size()+blockSz-1)/blockSz;
   durty.resize((blockCnt+32-1)/32, 0);
@@ -266,6 +285,9 @@ bool InstanceStorage::realloc(Id& id, const size_t size) {
   }
 
 const Tempest::StorageBuffer& InstanceStorage::ssbo() const {
+#ifdef __3DS__
+  PortEngine::bindCpuStorage(dataGpu, dataCpu.data(), dataCpu.size());
+#endif
   return dataGpu;
   }
 

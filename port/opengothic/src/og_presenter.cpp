@@ -1,4 +1,5 @@
 #include "og_presenter.h"
+#include "og_terrain.h"
 #include "port_engine.h"
 #include "gfx.h"
 #include "g3ds/math.h"
@@ -155,8 +156,9 @@ static bool decodeStatic(const StaticMesh* mesh, uint32_t firstMeshlet, uint32_t
 	const uint8_t* vbo = nullptr;
 	const uint8_t* ibo = nullptr;
 	size_t vboBytes = 0, iboBytes = 0;
-	vbo = PortEngine::tempestBufferData(mesh->vbo, &vboBytes);
-	ibo = PortEngine::tempestBufferData(mesh->ibo, &iboBytes);
+	std::vector<uint8_t> vertexData, indexData;
+	vbo = PortEngine::tempestBufferData(mesh->vbo, &vboBytes, &vertexData);
+	ibo = PortEngine::tempestBufferData(mesh->ibo, &iboBytes, &indexData);
 	if (vbo == nullptr || ibo == nullptr) return false;
 	const uint32_t meshletVerts = PackedMesh::MaxVert;
 	const uint32_t meshletIndices = PackedMesh::MaxInd;
@@ -211,8 +213,9 @@ static bool decodeStatic(const StaticMesh* mesh, uint32_t firstMeshlet, uint32_t
 static bool decodeAnim(const AnimMesh* mesh, uint32_t firstMeshlet, uint32_t meshletCount, Slice& out) {
 	if (mesh == nullptr) return false;
 	size_t vboBytes = 0, iboBytes = 0;
-	const uint8_t* vbo = PortEngine::tempestBufferData(mesh->vbo, &vboBytes);
-	const uint8_t* ibo = PortEngine::tempestBufferData(mesh->ibo, &iboBytes);
+	std::vector<uint8_t> vertexData, indexData;
+	const uint8_t* vbo = PortEngine::tempestBufferData(mesh->vbo, &vboBytes, &vertexData);
+	const uint8_t* ibo = PortEngine::tempestBufferData(mesh->ibo, &iboBytes, &indexData);
 	if (vbo == nullptr || ibo == nullptr) return false;
 	out.bonesCount = uint32_t(mesh->bonesCount);
 	const uint32_t meshletVerts = PackedMesh::MaxVert;
@@ -394,6 +397,9 @@ struct OpenGothicPresenter::Impl {
 	};
 	std::vector<PendingRange> animRanges;
 	std::vector<g3::gfx::OgVertex> frameVerts;
+	std::vector<g3::gfx::OgVertex> terrainVerts;
+	std::vector<uint32_t> terrainOpaque;
+	std::vector<uint32_t> terrainBlended;
 	std::vector<float> boneScratch;
 	// Scratch storage for emit(); reused across clusters to keep the per-frame
 	// heap traffic near zero.
@@ -463,6 +469,9 @@ struct OpenGothicPresenter::Impl {
 		opaque.clear();
 		blended.clear();
 		frameVerts.clear();
+		terrainVerts.clear();
+		terrainOpaque.clear();
+		terrainBlended.clear();
 		boneScratch.clear();
 		emitSmall.clear();
 		emitRemap.clear();
@@ -1351,6 +1360,113 @@ struct OpenGothicPresenter::Impl {
 			}
 		}
 	}
+
+	void collectTerrain(const g3::Frustum& frustum, const float planeLen[6], const Tempest::Vec3& eye,
+	                    float drawCm) {
+		terrainOpaque.clear();
+		terrainBlended.clear();
+		PortEngine::Terrain& terr = PortEngine::terrain();
+		if (!terr.active()) return;
+		const auto& chunks = terr.chunks();
+		for (uint32_t i = 0; i < chunks.size(); ++i) {
+			const PortEngine::TerrainChunk& ch = chunks[i];
+			const float dx = ch.center[0] - eye.x;
+			const float dy = ch.center[1] - eye.y;
+			const float dz = ch.center[2] - eye.z;
+			const float lim = drawCm + ch.radius;
+			if (dx * dx + dy * dy + dz * dz > lim * lim) continue;
+			bool out = false;
+			for (int p = 0; p < 6; ++p) {
+				const float* pl = frustum.p[p];
+				if (pl[0] * ch.center[0] + pl[1] * ch.center[1] + pl[2] * ch.center[2] + pl[3] <
+				    -ch.radius * planeLen[p]) {
+					out = true;
+					break;
+				}
+			}
+			if (out) continue;
+			Material* mat = terr.getMaterial(ch.material);
+			if (mat == nullptr) continue;
+			if (mat->alpha == Material::Solid || mat->alpha == Material::AlphaTest)
+				terrainOpaque.push_back(i);
+			else
+				terrainBlended.push_back(i);
+		}
+		auto cmp = [&terr](uint32_t a, uint32_t b) {
+			const auto& ca = terr.chunks()[a];
+			const auto& cb = terr.chunks()[b];
+			if (ca.material != cb.material) return ca.material < cb.material;
+			return a < b;
+		};
+		std::sort(terrainOpaque.begin(), terrainOpaque.end(), cmp);
+		std::sort(terrainBlended.begin(), terrainBlended.end(), cmp);
+	}
+
+	void drawTerrainList(const std::vector<uint32_t>& list, uint64_t tick) {
+		if (list.empty()) return;
+		PortEngine::Terrain& terr = PortEngine::terrain();
+		const auto& chunks = terr.chunks();
+		const auto& verts = terr.vertices();
+		const auto& indices = terr.indices();
+		g3::gfx::Texture* curTex = nullptr;
+		uint32_t curFlags = 0;
+		float curOpacity = 0.0f;
+		bool curSet = false;
+		for (uint32_t ci : list) {
+			const PortEngine::TerrainChunk& ch = chunks[ci];
+			Material* mat = terr.getMaterial(ch.material);
+			if (mat == nullptr) continue;
+			g3::gfx::Texture* tex = nullptr;
+			if (!mat->frames.empty() && mat->texAniFPSInv != 0) {
+				const Tempest::Texture2d* t2d = mat->frames[size_t(tick / mat->texAniFPSInv) % mat->frames.size()];
+				tex = PortEngine::tempestTextureGfx(t2d);
+			} else {
+				tex = PortEngine::tempestTextureGfx(mat->tex);
+			}
+			uint32_t flags = 0;
+			float opacity = 1.0f;
+			switch (mat->alpha) {
+				case Material::Solid: break;
+				case Material::AlphaTest: flags = g3::MATF_ALPHA_TEST; break;
+				case Material::AdditiveLight:
+					flags = g3::MATF_ADD;
+					opacity = std::clamp(mat->alphaWeight, 0.0f, 1.0f);
+					break;
+				case Material::Transparent:
+				case Material::Water:
+				case Material::Multiply:
+				case Material::Multiply2:
+				case Material::Ghost:
+					flags = g3::MATF_BLEND;
+					opacity = std::clamp(mat->alphaWeight, 0.0f, 1.0f);
+					break;
+			}
+			if (!curSet || tex != curTex || flags != curFlags || opacity != curOpacity) {
+				g3::gfx::ogCachedMaterial(tex, flags, opacity);
+				curTex = tex; curFlags = flags; curOpacity = opacity; curSet = true;
+			}
+			terrainVerts.resize(ch.vertexCount);
+			for (uint32_t i = 0; i < ch.vertexCount; ++i) {
+				const PortEngine::TerrainVertex& tv = verts[size_t(ch.firstVertex) + i];
+				float wn[3] = {float(tv.norm[0]) * (1.0f / 127.0f),
+				               float(tv.norm[1]) * (1.0f / 127.0f),
+				               float(tv.norm[2]) * (1.0f / 127.0f)};
+				normalizeNorm(wn);
+				g3::gfx::OgVertex& ov = terrainVerts[i];
+				for (int c = 0; c < 3; ++c)
+					ov.pos[c] = ch.origin[c] + float(tv.pos[c]) * ch.scale[c];
+				ov.u = PortEngine::terrainHalfToFloat(tv.uv[0]);
+				ov.v = PortEngine::terrainHalfToFloat(tv.uv[1]);
+				float c[3];
+				shade(wn, c);
+				ov.r = c[0]; ov.g = c[1]; ov.b = c[2]; ov.a = 1.0f;
+			}
+			g3::gfx::ogMesh(terrainVerts.data(), ch.vertexCount,
+			                indices.data() + ch.firstIndex, ch.indexCount);
+			stats.triangles += ch.indexCount / 3;
+			stats.vertices += ch.vertexCount;
+		}
+	}
 };
 
 OpenGothicPresenter::OpenGothicPresenter() : impl_(new Impl()) {}
@@ -1376,7 +1492,20 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 		im.cacheBytes = 0;
 		im.bucketTex.clear();
 		im.cachedWorld = &world;
-		im.computeSceneFrame(view.clusters());
+		if (im.cachedWorld != nullptr && PortEngine::terrain().active()) {
+			float mn[3], mx[3];
+			PortEngine::terrain().bounds(mn, mx);
+			float extent = 0.0f;
+			for (int k = 0; k < 3; ++k) {
+				im.sceneOrigin[k] = (mn[k] + mx[k]) * 0.5f;
+				extent = std::max(extent, mx[k] - mn[k]);
+			}
+			extent = extent * 1.12f + 1000.0f;
+			im.sceneScale = extent / 60000.0f;
+			if (im.sceneScale < 1.0f / 16384.0f) im.sceneScale = 1.0f / 16384.0f;
+		} else {
+			im.computeSceneFrame(view.clusters());
+		}
 	}
 	if (im.cacheBytes > kCacheBudget) {
 		im.clearMeshCache();
@@ -1412,10 +1541,13 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 	const float mediumCm = settings.mediumObjectsCm();
 	const float npcCm = settings.npcRangeCm();
 	const uint64_t tick = world.tickCount();
+	const bool terrainActive = PortEngine::terrain().active();
+	if (terrainActive) im.collectTerrain(frustum, planeLen, eye, drawCm);
 
 	for (size_t ci = 0; ci < clusterCount; ++ci) {
 		const DrawClusters::Cluster& c = clustersRo[ci];
 		++im.stats.clustersTotal;
+		if (terrainActive && c.instanceId == 0xFFFFFFFFu) continue;
 		if (c.meshletCount == 0 || c.r <= 0.0f) continue;
 		if (size_t(c.bucketId) >= buckets.size()) { ++im.stats.clustersSkipped; continue; }
 		const DrawBuckets::Bucket& bucket = buckets[c.bucketId];
@@ -1510,10 +1642,12 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 
 	if (!g3::gfx::ogBegin(viewProject)) return false;
 	g3::gfx::setPass(g3::gfx::PASS_WORLD);
+	im.drawTerrainList(im.terrainOpaque, tick);
 	im.drawOpaqueItems(im.opaque, instBuf, instBytes);
 	g3::gfx::ogFlushBatch();
-	if (!im.blended.empty()) {
+	if (!im.blended.empty() || !im.terrainBlended.empty()) {
 		g3::gfx::setPass(g3::gfx::PASS_BLEND);
+		im.drawTerrainList(im.terrainBlended, tick);
 		im.drawBlendedItems(im.blended, instBuf, instBytes);
 		g3::gfx::ogFlushBatch();
 	}

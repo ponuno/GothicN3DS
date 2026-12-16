@@ -39,7 +39,7 @@ struct OpenGothicConfig {
 	const char** argv = nullptr;
 	uint32_t width = 400;
 	uint32_t height = 240;
-	bool forceG1 = true; // added when arguments are generated from vfsRoot
+	const char* modIni = nullptr; // optional System INI filename for generated -game: arguments
 };
 
 // Platform-neutral held buttons mapped to OpenGothic actions by the runtime.

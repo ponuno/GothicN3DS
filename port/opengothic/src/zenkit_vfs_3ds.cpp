@@ -73,6 +73,8 @@ namespace zenkit {
 		    : _m_base(offset) {
 			_m_file = std::fopen(path.c_str(), "rb");
 			if (_m_file == nullptr) return;
+			_m_stdio.resize(kFileBuf);
+			std::setvbuf(_m_file, _m_stdio.data(), _IOFBF, _m_stdio.size());
 			_m_ok = true;
 			if (toEnd) {
 				if (std::fseek(_m_file, 0, SEEK_END) == 0) {
@@ -83,6 +85,12 @@ namespace zenkit {
 			} else {
 				_m_length = size;
 			}
+			if (std::fseek(_m_file, static_cast<long>(_m_base), SEEK_SET) != 0) {
+				_m_ok = false;
+				return;
+			}
+			_m_filePos = _m_base;
+			_m_filePosValid = true;
 		}
 
 		~HostFileRead() noexcept override {
@@ -136,18 +144,32 @@ namespace zenkit {
 
 	private:
 		static constexpr std::size_t kChunk = 32 * 1024;
+		static constexpr std::size_t kFileBuf = 32 * 1024;
+
+		bool seekFile(std::uint64_t pos) noexcept {
+			if (_m_file == nullptr) return false;
+			if (_m_filePosValid && _m_filePos == pos) return true;
+			if (std::fseek(_m_file, static_cast<long>(pos), SEEK_SET) != 0) {
+				_m_filePosValid = false;
+				return false;
+			}
+			_m_filePos = pos;
+			_m_filePosValid = true;
+			return true;
+		}
 
 		bool readRaw(std::uint64_t pos, void* dst, std::size_t n) noexcept {
-			if (_m_file == nullptr) return false;
-			if (std::fseek(_m_file, static_cast<long>(_m_base + pos), SEEK_SET) != 0) return false;
-			return std::fread(dst, 1, n, _m_file) == n;
+			if (!seekFile(_m_base + pos)) return false;
+			const std::size_t got = std::fread(dst, 1, n, _m_file);
+			if (got != 0) _m_filePos += got;
+			return got == n;
 		}
 
 		bool fillCache(std::uint64_t pos, std::size_t want) noexcept {
-			if (_m_file == nullptr) return false;
 			if (_m_cache.size() < kChunk) _m_cache.resize(kChunk);
-			if (std::fseek(_m_file, static_cast<long>(_m_base + pos), SEEK_SET) != 0) return false;
+			if (!seekFile(_m_base + pos)) return false;
 			const std::size_t got = std::fread(_m_cache.data(), 1, want, _m_file);
+			if (got != 0) _m_filePos += got;
 			_m_cachePos = pos;
 			_m_cacheLen = got;
 			return got > 0;
@@ -160,6 +182,9 @@ namespace zenkit {
 		std::uint64_t _m_position = 0;
 		std::uint64_t _m_cachePos = 0;
 		std::size_t _m_cacheLen = 0;
+		std::uint64_t _m_filePos = 0;
+		bool _m_filePosValid = false;
+		std::vector<char> _m_stdio;
 		std::vector<unsigned char> _m_cache;
 	};
 

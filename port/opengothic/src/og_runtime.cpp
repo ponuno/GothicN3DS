@@ -27,6 +27,7 @@
 #include "world/world.h"
 #include "g3ds/math.h"
 
+#include "utils/fileutil.h"
 #include <Tempest/CommandBuffer>
 #include <Tempest/Device>
 #include <Tempest/Encoder>
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -47,6 +49,7 @@
 
 #ifdef __3DS__
 #include <3ds.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <cstdarg>
 #include <cstdlib>
@@ -55,6 +58,8 @@
 // newlib has no pthread_setname_np; OpenGothic's Workers only uses it for
 // debugger-visible thread names. The declaration is in compat/og_3ds_compat.h.
 extern "C" int pthread_setname_np(pthread_t, const char*) { return 0; }
+extern "C" char* fake_heap_start;
+extern "C" char* fake_heap_end;
 
 static s64 gOgLogT0 = 0;
 static void ogLog3ds(const char* fmt, ...) {
@@ -75,6 +80,31 @@ static void ogLog3ds(const char* fmt, ...) {
 #endif
 
 namespace PortEngine {
+
+void ogDiag(const char* fmt, ...) {
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+#ifdef __3DS__
+	ogLog3ds("%s", buf);
+#else
+	if (std::getenv("G3DS_OG_DIAG") != nullptr) std::fprintf(stderr, "[ogdiag] %s\n", buf);
+#endif
+}
+
+void ogDiagMem(const char* tag) {
+#ifdef __3DS__
+	const struct mallinfo mi = mallinfo();
+	const char* brk = static_cast<const char*>(sbrk(0));
+	ogDiag("mem %-24s arena=%u used=%u free=%u heap=%u brk=%u", tag, unsigned(mi.arena),
+	       unsigned(mi.uordblks), unsigned(mi.fordblks),
+	       unsigned(fake_heap_end - fake_heap_start), unsigned(brk - fake_heap_start));
+#else
+	(void)tag;
+#endif
+}
 
 struct OpenGothicRuntime::Impl {
 	std::string tempDir;
@@ -369,7 +399,10 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 			impl_->ownedArgs.push_back("gothic3ds");
 			impl_->ownedArgs.push_back("-g");
 			impl_->ownedArgs.push_back(root);
-			if (cfg.forceG1) impl_->ownedArgs.push_back("-g1");
+			if (cfg.modIni && *cfg.modIni) {
+				if (std::strpbrk(cfg.modIni, "/\\:")) return fail("mod.txt must name an INI file in System");
+				impl_->ownedArgs.emplace_back(std::string("-game:") + cfg.modIni);
+			}
 			if (cfg.world != nullptr && *cfg.world) {
 				impl_->ownedArgs.push_back("-w");
 				impl_->ownedArgs.push_back(cfg.world);
@@ -379,6 +412,10 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		}
 
 		impl_->cmd = std::make_unique<CommandLine>(int(impl_->argv.size()), impl_->argv.data());
+		for (const char* arg : impl_->argv)
+			if (std::strncmp(arg, "-game:", 6) == 0 &&
+			    (impl_->cmd->modPath().empty() || !FileUtil::exists(std::u16string(impl_->cmd->modPath()))))
+				return fail(std::string("missing mod INI in System: ") + (arg + 6));
 		OG_LOG("start: command line ok");
 		impl_->device = &PortEngine::device();
 		impl_->resources = std::make_unique<Resources>(*impl_->device);
@@ -389,7 +426,10 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		impl_->shaders->waitCompiler();
 		OG_LOG("start: shaders ok");
 		impl_->gothic = std::make_unique<Gothic>();
-		OG_LOG("start: gothic ctor ok");
+		OG_LOG("start: game=%d patch=%d world=%s player=%s dat=%s ou=%s",
+		       int(impl_->gothic->version().game), int(impl_->gothic->version().patch),
+		       std::string(impl_->gothic->defaultWorld()).c_str(), std::string(impl_->gothic->defaultPlayer()).c_str(),
+		       std::string(impl_->gothic->defaultGameDatFile()).c_str(), std::string(impl_->gothic->defaultOutputUnits()).c_str());
 		impl_->portUi = std::make_unique<PortUi>();
 		const char* uiPak = cfg.uiPakPath != nullptr ? cfg.uiPakPath : cfg.pakPath;
 		impl_->portUi->init(uiPak);

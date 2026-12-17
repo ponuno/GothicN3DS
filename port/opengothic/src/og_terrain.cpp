@@ -44,6 +44,7 @@ void Terrain::clear() {
 	materials_.clear();
 	loaded_.clear();
 	for (int i = 0; i < 3; ++i) min_[i] = max_[i] = 0.0f;
+	++revision_;
 }
 
 void Terrain::bounds(float mn[3], float mx[3]) const {

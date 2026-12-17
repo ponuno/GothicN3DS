@@ -124,27 +124,6 @@ void Pose::setFlags(Pose::Flags f) {
   needToUpdate = true;
   }
 
-BodyState Pose::bodyState() const {
-  uint32_t b = BS_NONE;
-  for(auto& i:lay)
-    b = std::max(b,uint32_t(i.bs&(BS_MAX | BS_FLAG_MASK)));
-  return BodyState(b);
-  }
-
-bool Pose::hasState(BodyState s) const {
-  for(auto& i:lay)
-    if(i.bs==s)
-      return true;
-  return false;
-  }
-
-bool Pose::hasStateFlag(BodyState f) const {
-  for(auto& i:lay)
-    if((i.bs & (BS_FLAG_MASK | BS_MOD_MASK))==f)
-      return true;
-  return false;
-  }
-
 void Pose::setSkeleton(const Skeleton* sk) {
   if(skeleton==sk)
     return;
@@ -159,6 +138,7 @@ void Pose::setSkeleton(const Skeleton* sk) {
   if(lay.size()>0) //TODO
     Log::d("WARNING: ",__func__," animation adjustment is not implemented");
   lay.clear();
+  moveMotionState = 0;
 
   if(skeleton!=nullptr)
     mkSkeleton(Matrix4x4::mkIdentity());
@@ -175,13 +155,20 @@ bool Pose::startAnim(const AnimationSolver& solver, const Animation::Sequence *s
 
   for(auto& i:lay)
     if(i.seq->layer==sq->layer) {
+      // Looping clips never finish; this is the common "keep walking" path
+      // and avoids cross-module timing queries every tick.
+      if(i.seq==sq && i.comb==comb) {
+        const bool hasNext = !i.seq->next.empty();
+        const bool finished = (i.seq->animCls!=Animation::Loop) && !hasNext &&
+                              i.seq->isFinished(tickCount,i.sAnim,combo.len());
+        if(!finished) {
+          i.bs = bs;
+          return true;
+          }
+        }
       const bool hasNext   = !i.seq->next.empty();
       const bool finished  = i.seq->isFinished(tickCount,i.sAnim,combo.len()) && !hasNext && (i.seq->animCls!=Animation::Loop);
       const bool interrupt = force || i.seq->canInterrupt(tickCount,i.sAnim,combo.len());
-      if(i.seq==sq && i.comb==comb && !finished) {
-        i.bs = bs;
-        return true;
-        }
       if(!interrupt && !finished)
         return false;
       if(i.bs==BS_ITEMINTERACT) {
@@ -339,6 +326,7 @@ bool Pose::update(uint64_t tickCount, bool force) {
           seq = sx;
         }
 
+      seq->data->ensureHeader();
       auto&        d         = *seq->data;
       const size_t numFrames = d.numFrames;
       if(numFrames==1 && !needToUpdate)
@@ -363,7 +351,7 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
   auto&        d         = *s.data;
   const size_t idSize    = d.nodeIndex.size();
   const size_t numFrames = d.numFrames;
-  if(numFrames==0 || idSize==0 || d.samples.size()%idSize!=0)
+  if(numFrames==0 || idSize==0 || d.samples.size()/idSize!=numFrames || d.samples.size()%idSize!=0)
     return false; // error
 
   (void)barrier;
@@ -536,6 +524,7 @@ void Pose::addLayer(const Animation::Sequence *seq, BodyState bs, uint8_t comb, 
   }
 
 void Pose::onAddLayer(const Pose::Layer& l) {
+  moveMotionState = 0;
   if(hasLayerEvents(l))
     hasEvents++;
   if(l.seq->isFly())
@@ -546,6 +535,7 @@ void Pose::onAddLayer(const Pose::Layer& l) {
   }
 
 void Pose::onRemoveLayer(const Pose::Layer &l) {
+  moveMotionState = 0;
   if(l.seq==rotation)
     rotation=nullptr;
   if(hasLayerEvents(l))
@@ -555,7 +545,7 @@ void Pose::onRemoveLayer(const Pose::Layer &l) {
   if(l.seq->isFly())
     isFlyCombined--;
 
-  l.seq->data->ensureSamples();
+  l.seq->data->ensureMotion();
   for(auto id:l.seq->data->nodeIndex)
     if(id<numBones && id<hasSamples.size() && hasSamples[id]==S_Valid)
       hasSamples[id] = S_Old;
@@ -612,18 +602,6 @@ void Pose::setObjectMatrix(const Tempest::Matrix4x4& obj, bool sync) {
     needToUpdate = true;
   }
 
-Tempest::Vec3 Pose::animMoveSpeed(uint64_t tickCount, uint64_t dt) const {
-  for(size_t i=lay.size(); i>0; ) {
-    --i;
-    auto& lx = lay[i];
-    lx.seq->data->ensureSamples();
-    if(!lx.seq->data->hasMoveTr)
-      continue;
-    return lx.seq->speed(tickCount-lx.sAnim,dt);
-    }
-  return Tempest::Vec3();
-  }
-
 bool Pose::isDefParWindow(uint64_t tickCount) const {
   for(auto& i:lay)
     if(i.seq->isDefParWindow(tickCount-i.sAnim))
@@ -648,6 +626,8 @@ bool Pose::isDefence(uint64_t tickCount) const {
 
 bool Pose::isJumpBack(uint64_t tickCount) const {
   for(auto& i:lay) {
+    if(i.bs==BS_PARADE)
+      i.seq->data->ensureHeader();
     if(i.bs==BS_PARADE && i.seq->data->defWindow.empty())
       return true;
     if(i.bs==BS_PARADE && i.seq->isDefWindow(tickCount-i.sAnim))
@@ -756,6 +736,8 @@ const Animation::Sequence* Pose::continueCombo(const AnimationSolver &solver, co
     return nullptr;
     }
 
+  prev->seq->data->ensureHeader();
+  sq->data->ensureHeader();
   auto&    d     = *prev->seq->data;
   uint64_t t     = tickCount-prev->sAnim;
   size_t   id    = combo.len()*2;

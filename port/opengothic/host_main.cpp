@@ -221,6 +221,7 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	cfg.world = world.empty() ? nullptr : world.c_str();
 	cfg.settingsPath = settingsPath;
 	cfg.uiPakPath = vfsSource;
+	cfg.legacyPakPath = (vfsSource != nullptr && *vfsSource) ? vfsSource : nullptr;
 	cfg.width = 400;
 	cfg.height = 240;
 	cfg.argc = int(args.size());

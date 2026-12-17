@@ -1,5 +1,17 @@
 #include "resources.h"
 #include "port_engine.h"
+#include "og_loadstats.h"
+#include "og_diag.h"
+#ifdef __3DS__
+#include "og_vfs_3ds.h"
+#endif
+
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
 
 #include <Tempest/MemReader>
 #include <Tempest/Pixmap>
@@ -40,20 +52,265 @@ using namespace Tempest;
 
 Resources* Resources::inst=nullptr;
 
-static void emplaceTag(char* buf, char tag){
-  for(size_t i=1;buf[i];++i){
-    if(buf[i]==tag && buf[i-1]=='_' && buf[i+1]=='0'){
-      buf[i  ]='%';
-      buf[i+1]='s';
-      ++i;
-      return;
+namespace PortEngine {
+
+namespace {
+struct CiHash {
+	using is_transparent = void;
+	size_t operator()(std::string_view s) const noexcept {
+		size_t h = 1469598103934665603ull;
+		for(unsigned char c : s) {
+			h ^= size_t(std::tolower(c));
+			h *= 1099511628211ull;
+			}
+		return h;
+		}
+	size_t operator()(const std::string& s) const noexcept { return operator()(std::string_view(s)); }
+};
+
+struct CiEq {
+	using is_transparent = void;
+	bool operator()(std::string_view a, std::string_view b) const noexcept {
+		if(a.size()!=b.size())
+			return false;
+		for(size_t i=0; i<a.size(); ++i)
+			if(std::tolower(static_cast<unsigned char>(a[i]))!=std::tolower(static_cast<unsigned char>(b[i])))
+				return false;
+		return true;
+		}
+};
+
+std::mutex                                                     gVfsCacheSync;
+std::unordered_map<std::string,const zenkit::VfsNode*,CiHash,CiEq> gVfsCache;
+}
+
+void ogClearVfsCache() {
+	std::lock_guard<std::mutex> g(gVfsCacheSync);
+	gVfsCache.clear();
+}
+
+const zenkit::VfsNode* ogFindVfs(std::string_view name) {
+	LoadStats& st = loadStats();
+	const double t0 = PortEngine::ogTimeMs();
+	std::lock_guard<std::mutex> g(gVfsCacheSync);
+	++st.vfsFind.count;
+	auto it = gVfsCache.find(name);
+	if(it!=gVfsCache.end()) {
+		++st.vfsHit.count;
+		st.vfsFind.ms += PortEngine::ogTimeMs() - t0;
+		return it->second;
+		}
+	const zenkit::VfsNode* node = Resources::vdfsIndex().find(name);
+	gVfsCache.emplace(std::string(name),node);
+	st.vfsFind.ms += PortEngine::ogTimeMs() - t0;
+	return node;
+}
+
+} // namespace PortEngine
+
+namespace {
+
+uint64_t texKeyHash(std::string_view s) {
+  uint64_t h = 1469598103934665603ull;
+  for(unsigned char c : s) {
+    h ^= uint64_t(c);
+    h *= 1099511628211ull;
+    }
+  return h;
+}
+
+// Small direct-mapped hot caches in front of texCache. The canonical cache is
+// keyed by std::string, so every hit used to allocate/copy the name string and
+// hash it in unordered_map. Material loads hit the same names thousands of
+// times (one per NPC body/head submesh).
+struct TexNameSlot {
+  uint64_t hash = 0;
+  bool     valid = false;
+  std::string name;
+  const Tempest::Texture2d* tex = nullptr;
+  };
+struct TexVarSlot {
+  uint64_t hash = 0;
+  int32_t  iv = 0, ic = 0;
+  bool     valid = false;
+  std::string name;
+  const Tempest::Texture2d* tex = nullptr;
+  };
+struct MeshSlot {
+  uint64_t hash = 0;
+  bool     valid = false;
+  std::string name;
+  ProtoMesh* mesh = nullptr;
+  };
+struct SkelSlot {
+  uint64_t hash = 0;
+  bool     valid = false;
+  std::string name;
+  const Skeleton* skel = nullptr;
+  };
+struct AnimSlot {
+  uint64_t hash = 0;
+  bool     valid = false;
+  std::string name;
+  const Animation* anim = nullptr;
+  };
+struct MatSlot {
+  uint64_t hash = 0;
+  bool     valid = false;
+  std::string name, texture;
+  uint32_t fpsBits = 0, mapDirXBits = 0, mapDirYBits = 0, waveAmpBits = 0;
+  uint8_t  group = 0, alphaFunc = 0, animMapMode = 0, waveMode = 0;
+  uint8_t  r = 0, g = 0, b = 0, a = 0;
+  bool     envMap = false, alphaTest = false;
+  Material mat;
+  };
+TexNameSlot gTexNameCache[128];
+TexVarSlot  gTexVarCache[128];
+MeshSlot    gMeshCache[256];
+SkelSlot    gSkelCache[64];
+AnimSlot    gAnimCache[128];
+MatSlot     gMatCache[256];
+
+void clearLookupCaches() {
+  for(auto& s:gTexNameCache) { s.valid=false; s.tex=nullptr; s.name.clear(); }
+  for(auto& s:gTexVarCache)  { s.valid=false; s.tex=nullptr; s.name.clear(); }
+  for(auto& s:gMeshCache)    { s.valid=false; s.mesh=nullptr; s.name.clear(); }
+  for(auto& s:gSkelCache)    { s.valid=false; s.skel=nullptr; s.name.clear(); }
+  for(auto& s:gAnimCache)    { s.valid=false; s.anim=nullptr; s.name.clear(); }
+  for(auto& s:gMatCache)     { s.valid=false; s.name.clear(); s.texture.clear(); s.mat=Material(); }
+  }
+
+uint32_t floatBits(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u,&f,sizeof(u));
+  return u;
+  }
+
+void mix64(uint64_t& h, uint64_t v) {
+  h ^= v + 0x9e3779b97f4a7c15ull + (h<<6) + (h>>2);
+  h *= 1099511628211ull;
+  }
+
+void mixStr(uint64_t& h, std::string_view s) {
+  for(unsigned char c : s)
+    h = (h ^ uint64_t(c)) * 1099511628211ull;
+  h = (h ^ 0xffu) * 1099511628211ull;
+  }
+
+uint64_t matKeyHash(const zenkit::Material& m, bool enableAlphaTest) {
+  uint64_t h = 1469598103934665603ull;
+  mixStr(h, m.texture);
+  mixStr(h, m.name);
+  mix64(h, floatBits(m.texture_anim_fps));
+  mix64(h, floatBits(m.texture_anim_map_dir.x));
+  mix64(h, floatBits(m.texture_anim_map_dir.y));
+  mix64(h, floatBits(m.wave_max_amplitude));
+  mix64(h, uint64_t(m.group));
+  mix64(h, uint64_t(m.alpha_func));
+  mix64(h, uint64_t(m.texture_anim_map_mode));
+  mix64(h, uint64_t(m.wave_mode));
+  mix64(h, uint64_t(m.color.r) | (uint64_t(m.color.g)<<8) |
+            (uint64_t(m.color.b)<<16) | (uint64_t(m.color.a)<<24));
+  mix64(h, uint64_t(m.environment_mapping) | (uint64_t(enableAlphaTest)<<1));
+  return h;
+  }
+
+bool matSame(const MatSlot& s, const zenkit::Material& m, bool enableAlphaTest) {
+  return s.group==uint8_t(m.group) && s.alphaFunc==uint8_t(m.alpha_func) &&
+         s.animMapMode==uint8_t(m.texture_anim_map_mode) && s.waveMode==uint8_t(m.wave_mode) &&
+         s.r==m.color.r && s.g==m.color.g && s.b==m.color.b && s.a==m.color.a &&
+         s.fpsBits==floatBits(m.texture_anim_fps) &&
+         s.mapDirXBits==floatBits(m.texture_anim_map_dir.x) &&
+         s.mapDirYBits==floatBits(m.texture_anim_map_dir.y) &&
+         s.waveAmpBits==floatBits(m.wave_max_amplitude) &&
+         s.envMap==m.environment_mapping && s.alphaTest==enableAlphaTest &&
+         s.name.size()==m.name.size() && (m.name.empty() || std::memcmp(s.name.data(),m.name.data(),m.name.size())==0) &&
+         s.texture.size()==m.texture.size() && (m.texture.empty() || std::memcmp(s.texture.data(),m.texture.data(),m.texture.size())==0);
+  }
+
+size_t appendDec(char* out, size_t at, size_t cap, int32_t v) {
+  char tmp[16];
+  size_t n = 0;
+  uint32_t u = v<0 ? uint32_t(-int64_t(v)) : uint32_t(v);
+  do {
+    tmp[n++] = char('0' + (u%10u));
+    u /= 10u;
+    } while(u!=0);
+  if(v<0 && at<cap)
+    out[at++] = '-';
+  while(n!=0 && at<cap)
+    out[at++] = tmp[--n];
+  return at;
+  }
+
+// Equivalent to the old emplaceTag + snprintf("V%d"/"C%d") sequence: replace
+// the first "_V0" with "_V<iv>" and the first "_C0" with "_C<ic>".
+size_t formatTextureVariant(std::string_view name, int32_t iv, int32_t ic, char* out, size_t cap) {
+  size_t at = 0;
+  bool canV = true, canC = true;
+  for(size_t i=0; i<name.size(); ++i) {
+    const char c = name[i];
+    if(i>=1 && name[i-1]=='_' && i+1<name.size() && name[i+1]=='0') {
+      if(c=='V' && canV) {
+        if(at<cap) out[at++] = 'V';
+        at = appendDec(out, at, cap, iv);
+        ++i;
+        canV = false;
+        continue;
+        }
+      if(c=='C' && canC) {
+        if(at<cap) out[at++] = 'C';
+        at = appendDec(out, at, cap, ic);
+        ++i;
+        canC = false;
+        continue;
+        }
       }
+    if(at<cap)
+      out[at++] = c;
+    }
+  return at;
+  }
+
+} // namespace
+
+#ifdef __3DS__
+static bool loadLazyTextureDds3ds(const void* resolvedNode, std::vector<uint8_t>& out) {
+  const auto* entry = static_cast<const zenkit::VfsNode*>(resolvedNode);
+  if(entry==nullptr)
+    return false;
+  auto reader = entry->open_read();
+  if(reader==nullptr)
+    return false;
+  try {
+    if(FileExt::hasExt(entry->name(),"TEX")) {
+      zenkit::Texture tex;
+      tex.load(reader.get());
+      auto dds = zenkit::to_dds(tex);
+      out.resize(dds.size());
+      if(!dds.empty())
+        std::memcpy(out.data(), dds.data(), dds.size());
+      } else {
+      reader->seek(0, zenkit::Whence::END);
+      const size_t sz = size_t(reader->tell());
+      reader->seek(0, zenkit::Whence::BEG);
+      out.resize(sz);
+      if(sz!=0 && reader->read(out.data(), sz)!=sz)
+        return false;
+      }
+    return true;
+    }
+  catch(...) {
+    return false;
     }
   }
+#endif
 
 Resources::Resources(Tempest::Device &device)
   : dev(device) {
   inst=this;
+  PortEngine::ogClearVfsCache();
+  clearLookupCaches();
 
   static const uint16_t index[] = {
       0, 1, 2, 0, 2, 3,
@@ -102,8 +359,7 @@ Resources::Resources(Tempest::Device &device)
     }
 
   DmLoader_addResolver(dmLoader, [](void* ctx, char const* name, size_t* len) -> void* {
-      auto* slf = reinterpret_cast<Resources*>(ctx);
-      auto* node = slf->gothicAssets.find(name);
+      auto* node = PortEngine::ogFindVfs(name);
 
       if (node == nullptr) {
         return nullptr;
@@ -123,6 +379,7 @@ Resources::Resources(Tempest::Device &device)
   }
 
 void Resources::mountVdfs(const std::vector<std::u16string>& vdfs) {
+  PortEngine::ogClearVfsCache();
   std::vector<Archive> archives;
   for(auto& file:vdfs) {
     Archive ar;
@@ -159,11 +416,13 @@ void Resources::mountVdfs(const std::vector<std::u16string>& vdfs) {
       Log::e("unable to load archive: \"", TextCodec::toUtf8(i.name), "\", reason: ", err.what());
       }
     }
+  PortEngine::ogClearVfsCache();
   }
 
 void Resources::mountWork(const std::filesystem::path& path) {
   inst->gothicAssets.mkdir("/_work");
   inst->gothicAssets.mount_host(path, "/_work", zenkit::VfsOverwriteBehavior::NONE);
+  PortEngine::ogClearVfsCache();
   }
 
 void Resources::unloadAll() {
@@ -171,7 +430,11 @@ void Resources::unloadAll() {
 
   std::lock_guard musicGuard(inst->musicSync);
   std::lock_guard<std::recursive_mutex> g(inst->sync);
+#ifndef __3DS__
   inst->gothicAssets = zenkit::Vfs();
+  PortEngine::ogClearVfsCache();
+#endif
+  clearLookupCaches();
   inst->texCache.clear();
   inst->pixCache.clear();
   inst->aniMeshCache.clear();
@@ -193,14 +456,14 @@ Resources::~Resources() {
 
 bool Resources::hasFile(std::string_view name) {
   std::lock_guard<std::recursive_mutex> g(inst->sync);
-  return inst->gothicAssets.find(name) != nullptr;
+  return PortEngine::ogFindVfs(name) != nullptr;
   }
 
 bool Resources::getFileData(std::string_view name, std::vector<uint8_t> &dat) {
   std::lock_guard<std::recursive_mutex> g(inst->sync);
   dat.clear();
 
-  const auto* entry = Resources::vdfsIndex().find(name);
+  const auto* entry = PortEngine::ogFindVfs(name);
   if(entry==nullptr)
     return false;
 
@@ -222,14 +485,14 @@ std::vector<uint8_t> Resources::getFileData(std::string_view name) {
   }
 
 std::unique_ptr<zenkit::Read> Resources::getFileBuffer(std::string_view name) {
-  const auto* entry = Resources::vdfsIndex().find(name);
+  const auto* entry = PortEngine::ogFindVfs(name);
   if (entry == nullptr)
     throw std::runtime_error("failed to open resource: " + std::string{name});
   return entry->open_read();
   }
 
 std::unique_ptr<zenkit::ReadArchive> Resources::openReader(std::string_view name, std::unique_ptr<zenkit::Read>& read) {
-  const auto* entry = Resources::vdfsIndex().find(name);
+  const auto* entry = PortEngine::ogFindVfs(name);
   if(entry == nullptr)
     throw std::runtime_error("failed to open resource: " + std::string{name});
   auto buf = entry->open_read();
@@ -350,20 +613,54 @@ Tempest::Texture2d* Resources::implLoadTexture(std::string_view cname, bool forc
   if(cname.empty())
     return nullptr;
 
+  auto& st = PortEngine::loadStats();
+  const uint64_t keyHash = texKeyHash(cname);
+  TexNameSlot* slot = forceMips ? nullptr : &gTexNameCache[keyHash & 127u];
+  if(slot!=nullptr && slot->valid && slot->hash==keyHash &&
+     slot->name.size()==cname.size() &&
+     (cname.empty() || std::memcmp(slot->name.data(), cname.data(), cname.size())==0)) {
+    ++st.texHit.count;
+    return const_cast<Texture2d*>(slot->tex);
+    }
+
   //TODO: __cpp_lib_generic_unordered_lookup
   std::string name = std::string(cname);
   auto it=texCache.find(name);
-  if(it!=texCache.end())
-    return it->second.get();
+  if(it!=texCache.end()) {
+    ++st.texHit.count;
+    Texture2d* ret = it->second.get();
+    if(slot!=nullptr) {
+      slot->valid = true;
+      slot->hash  = keyHash;
+      slot->name  = name;
+      slot->tex   = ret;
+      }
+    return ret;
+    }
 
+  const double t0 = PortEngine::ogTimeMs();
   auto tex = implLoadTextureUncached(cname, forceMips);
+  ++st.texMiss.count;
+  st.texMiss.ms += PortEngine::ogTimeMs() - t0;
   if(!tex.isEmpty()) {
     std::unique_ptr<Texture2d> t{new Texture2d(std::move(tex))};
     Texture2d* ret=t.get();
     texCache[std::move(name)] = std::move(t);
+    if(slot!=nullptr) {
+      slot->valid = true;
+      slot->hash  = keyHash;
+      slot->name.assign(cname.data(), cname.size());
+      slot->tex   = ret;
+      }
     return ret;
     }
   texCache[std::move(name)] = nullptr;
+  if(slot!=nullptr) {
+    slot->valid = true;
+    slot->hash  = keyHash;
+    slot->name.assign(cname.data(), cname.size());
+    slot->tex   = nullptr;
+    }
   return nullptr;
   }
 
@@ -376,7 +673,42 @@ Texture2d Resources::implLoadTextureUncached(std::string_view name, bool forceMi
     nameAlt.resize(nameAlt.size() + 2);
     std::memcpy(&nameAlt[0]+nameAlt.size()-6, "-C.TEX", 6);
 
-    if(const auto* entry = Resources::vdfsIndex().find(nameAlt)) {
+    if(const auto* entry = PortEngine::ogFindVfs(nameAlt)) {
+#ifdef __3DS__
+      // The header has dimensions/format for Material::loadAlphaFunc and UI;
+      // the compressed pixels are only read the first time the renderer
+      // actually binds this texture. Most loaded materials are out of view
+      // at startup and never pay for the VDF read or ETC1 lookup.
+      bool lazyOk = false;
+      uint32_t lw = 0, lh = 0, lfmt = 0;
+      PortEngine::VfsTinyPrefetch tinyRead;
+      try {
+        auto hdr = entry->open_read();
+        unsigned char b[20] = {};
+        if(hdr!=nullptr && hdr->read(b,sizeof(b))==sizeof(b) &&
+           b[0]=='Z' && b[1]=='T' && b[2]=='E' && b[3]=='X') {
+          auto rd32 = [&](size_t o) -> uint32_t {
+            return uint32_t(b[o]) | (uint32_t(b[o+1])<<8) |
+                   (uint32_t(b[o+2])<<16) | (uint32_t(b[o+3])<<24);
+            };
+          const uint32_t ver = rd32(4);
+          lfmt = rd32(8);
+          lw   = rd32(12);
+          lh   = rd32(16);
+          lazyOk = (ver==0 && lw>0 && lh>0 && lw<=8192 && lh<=8192 && lfmt>=0x0Au && lfmt<=0x0Eu);
+          }
+        }
+      catch(...) {
+        lazyOk = false;
+        }
+      if(lazyOk) {
+        Tempest::TextureFormat tf = Tempest::TextureFormat::RGBA8;
+        if(lfmt==0x0Au) tf = Tempest::TextureFormat::DXT1;
+        else if(lfmt==0x0Bu || lfmt==0x0Cu) tf = Tempest::TextureFormat::DXT3; // DXT2/DXT3
+        else if(lfmt==0x0Du || lfmt==0x0Eu) tf = Tempest::TextureFormat::DXT5; // DXT4/DXT5
+        return PortEngine::createLazyTexture3ds(entry, lw, lh, uint32_t(tf), &loadLazyTextureDds3ds);
+        }
+#endif
       zenkit::Texture tex;
 
       auto reader = entry->open_read();
@@ -409,7 +741,7 @@ Texture2d Resources::implLoadTextureUncached(std::string_view name, bool forceMi
       }
     }
 
-  if(auto* entry = Resources::vdfsIndex().find(name)) {
+  if(auto* entry = PortEngine::ogFindVfs(name)) {
     auto reader = entry->open_read();
     return implLoadTextureUncached(name, *reader, forceMips);
     }
@@ -444,55 +776,94 @@ ProtoMesh* Resources::implLoadMesh(std::string_view name) {
   if(name.size()==0)
     return nullptr;
 
+  auto& st   = PortEngine::loadStats();
+  const uint64_t keyHash = texKeyHash(name);
+  MeshSlot& slot = gMeshCache[keyHash & 255u];
+  if(slot.valid && slot.hash==keyHash && slot.name.size()==name.size() &&
+     std::memcmp(slot.name.data(), name.data(), name.size())==0) {
+    ++st.meshHit.count;
+    return slot.mesh;
+    }
+
   auto cname = std::string(name);
   auto it    = aniMeshCache.find(cname);
-  if(it!=aniMeshCache.end())
-    return it->second.get();
+  if(it!=aniMeshCache.end()) {
+    ++st.meshHit.count;
+    ProtoMesh* ret = it->second.get();
+    slot.valid = true;
+    slot.hash  = keyHash;
+    slot.name  = cname;
+    slot.mesh  = ret;
+    return ret;
+    }
 
+  const double t0 = PortEngine::ogTimeMs();
   auto  t   = implLoadMeshMain(cname);
+  ++st.meshMiss.count;
+  st.meshMiss.ms += PortEngine::ogTimeMs() - t0;
   auto  ret = t.get();
   aniMeshCache[cname] = std::move(t);
+  slot.valid = true;
+  slot.hash  = keyHash;
+  slot.name  = cname;
+  slot.mesh  = ret;
   if(ret==nullptr)
     Log::e("unable to load mesh \"",cname,"\"");
   return ret;
   }
 
 std::unique_ptr<ProtoMesh> Resources::implLoadMeshMain(std::string name) {
+  auto& st = PortEngine::loadStats();
+  auto bump = [&](PortEngine::LoadStat& s, double t0) {
+    ++s.count;
+    s.ms += PortEngine::ogTimeMs() - t0;
+    };
+
   if(FileExt::hasExt(name,"3DS")) {
     FileExt::exchangeExt(name,"3DS","MRM");
 
-    const auto* entry = Resources::vdfsIndex().find(name);
+    const auto* entry = PortEngine::ogFindVfs(name);
     if(entry == nullptr)
       return nullptr;
 
     zenkit::MultiResolutionMesh zmsh;
 
+    const double tParse = PortEngine::ogTimeMs();
     auto reader = entry->open_read();
     zmsh.load(reader.get());
+    bump(st.meshParse, tParse);
 
     if(zmsh.sub_meshes.empty())
       return nullptr;
 
+    const double tBuild = PortEngine::ogTimeMs();
     PackedMesh packed(zmsh,PackedMesh::PK_Visual);
-    return std::unique_ptr<ProtoMesh>{new ProtoMesh(std::move(packed),name)};
+    std::unique_ptr<ProtoMesh> ret{new ProtoMesh(std::move(packed),name)};
+    bump(st.meshBuild, tBuild);
+    return ret;
     }
 
   if(FileExt::hasExt(name,"MMS") || FileExt::hasExt(name,"MMB")) {
     FileExt::exchangeExt(name,"MMS","MMB");
 
-    const auto* entry = Resources::vdfsIndex().find(name);
+    const auto* entry = PortEngine::ogFindVfs(name);
     if(entry == nullptr)
       throw std::runtime_error("failed to open resource: " + name);
 
     zenkit::MorphMesh zmm;
+    const double tParse = PortEngine::ogTimeMs();
     auto reader = entry->open_read();
     zmm.load(reader.get());
+    bump(st.meshParse, tParse);
 
     if(zmm.mesh.sub_meshes.empty())
       return nullptr;
 
+    const double tBuild = PortEngine::ogTimeMs();
     PackedMesh packed(zmm.mesh,PackedMesh::PK_VisualMorph);
-    return std::unique_ptr<ProtoMesh>{new ProtoMesh(std::move(packed),zmm.animations,name)};
+    std::unique_ptr<ProtoMesh> ret{new ProtoMesh(std::move(packed),zmm.animations,name)};
+    bump(st.meshBuild, tBuild);
+    return ret;
     }
 
   if(FileExt::hasExt(name,"MDS")) {
@@ -510,40 +881,51 @@ std::unique_ptr<ProtoMesh> Resources::implLoadMeshMain(std::string name) {
       mdhName = name;
     FileExt::assignExt(mdhName,"MDH");
 
-    if(const auto* entryMdh = Resources::vdfsIndex().find(mdhName)) {
+    if(const auto* entryMdh = PortEngine::ogFindVfs(mdhName)) {
       // Find a MDH hirarchy file and separate mesh
       zenkit::ModelHierarchy mdh;
+      const double tParse = PortEngine::ogTimeMs();
       auto reader = entryMdh->open_read();
       mdh.load(reader.get());
+      bump(st.meshParse, tParse);
 
-      std::unique_ptr<Skeleton> sk{new Skeleton(mdh,anim,name)};
+      std::unique_ptr<Skeleton> sk;
       std::unique_ptr<ProtoMesh> t;
-
-      if(const auto* entry = Resources::vdfsIndex().find(mesh)) {
+      zenkit::ModelMesh mdm {};
+      bool haveMdm = false;
+      if(const auto* entry = PortEngine::ogFindVfs(mesh)) {
+        const double tMdm = PortEngine::ogTimeMs();
         auto reader = entry->open_read();
-
-        zenkit::ModelMesh mdm {};
         mdm.load(reader.get());
-        t.reset(new ProtoMesh(mdm,std::move(sk),name));
+        bump(st.meshParse, tMdm);
+        haveMdm = true;
         }
+      const double tBuild = PortEngine::ogTimeMs();
+      sk.reset(new Skeleton(mdh,anim,name));
+      if(haveMdm)
+        t.reset(new ProtoMesh(mdm,std::move(sk),name));
       else
         t.reset(new ProtoMesh(mdh,std::move(sk),name));
-
+      bump(st.meshBuild, tBuild);
       return t;
       }
 
     // MDL files contain both the hirarchy and mesh, try to find one as a fallback
     FileExt::exchangeExt(mdhName,"MDH","MDL");
-    if(const auto* entryMdl = Resources::vdfsIndex().find(mdhName)) {
+    if(const auto* entryMdl = PortEngine::ogFindVfs(mdhName)) {
       if(entryMdl==nullptr)
         throw std::runtime_error("failed to open resource: " + mdhName);
 
       zenkit::Model mdm;
+      const double tParse = PortEngine::ogTimeMs();
       auto reader = entryMdl->open_read();
       mdm.load(reader.get());
+      bump(st.meshParse, tParse);
 
+      const double tBuild = PortEngine::ogTimeMs();
       std::unique_ptr<Skeleton> sk{new Skeleton(mdm.hierarchy,anim,name)};
       std::unique_ptr<ProtoMesh> t{new ProtoMesh(mdm,std::move(sk),name)};
+      bump(st.meshBuild, tBuild);
       return t;
       }
     }
@@ -551,34 +933,36 @@ std::unique_ptr<ProtoMesh> Resources::implLoadMeshMain(std::string name) {
   if(FileExt::hasExt(name,"MDM") || FileExt::hasExt(name,"ASC")) {
     FileExt::exchangeExt(name,"ASC","MDM");
 
-    if(!hasFile(name))
-      return nullptr;
-
-    const auto* entry = Resources::vdfsIndex().find(name);
+    const auto* entry = PortEngine::ogFindVfs(name);
     if(entry == nullptr)
       return nullptr;
 
     zenkit::ModelMesh mdm;
+    const double tParse = PortEngine::ogTimeMs();
     auto reader = entry->open_read();
     mdm.load(reader.get());
+    bump(st.meshParse, tParse);
 
+    const double tBuild = PortEngine::ogTimeMs();
     std::unique_ptr<ProtoMesh> t{new ProtoMesh(std::move(mdm),nullptr,name)};
+    bump(st.meshBuild, tBuild);
     return t;
     }
 
   if(FileExt::hasExt(name,"MDL")) {
-    if(!hasFile(name))
-      return nullptr;
-
-    const auto* entry = Resources::vdfsIndex().find(name);
+    const auto* entry = PortEngine::ogFindVfs(name);
     if(entry == nullptr)
-      throw std::runtime_error("failed to open resource: " + name);
+      return nullptr;
     zenkit::Model mdm;
+    const double tParse = PortEngine::ogTimeMs();
     auto reader = entry->open_read();
     mdm.load(reader.get());
+    bump(st.meshParse, tParse);
 
+    const double tBuild = PortEngine::ogTimeMs();
     std::unique_ptr<Skeleton> sk{new Skeleton(mdm.hierarchy,nullptr,name)};
     std::unique_ptr<ProtoMesh> t{new ProtoMesh(mdm,std::move(sk),name)};
+    bump(st.meshBuild, tBuild);
     return t;
     }
 
@@ -601,7 +985,7 @@ PfxEmitterMesh* Resources::implLoadEmiterMesh(std::string_view name) {
   if(FileExt::hasExt(cname,"3DS")) {
     FileExt::exchangeExt(cname,"3DS","MRM");
 
-    const auto* entry = Resources::vdfsIndex().find(cname);
+    const auto* entry = PortEngine::ogFindVfs(cname);
     if (entry == nullptr) return nullptr;
     zenkit::MultiResolutionMesh zmsh;
     auto reader = entry->open_read();
@@ -616,12 +1000,9 @@ PfxEmitterMesh* Resources::implLoadEmiterMesh(std::string_view name) {
     }
 
   if(FileExt::hasExt(name,"MDM")) {
-    if(!hasFile(name))
-      return nullptr;
-
-    const auto* entry = Resources::vdfsIndex().find(cname);
+    const auto* entry = PortEngine::ogFindVfs(cname);
     if(entry == nullptr)
-      throw std::runtime_error("failed to open resource: " + cname);
+      return nullptr;
     zenkit::ModelMesh mdm;
     auto reader = entry->open_read();
     mdm.load(reader.get());
@@ -683,11 +1064,12 @@ std::unique_ptr<Animation> Resources::implLoadAnimation(std::string name) {
   if(Gothic::inst().version().game==2)
     FileExt::exchangeExt(name,"MDS","MSB");
 
-  const auto* entry = Resources::vdfsIndex().find(name);
+  const auto* entry = PortEngine::ogFindVfs(name);
   if(entry == nullptr)
     return nullptr;
 
   if(FileExt::hasExt(name,"MSB") || FileExt::hasExt(name,"MDS")) {
+    ++PortEngine::loadStats().mdsLoad.count;
     zenkit::ModelScript mds;
     auto reader = entry->open_read();
     mds.load(reader.get());
@@ -761,7 +1143,7 @@ GthFont &Resources::implLoadFont(std::string_view name, FontType type, const flo
       break;
     }
 
-  const auto* entry = Resources::vdfsIndex().find(fnt);
+  const auto* entry = PortEngine::ogFindVfs(fnt);
   if(entry == nullptr) {
     Log::e("failed to open resource: ", fnt);
     // throw std::runtime_error("failed to open resource: " + std::string{fnt});
@@ -809,29 +1191,46 @@ const Texture2d* Resources::loadTexture(Tempest::Color color) {
 const Texture2d *Resources::loadTexture(std::string_view name, int32_t iv, int32_t ic) {
   if(name.size()>=128)
     return loadTexture(name);
+  if(inst==nullptr)
+    return nullptr;
 
-  char v[16]={};
-  char c[16]={};
-  char buf1[128]={};
-  char buf2[128]={};
+  std::lock_guard<std::recursive_mutex> g(inst->sync);
+  uint64_t h = texKeyHash(name);
+  h = (h ^ (uint64_t(uint32_t(iv)) * 0x9e3779b97f4a7c15ull)) * 1099511628211ull;
+  h = (h ^ (uint64_t(uint32_t(ic)) * 0xbf58476d1ce4e5b9ull)) * 1099511628211ull;
+  TexVarSlot& slot = gTexVarCache[h & 127u];
+  if(slot.valid && slot.hash==h && slot.iv==iv && slot.ic==ic &&
+     slot.name.size()==name.size() &&
+     (name.empty() || std::memcmp(slot.name.data(), name.data(), name.size())==0)) {
+    ++PortEngine::loadStats().texHit.count;
+    return slot.tex;
+    }
 
-  std::snprintf(v,sizeof(v),"V%d",iv);
-  std::snprintf(c,sizeof(c),"C%d",ic);
-  std::snprintf(buf1,sizeof(buf1),"%.*s",int(name.size()),name.data());
-
-  emplaceTag(buf1,'V');
-  std::snprintf(buf2,sizeof(buf2),buf1,v);
-
-  emplaceTag(buf2,'C');
-  std::snprintf(buf1,sizeof(buf1),buf2,c);
-
-  return loadTexture(buf1);
+  char buf[128] = {};
+  const size_t len = formatTextureVariant(name, iv, ic, buf, sizeof(buf)-1);
+  const Texture2d* ret = inst->implLoadTexture(std::string_view(buf, len), false);
+  slot.valid = true;
+  slot.hash  = h;
+  slot.iv    = iv;
+  slot.ic    = ic;
+  slot.name.clear();
+  if(!name.empty())
+    slot.name.assign(name.data(), name.size());
+  slot.tex   = ret;
+  return ret;
   }
 
 std::vector<const Texture2d*> Resources::loadTextureAnim(std::string_view name) {
   std::vector<const Texture2d*> ret;
-  if(name.find("_A0")==std::string::npos &&
-     name.find("_a0")==std::string::npos)
+  ++PortEngine::loadStats().texAnim.count;
+  bool hasAnimTag = false;
+  for(size_t i=0; i+2<name.size(); ++i) {
+    if(name[i]=='_' && (name[i+1]=='A' || name[i+1]=='a') && name[i+2]=='0') {
+      hasAnimTag = true;
+      break;
+      }
+    }
+  if(!hasAnimTag)
     return ret;
 
   for(int id=0; ; ++id) {
@@ -871,7 +1270,36 @@ Texture2d Resources::loadTexturePm(const Pixmap &pm) {
   }
 
 Material Resources::loadMaterial(const zenkit::Material& src, bool enableAlphaTest) {
-  return Material(src,enableAlphaTest);
+  if(inst==nullptr)
+    return Material(src,enableAlphaTest);
+  auto& st = PortEngine::loadStats();
+  const uint64_t h = matKeyHash(src,enableAlphaTest);
+  std::lock_guard<std::recursive_mutex> g(inst->sync);
+  MatSlot& slot = gMatCache[h & 255u];
+  if(slot.valid && slot.hash==h && matSame(slot,src,enableAlphaTest)) {
+    ++st.matHit.count;
+    return slot.mat;
+    }
+  ++st.matMiss.count;
+  Material mat(src,enableAlphaTest);
+  slot.valid     = true;
+  slot.hash      = h;
+  slot.name      = src.name;
+  slot.texture   = src.texture;
+  slot.fpsBits   = floatBits(src.texture_anim_fps);
+  slot.mapDirXBits = floatBits(src.texture_anim_map_dir.x);
+  slot.mapDirYBits = floatBits(src.texture_anim_map_dir.y);
+  slot.waveAmpBits = floatBits(src.wave_max_amplitude);
+  slot.group     = uint8_t(src.group);
+  slot.alphaFunc = uint8_t(src.alpha_func);
+  slot.animMapMode = uint8_t(src.texture_anim_map_mode);
+  slot.waveMode  = uint8_t(src.wave_mode);
+  slot.r = src.color.r; slot.g = src.color.g;
+  slot.b = src.color.b; slot.a = src.color.a;
+  slot.envMap    = src.environment_mapping;
+  slot.alphaTest = enableAlphaTest;
+  slot.mat       = mat;
+  return mat;
   }
 
 const ProtoMesh* Resources::loadMesh(std::string_view name) {
@@ -889,23 +1317,125 @@ const PfxEmitterMesh* Resources::loadEmiterMesh(std::string_view name) {
   }
 
 const Skeleton* Resources::loadSkeleton(std::string_view name) {
-  auto s = Resources::loadMesh(name);
-  if(s==nullptr)
+  if(name.empty() || inst==nullptr)
     return nullptr;
-  return s->skeleton.get();
+  std::lock_guard<std::recursive_mutex> g(inst->sync);
+  auto& st = PortEngine::loadStats();
+  const uint64_t keyHash = texKeyHash(name);
+  SkelSlot& slot = gSkelCache[keyHash & 63u];
+  if(slot.valid && slot.hash==keyHash && slot.name.size()==name.size() &&
+     std::memcmp(slot.name.data(), name.data(), name.size())==0) {
+    ++st.skelHit.count;
+    return slot.skel;
+    }
+
+  auto storeSlot = [&](const Skeleton* sk) {
+    slot.valid = true;
+    slot.hash  = keyHash;
+    slot.name.clear();
+    if(!name.empty())
+      slot.name.assign(name.data(), name.size());
+    slot.skel  = sk;
+    return sk;
+    };
+
+  // A previously created skeleton-only entry (MDS path) stays authoritative
+  // even if the full mesh gets loaded later, so callers always see one
+  // Skeleton pointer per name.
+  auto cname = std::string(name);
+  auto& mdsCache = inst->skeletonCache;
+  auto sit = mdsCache.find(cname);
+  if(sit!=mdsCache.end()) {
+    ++st.skelHit.count;
+    return storeSlot(sit->second.get());
+    }
+
+  // If the full mesh was already loaded under this name, reuse its skeleton
+  // (same pointer identity as before).
+  auto mit = inst->aniMeshCache.find(cname);
+  if(mit!=inst->aniMeshCache.end()) {
+    ++st.skelHit.count;
+    return storeSlot(mit->second ? mit->second->skeleton.get() : nullptr);
+    }
+  if(!FileExt::hasExt(name,"MDS")) {
+    auto s = Resources::loadMesh(name);
+    const Skeleton* sk = s!=nullptr ? s->skeleton.get() : nullptr;
+    if(sk!=nullptr) ++st.skelHit.count; else ++st.skelMiss.count;
+    return storeSlot(sk);
+    }
+
+  auto& cache = mdsCache;
+
+  const double t0 = PortEngine::ogTimeMs();
+  auto anim = Resources::loadAnimation(name);
+  if(anim==nullptr) {
+    ++st.skelMiss.count;
+    st.skelMiss.ms += PortEngine::ogTimeMs() - t0;
+    cache[cname] = nullptr;
+    return storeSlot(nullptr);
+    }
+
+  auto mdhName = std::string(anim->defaultMesh());
+  if(mdhName.empty())
+    mdhName = cname;
+  FileExt::assignExt(mdhName,"MDH");
+
+  std::unique_ptr<Skeleton> sk;
+  if(const auto* entryMdh = PortEngine::ogFindVfs(mdhName)) {
+    zenkit::ModelHierarchy mdh;
+    auto reader = entryMdh->open_read();
+    mdh.load(reader.get());
+    sk.reset(new Skeleton(mdh,anim,name));
+    } else {
+    FileExt::exchangeExt(mdhName,"MDH","MDL");
+    if(const auto* entryMdl = PortEngine::ogFindVfs(mdhName)) {
+      zenkit::Model mdm;
+      auto reader = entryMdl->open_read();
+      mdm.load(reader.get());
+      sk.reset(new Skeleton(mdm.hierarchy,anim,name));
+      }
+    }
+  ++st.skelMiss.count;
+  st.skelMiss.ms += PortEngine::ogTimeMs() - t0;
+  const Skeleton* ret = sk.get();
+  cache[cname] = std::move(sk);
+  return storeSlot(ret);
   }
 
 const Animation* Resources::loadAnimation(std::string_view name) {
-  auto cname = std::string(name);
-
+  if(inst==nullptr)
+    return nullptr;
+  auto& st   = PortEngine::loadStats();
+  const uint64_t keyHash = texKeyHash(name);
   std::lock_guard<std::recursive_mutex> g(inst->sync);
+  AnimSlot& slot = gAnimCache[keyHash & 127u];
+  if(slot.valid && slot.hash==keyHash && slot.name.size()==name.size() &&
+     (name.empty() || std::memcmp(slot.name.data(),name.data(),name.size())==0)) {
+    ++st.animHit.count;
+    return slot.anim;
+    }
+  auto cname = std::string(name);
   auto& cache = inst->animCache;
   auto it=cache.find(cname);
-  if(it!=cache.end())
-    return it->second.get();
+  if(it!=cache.end()) {
+    ++st.animHit.count;
+    const Animation* ret = it->second.get();
+    slot.valid = true;
+    slot.hash  = keyHash;
+    slot.name  = cname;
+    slot.anim  = ret;
+    return ret;
+    }
+  const double t0 = PortEngine::ogTimeMs();
   auto t       = inst->implLoadAnimation(cname);
+  ++st.animMiss.count;
+  st.animMiss.ms += PortEngine::ogTimeMs() - t0;
   auto ret     = t.get();
   cache[cname] = std::move(t);
+  slot.valid = true;
+  slot.hash  = keyHash;
+  slot.name  = std::move(cname);
+  slot.anim  = ret;
   return ret;
   }
 
@@ -998,7 +1528,7 @@ const Resources::VobTree* Resources::implLoadVobBundle(std::string_view filename
 
   std::vector<std::shared_ptr<zenkit::VirtualObject>> bundle;
   try {
-    const auto* entry = Resources::vdfsIndex().find(cname);
+    const auto* entry = PortEngine::ogFindVfs(cname);
     if(entry == nullptr)
       throw std::runtime_error("failed to open resource: " + cname);
 

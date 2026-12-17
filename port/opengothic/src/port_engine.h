@@ -65,6 +65,11 @@ void bindCpuStorage(const Tempest::StorageBuffer& buf, const void* data, size_t 
 // Console-only: builds/caches an ETC1 texture directly from DDS bytes without
 // temp copies through MemReader/Pixmap.
 Tempest::Texture2d textureFromDds3ds(const void* data, size_t size);
+using LazyTexLoader = bool (*)(const void* resolvedNode, std::vector<uint8_t>& out);
+// Creates a texture placeholder carrying the header dimensions/format; the
+// DDS data is read and cached only when the renderer actually binds it.
+Tempest::Texture2d createLazyTexture3ds(const void* resolvedNode, uint32_t w, uint32_t h,
+                                        uint32_t format, LazyTexLoader loader);
 #endif
 
 // Converts/caches a Tempest texture as a renderer texture (ETC1 cache on the

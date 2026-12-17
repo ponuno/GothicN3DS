@@ -83,6 +83,9 @@ public:
 	void build(const zenkit::Mesh& mesh);
 
 	bool active() const { return !chunks_.empty(); }
+	// Bumped whenever the terrain geometry is rebuilt (or cleared), so that
+	// caches keyed by chunk index can be dropped/recreated safely.
+	uint32_t revision() const { return revision_; }
 	const std::vector<TerrainVertex>& vertices() const { return vertices_; }
 	const std::vector<uint16_t>& indices() const { return indices_; }
 	const std::vector<TerrainChunk>& chunks() const { return chunks_; }
@@ -99,6 +102,7 @@ private:
 	std::vector<std::unique_ptr<Material>> loaded_;
 	float min_[3] = {};
 	float max_[3] = {};
+	uint32_t revision_ = 0;
 };
 
 Terrain& terrain();

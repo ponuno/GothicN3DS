@@ -30,6 +30,8 @@ class PortUi;
 
 struct OpenGothicConfig {
 	const char* pakPath = nullptr;     // optional G3PK data.pak (with vfs/ + baked assets)
+	const char* legacyPakPath = nullptr; // G3PK with baked Legacy G3WD/G3CH assets (defaults to pakPath)
+	bool legacyWorld = true;           // draw the static baked world with Legacy g3::World
 	const char* uiPakPath = nullptr;   // optional G3PK data.pak for legacy UI assets (defaults to pakPath)
 	const char* vfsRoot = nullptr;     // already materialized OpenGothic root
 	const char* tempParent = nullptr;  // optional parent directory for materialization
@@ -118,6 +120,8 @@ public:
 	const g3::Settings& settings() const;
 	void applySettings();
 	bool saveSettings();
+	bool quickSave();
+	bool quickLoad();
 	bool menuOpen() const;
 	void openMenu();
 	void closeMenu();

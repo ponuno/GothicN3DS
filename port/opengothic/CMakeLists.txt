@@ -120,10 +120,12 @@ add_library(g3og_port OBJECT
     src/baked_model.cpp
     src/og_runtime.cpp
     src/og_world.cpp
+    src/og_loadstats.cpp
     src/og_terrain.cpp
     src/og_ui.cpp
     src/og_instancestorage.cpp
     src/og_presenter.cpp
+    src/og_legacy.cpp
     ${TEMPEST_PURE_SOURCES})
 set_target_properties(g3og_port PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(g3og_port PUBLIC

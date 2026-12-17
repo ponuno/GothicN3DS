@@ -85,6 +85,10 @@ struct StreamConfig {
 	// calling thread (no threads needed, but no smoother either).
 	bool background = false;
 	bool worker = true;
+	// A renderer embedded in another engine that owns gameplay collision does
+	// not need the chunk colliders. Skipping them removes a large CPU/heap cost
+	// from every chunk load.
+	bool skipCollision = false;
 	// Of a chunk in view only the clusters in view and this side of the fog's
 	// end are drawn. Off: the whole chunk, as before there were clusters (for
 	// comparing).

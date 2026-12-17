@@ -130,6 +130,7 @@ enum BlendMode { BLEND_OFF, BLEND_ALPHA, BLEND_ADD, BLEND_UNSET };
 FrameDesc gFrame;
 Texture* gBoundTexture = nullptr;
 Mesh* gBoundMesh = nullptr;
+bool gOgChunkValid = false;
 bool gTextured = true;
 bool gAlphaTest = false; // the material's own (cut-out)
 // Dissolving (setFade): the share of pixels drawn, 255 = all (off), and the
@@ -1007,11 +1008,15 @@ void shutdown() {
 }
 
 void releaseDestroyed() {
-	if (!gReady || gInFrame || (gDeadTextures.count == 0 && gDeadMeshes.count == 0)) return;
+	if (!gReady || gInFrame) return;
+#ifndef G3DS_OPENGOTHIC_RUNTIME
+	if (gDeadTextures.count == 0 && gDeadMeshes.count == 0) return;
+#endif
 	// An empty frame: C3D_FrameBegin returns once the GPU has finished
 	// everything submitted before, and ending a frame without draw calls
 	// submits nothing.
-	if (C3D_FrameBegin(0)) C3D_FrameEnd(GX_CMDLIST_FLUSH);
+	if (!C3D_FrameBegin(0)) return;
+	C3D_FrameEnd(GX_CMDLIST_FLUSH);
 	ogReapAllMeshes();
 	reap();
 }
@@ -1183,6 +1188,16 @@ void c3dSyncTopOnly(bool on) { gTopOnly = on; }
 
 // C3D_FrameBegin with the wait for the display: for the top screen alone when it runs faster than the bottom one.
 static bool frameBeginSynced() {
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+	// If simulation and command recording already crossed a refresh, only
+	// the GPU fence is needed. Keep the display wait on faster frames.
+	static u32 previousBlank = 0;
+	const u32 blank = C3D_FrameCounter(0);
+	if (blank == previousBlank) C3D_FrameSync();
+	if (!C3D_FrameBegin(0)) return false;
+	previousBlank = C3D_FrameCounter(0);
+	return true;
+#else
 	// Same synchronization as C3D_FRAME_SYNCDRAW, but with separate trace
 	// steps so the watchdog can distinguish a display wait from a stuck GPU.
 	g3::trace("gfx: waiting for display VBlank");
@@ -1196,6 +1211,7 @@ static bool frameBeginSynced() {
 	}
 	g3::trace("gfx: waiting for GPU command queue");
 	return C3D_FrameBegin(0);
+#endif
 }
 
 static void markSync() {
@@ -1479,6 +1495,7 @@ static void setSkinned(bool on) {
 
 void setChunkTransform(const float origin[3], float posScale, float uvScale, const ChunkFx* fx) {
 	if (!gInFrame) return;
+	gOgChunkValid = false;
 	// Lattice positions minus a lattice point: exact, here and in the shader.
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocChunk, origin[0] - gAnchor[0], origin[1] - gAnchor[1], origin[2] - gAnchor[2],
 	              posScale);
@@ -1612,6 +1629,9 @@ void drawSkinned(Mesh* m, u32 firstIndex, u32 indexCount, const SkinDraw& skin) 
 		return;
 	}
 	const float off[3] = {skin.origin[0] - gAnchor[0], skin.origin[1] - gAnchor[1], skin.origin[2] - gAnchor[2]};
+	// Both skin paths overwrite gLocChunk. The next world-space batch must
+	// restore its transform even if it matches the previous world batch.
+	gOgChunkValid = false;
 	setParams(skin.uvScale);
 	gLampsSent = false; // (the palette goes where the lamps were)
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocSkinLight, skin.light[0], skin.light[1], skin.light[2], 0.0f);
@@ -1675,7 +1695,6 @@ Mesh* gOgMerged = nullptr;
 bool gOgMergedActive = false;
 Mesh* gWriteMesh = nullptr;
 float gOgChunk[4] = {0, 0, 0, 0};
-bool gOgChunkValid = false;
 struct OgMeshRetire {
 	Mesh** items = nullptr;
 	u32 count = 0, capacity = 0;
@@ -1690,7 +1709,7 @@ OgMeshRetire gOgRetire[2];
 Mesh** gOgPoolItems = nullptr;
 u32   gOgPoolCount = 0, gOgPoolCap = 0;
 size_t gOgPoolBytes = 0;
-constexpr size_t kOgPoolBudget = 5u << 20;
+constexpr size_t kOgPoolBudget = 2560u << 10;
 constexpr u32    kOgPoolQuantum = 256;
 
 u32 ogRoundCap(u32 n, u32 maxCap) {

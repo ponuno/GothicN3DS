@@ -22,7 +22,10 @@
 #include "world/focus.h"
 #include "resources.h"
 #include "og_diag.h"
+#include "og_loadstats.h"
 #include "og_terrain.h"
+#include "og_legacy.h"
+#include "sys.h"
 
 const char* materialTag(ItemMaterial src) {
   switch(src) {
@@ -67,6 +70,7 @@ const char* materialTag(zenkit::MaterialGroup src) {
 
 World::World(GameSession& game, std::string_view file, bool startup, std::function<void(int)> loadProgress)
   :wname(std::move(file)), game(game), wsound(game,*this), wobj(*this) {
+  const double tWorld = g3::sys::timeMs();
   PortEngine::ogDiagMem("world begin");
   const auto* entry = Resources::vdfsIndex().find(wname);
 
@@ -81,31 +85,47 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     zenkit::World world;
     world.load(buf.get(), version().game == 1 ? zenkit::GameVersion::GOTHIC_1
                                               : zenkit::GameVersion::GOTHIC_2);
-    PortEngine::ogDiag("world parsed verts=%u idx=%u mats=%u vobs=%u",
+    PortEngine::ogDiag("world parsed verts=%u idx=%u mats=%u vobs=%u ms=%.0f",
                        unsigned(world.world_mesh.vertices.size()),
                        unsigned(world.world_mesh.polygons.vertex_indices.size()),
                        unsigned(world.world_mesh.materials.size()),
-                       unsigned(world.world_vobs.size()));
+                       unsigned(world.world_vobs.size()), g3::sys::timeMs() - tWorld);
     PortEngine::ogDiagMem("world zen loaded");
 
     loadProgress(20);
     auto& worldMesh = world.world_mesh;
 
 #ifdef __3DS__
+    const double tMesh = g3::sys::timeMs();
     // The console cannot hold OpenGothic's padded 64-vertex meshlets for the
     // full world. Keep a compact local-mesh landscape for rendering and give
     // WorldView a tiny bounding proxy so object rendering/camera bounds still
     // work unchanged.
-    PortEngine::terrain().build(worldMesh);
-    PortEngine::ogDiag("world terrain chunks=%u verts=%u idx=%u",
-                       unsigned(PortEngine::terrain().chunks().size()),
-                       unsigned(PortEngine::terrain().vertices().size()),
-                       unsigned(PortEngine::terrain().indices().size()));
-    PortEngine::ogDiagMem("world terrain built");
+    const bool useLegacyWorld = PortEngine::legacyWorldEnabled();
+    float legacyMn[3] = {0, 0, 0}, legacyMx[3] = {0, 0, 0};
+    if (useLegacyWorld) {
+      if (!worldMesh.vertices.empty()) {
+        for (int a = 0; a < 3; ++a) legacyMn[a] = 1e30f, legacyMx[a] = -1e30f;
+        for (const auto& v : worldMesh.vertices) {
+          legacyMn[0] = std::min(legacyMn[0], v.x); legacyMx[0] = std::max(legacyMx[0], v.x);
+          legacyMn[1] = std::min(legacyMn[1], v.y); legacyMx[1] = std::max(legacyMx[1], v.y);
+          legacyMn[2] = std::min(legacyMn[2], v.z); legacyMx[2] = std::max(legacyMx[2], v.z);
+        }
+      }
+      PortEngine::ogDiag("world terrain skipped: Legacy g3::World active");
+    } else {
+      PortEngine::terrain().build(worldMesh);
+      PortEngine::ogDiag("world terrain chunks=%u verts=%u idx=%u",
+                         unsigned(PortEngine::terrain().chunks().size()),
+                         unsigned(PortEngine::terrain().vertices().size()),
+                         unsigned(PortEngine::terrain().indices().size()));
+      PortEngine::ogDiag("world terrain ms=%.0f", g3::sys::timeMs() - tMesh);
+      PortEngine::ogDiagMem("world terrain built");
+    }
     // The visual-only arrays are already copied into the compact terrain.
     // Collision packing only needs vertices, triangle indices and material
     // indices, so release the feature/geometry copies before building Bullet.
-    std::vector<zenkit::VertexFeature>().swap(worldMesh.features);
+    worldMesh.features.shrink_to_fit();
     std::vector<zenkit::Polygon>().swap(worldMesh.geometry);
     std::vector<uint32_t>().swap(worldMesh.polygon_vertex_indices);
     std::vector<uint32_t>().swap(worldMesh.polygon_feature_indices);
@@ -117,13 +137,19 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     // Build collision before allocating the object renderer; release the raw
     // ZenKit mesh before converting the VOB tree to keep the peak below the
     // console heap.
+    const double tDyn = g3::sys::timeMs();
     wdynamic.reset(new DynamicWorld(this,worldMesh));
+    PortEngine::ogDiag("world dynamic ms=%.0f", g3::sys::timeMs() - tDyn);
     PortEngine::ogDiagMem("world dynamic built");
     world.world_mesh = zenkit::Mesh();
     PortEngine::ogDiagMem("world mesh freed");
     {
       float mn[3], mx[3];
-      PortEngine::terrain().bounds(mn, mx);
+      if (useLegacyWorld) {
+        for (int a = 0; a < 3; ++a) mn[a] = legacyMn[a], mx[a] = legacyMx[a];
+      } else {
+        PortEngine::terrain().bounds(mn, mx);
+      }
       zenkit::Mesh proxy;
       proxy.vertices.resize(3);
       proxy.vertices[0] = {mn[0], mn[1], mn[2]};
@@ -139,8 +165,10 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
       proxy.materials.resize(1);
       proxy.materials[0].group = zenkit::MaterialGroup::NONE;
       proxy.materials[0].alpha_func = zenkit::AlphaFunction::NONE;
+      const double tView = g3::sys::timeMs();
       PackedMesh vmesh(proxy,PackedMesh::PK_VisualLnd);
       wview.reset(new WorldView(vmesh, wname));
+      PortEngine::ogDiag("world view ms=%.0f", g3::sys::timeMs() - tView);
       PortEngine::ogDiagMem("world view built");
     }
 #else
@@ -182,12 +210,21 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     world.way_net.reset();
     buf.reset();
     PortEngine::ogDiagMem("world before vobs");
+    const double tVobs = g3::sys::timeMs();
     for(auto& vob:world.world_vobs)
       wobj.addRoot(vob,startup);
+    PortEngine::ogDiag("world vobs roots=%u ms=%.0f", unsigned(world.world_vobs.size()), g3::sys::timeMs() - tVobs);
+    // Vob trees copy everything they keep; release the raw ZenKit tree before
+    // the way-network index is built so the tight 3DS heap has room.
+    std::vector<std::shared_ptr<zenkit::VirtualObject>>().swap(world.world_vobs);
     PortEngine::ogDiagMem("world after vobs");
+    PortEngine::ogLoadStatsDump("world after vobs");
 
+    const double tWm = g3::sys::timeMs();
     wmatrix->buildIndex();
+    PortEngine::ogDiag("world waynet ms=%.0f total=%.0f", g3::sys::timeMs() - tWm, g3::sys::timeMs() - tWorld);
     loadProgress(100);
+    PortEngine::ogLoadStatsDump("world done");
     PortEngine::ogDiagMem("world done");
     }
   catch(const std::exception& e) {
@@ -232,14 +269,14 @@ void World::setPlayer(Npc* npc) {
   if(!npcPlayer->isDead()) {
     npcPlayer->resumeAiRoutine();
     }
-  
+
   npc->setProcessPolicy(NpcProcessPolicy::Player);
   npc->clearState(true);
   npc->clearAiQueue();
 
   for(size_t i=0;i<PERC_Count;++i)
     npc->setPerceptionDisable(PercType(i));
-  
+
   npcPlayer = npc;
   }
 

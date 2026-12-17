@@ -99,6 +99,7 @@ bool Canvas::init() {
 	_px = static_cast<u16*>(malloc(sizeof(u16) * W * H));
 	if (_px) memset(_px, 0, sizeof(u16) * W * H);
 	unclip();
+	markDirty(0, 0, W, H);
 	return _px != nullptr;
 }
 
@@ -116,6 +117,7 @@ void Canvas::clip(int x0, int y0, int x1, int y1) {
 
 void Canvas::blend(int x, int y, u32 rgba, int alpha) {
 	if (!_px || x < _cx0 || y < _cy0 || x >= _cx1 || y >= _cy1 || alpha <= 0) return;
+	markDirty(x, y, x + 1, y + 1);
 	u16& d = _px[y * W + x];
 	if (alpha >= 255) {
 		d = rgb565(rgba);
@@ -130,6 +132,7 @@ void Canvas::blend(int x, int y, u32 rgba, int alpha) {
 
 void Canvas::clear(u32 rgba) {
 	if (!_px) return;
+	markDirty(0, 0, W, H);
 	const u16 c = rgb565(rgba);
 	for (int i = 0; i < W * H; ++i) _px[i] = c;
 }
@@ -141,6 +144,9 @@ void Canvas::fill(int x0, int y0, int x1, int y1, u32 rgba) {
 	x1 = min(x1, _cx1);
 	y1 = min(y1, _cy1);
 	if (!_px || x1 <= x0 || y1 <= y0 || a == 0) return;
+	x0 = max(x0, _cx0); y0 = max(y0, _cy0); x1 = min(x1, _cx1); y1 = min(y1, _cy1);
+	if (x1 <= x0 || y1 <= y0) return;
+	markDirty(x0, y0, x1, y1);
 	if (a == 255) {
 		const u16 c = rgb565(rgba);
 		for (int y = y0; y < y1; ++y)
@@ -800,7 +806,7 @@ PanelCommand InventoryPanel::update(const PanelInput& in, const InventoryView& v
 					const int shift = _talkScroll < 1.2f ? 0 : _talkScroll < 1.2f + runFor ? int((_talkScroll - 1.2f) * 40.0f) : over;
 					if (shift != _talkShift) {
 						_talkShift = shift;
-						_dirty = true;
+						_talkScrollDirty = true;
 					}
 				} else if (_talkShift) {
 					_talkShift = 0;
@@ -1091,7 +1097,19 @@ void InventoryPanel::drawThing(int x, int y, int w, int h, i16 pic, u8 icon, u32
 
 bool InventoryPanel::draw(const InventoryView& v, bool force) {
 	refilter(v);
-	if (!_canvas.ready() || (!force && !_dirty && v.version == _drawnVersion)) return false;
+	if (!_canvas.ready()) return false;
+	if (!force && !_dirty && v.version == _drawnVersion) {
+		if (!_talkScrollDirty) return false;
+		if (_page == PAGE_DIALOG && v.talk.choosing && !_assigning) {
+			// The selected row has an opaque background. Scrolling its text
+			// needs neither a full-screen gradient nor a redraw of other rows.
+			_talkScrollDirty = false;
+			_canvas.unclip();
+			drawDialog(v, true);
+			return true;
+		}
+	}
+	_talkScrollDirty = false;
 	_dirty = false;
 	_drawnVersion = v.version;
 	_canvas.unclip();
@@ -1455,12 +1473,12 @@ void InventoryPanel::drawDoc(const InventoryView& v) {
 	keyHints(Canvas::W / 2, 214, hint, 3, TEXT_DIM);
 }
 
-void InventoryPanel::drawDialog(const InventoryView& v) {
+void InventoryPanel::drawDialog(const InventoryView& v, bool selectedOnly) {
 	// Only the ways to go on: the words (and who says them) are in the dialogue box
 	// on the top screen.
 	const TalkView& t = v.talk;
 	const int x0 = 6, x1 = Canvas::W - 6;
-	if (t.choosing && v.sheet.learn > 0) {
+	if (!selectedOnly && t.choosing && v.sheet.learn > 0) {
 		// What a teacher is paid in.
 		char lp[40];
 		snprintf(lp, sizeof(lp), tr("Очки обучения: %ld"), static_cast<long>(v.sheet.learn));
@@ -1470,6 +1488,7 @@ void InventoryPanel::drawDialog(const InventoryView& v) {
 		for (u32 k = u32(_talkTop); k < t.count && k < u32(TALK_ITEMS) && k < u32(_talkTop + TALK_ROWS); ++k) {
 			const int y = TALK_Y + int(k - u32(_talkTop)) * TALK_ROW;
 			const bool chosen = int(k) == _talkCursor;
+			if (selectedOnly && !chosen) continue;
 			if (chosen) {
 				_canvas.gradient(x0, y, x1, y + TALK_ROW - 2, SEL_TOP, SEL_BOTTOM);
 				_canvas.frame(x0, y, x1, y + TALK_ROW - 2, SEL_EDGE);
@@ -1487,7 +1506,7 @@ void InventoryPanel::drawDialog(const InventoryView& v) {
 			}
 		}
 		// (fix222: more ways above or below than the rows show)
-		if (_talkTop > 0 || t.count > u32(_talkTop + TALK_ROWS)) {
+		if (!selectedOnly && (_talkTop > 0 || t.count > u32(_talkTop + TALK_ROWS))) {
 			char more[24];
 			snprintf(more, sizeof(more), "%s%d/%d%s", _talkTop > 0 ? "^ " : "", _talkCursor + 1, int(t.count),
 			         t.count > u32(_talkTop + TALK_ROWS) ? " v" : "");

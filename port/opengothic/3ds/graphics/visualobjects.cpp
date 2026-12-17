@@ -1,4 +1,5 @@
 #include "visualobjects.h"
+#include "og_presenter.h"
 
 #include <Tempest/Log>
 #include <cassert>
@@ -167,6 +168,7 @@ void VisualObjects::updateInstance(size_t id, Matrix4x4* pos) {
   auto npos = Vec3(obj.pos[3][0], obj.pos[3][1], obj.pos[3][2]);
   if(clustersMem[cId].pos != npos) {
     clustersMem[cId].pos = npos;
+    PortEngine::invalidateClusterDistance(clustersMem,cId);
     clustersMem.markClusters(cId);
     }
   }
@@ -323,6 +325,7 @@ void VisualObjects::free(size_t id) {
 
   drawCmd.addClusters(obj.cmdId, -meshletCount);
   clustersMem.free(obj.clusterId, numCluster);
+  PortEngine::invalidateClusterDistance(clustersMem,obj.clusterId,numCluster);
   updateRtAs(id);
 
   if(obj.wind==zenkit::AnimationType::NONE)
@@ -358,6 +361,7 @@ uint32_t VisualObjects::clusterId(const PackedMesh::Cluster* cx, size_t firstMes
     return uint32_t(-1);
 
   const auto ret = clustersMem.alloc(cx, firstMeshlet, meshletCount, bucketId, commandId);
+  PortEngine::invalidateClusterDistance(clustersMem,uint32_t(ret),uint32_t(meshletCount));
   drawCmd.addClusters(commandId, uint32_t(meshletCount));
   return uint32_t(ret);
   }
@@ -367,6 +371,7 @@ uint32_t VisualObjects::clusterId(const DrawBuckets::Bucket& bucket, size_t firs
     return uint32_t(-1);
 
   const auto ret = clustersMem.alloc(bucket, firstMeshlet, meshletCount, bucketId, commandId);
+  PortEngine::invalidateClusterDistance(clustersMem,uint32_t(ret));
   drawCmd.addClusters(commandId, uint32_t(meshletCount));
   return uint32_t(ret);
   }

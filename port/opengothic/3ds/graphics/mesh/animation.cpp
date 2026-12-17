@@ -10,6 +10,10 @@
 
 #include "utils/string_frm.h"
 #include "resources.h"
+#include "og_loadstats.h"
+#ifdef __3DS__
+#include "og_vfs_3ds.h"
+#endif
 
 using namespace Tempest;
 
@@ -177,9 +181,6 @@ Animation::Sequence& Animation::loadMAN(const zenkit::MdsAnimation& hdr, std::st
   }
 
 void Animation::setupIndex() {
-  for(auto& sq:sequences)
-    sq.data->setupEvents(sq.data->fpsRate);
-
   for(auto& r:ref) {
     Sequence ani;
     for(auto& s:sequences)
@@ -225,7 +226,7 @@ void Animation::setupIndex() {
   for(auto& i:sequences) {
     if((i.next==i.askName && !i.next.empty()) || i.next==i.name)
       i.animCls = Loop;
-    if(!i.data->defWindow.empty()) {
+    if(i.data->hasComboWindow) {
       i.animCls = Transition;
       i.next    = "";
       }
@@ -248,13 +249,13 @@ void Animation::setupIndex() {
 
 
 Animation::Sequence::Sequence(const zenkit::MdsAnimation& hdr, std::string_view fname) {
-  const auto* entry = Resources::vdfsIndex().find(fname);
-  if(entry==nullptr)
-    return;
-
-  auto reader = entry->open_read();
-
+  // The MAN file is large for common skeletons (HUMANS: 864 clips), while
+  // the MDS record already has everything needed to build the animation
+  // index.  Header metadata (real fps/frame count) and samples are loaded on
+  // first use; this avoids thousands of VFS lookups and VDF opens at startup.
   data = std::make_shared<AnimData>();
+  // setupIndex runs before the MAN is read. Index real clips as well as aliases.
+  name       = hdr.name;
   askName    = hdr.name;
   layer      = hdr.layer;
   flags      = hdr.flags;
@@ -266,90 +267,130 @@ Animation::Sequence::Sequence(const zenkit::MdsAnimation& hdr, std::string_view 
   data->firstFrame = uint32_t(hdr.first_frame);
   data->lastFrame  = uint32_t(hdr.last_frame);
   data->manFile    = std::string(fname);
+  for(const auto& e:hdr.events)
+    if(e.type==zenkit::MdsEventType::COMBO_WINDOW)
+      data->hasComboWindow = !e.frames.empty();
+  }
 
-  ManHeader mh;
-  if(readManHeader(reader.get(), mh)) {
-    name  = std::move(mh.name);
-    layer = mh.layer;
-
-    data->fpsRate   = mh.fps;
-    data->numFrames = mh.frameCount;
-    data->nodeCount = mh.nodeCount;
-    data->posMin    = mh.posMin;
-    data->posScale  = mh.posScale;
-    data->samplesLoaded = false;
-    } else {
-    data->samplesLoaded = true;
+void Animation::AnimData::loadHeader() {
+  headerLoaded = true;
+  const double t0 = PortEngine::ogTimeMs();
+  if(!manFile.empty()) {
+    const auto* entry = PortEngine::ogFindVfs(manFile);
+    if(entry!=nullptr) {
+#ifdef __3DS__
+      PortEngine::VfsTinyPrefetch tinyRead;
+#endif
+      auto reader = entry->open_read();
+      ManHeader mh;
+      if(readManHeader(reader.get(), mh)) {
+        fpsRate   = mh.fps;
+        numFrames = mh.frameCount;
+        nodeCount = mh.nodeCount;
+        posMin    = mh.posMin;
+        posScale  = mh.posScale;
+        headerValid = true;
+        }
+      }
     }
+  setupEvents(fpsRate);
+  if(!headerValid) {
+    motionLoaded = true;
+    return;
+    }
+  totalTimeMs = fpsRate>0.f ? float(numFrames)*1000.f/fpsRate : 0.f;
+  ++PortEngine::loadStats().manOpen.count;
+  PortEngine::loadStats().manOpen.ms += PortEngine::ogTimeMs() - t0;
+  }
+
+Animation::AnimData::~AnimData() {
+  unlinkSamples();
+  }
+
+void Animation::AnimData::unlinkSamples() {
+  if(newer==nullptr && newest!=this)
+    return;
+  if(newer) newer->older = older; else newest = older;
+  if(older) older->newer = newer; else oldest = newer;
+  newer = older = nullptr;
+  residentBytes -= samples.capacity()*sizeof(zenkit::AnimationSample);
   }
 
 void Animation::AnimData::ensureSamples() {
-  if(samplesLoaded)
+  if(newest==this)
     return;
-  samplesLoaded = true;
-  if(manFile.empty())
-    return;
-
-  const auto* entry = Resources::vdfsIndex().find(manFile);
-  if(entry==nullptr)
-    return;
-
-  auto reader = entry->open_read();
-  zenkit::ModelAnimation p;
-  p.load(reader.get());
-  nodeIndex = std::move(p.node_indices);
-  samples   = std::move(p.samples);
-  setupMoveTr();
-  }
-
-bool Animation::Sequence::isFinished(uint64_t now, uint64_t sTime, uint16_t comboLen) const {
-  const uint64_t t = now-sTime;
-  if(comboLen<data->defHitEnd.size()) {
-    if(t>data->defHitEnd[comboLen])
-      return true;
+  if(samples.empty()) {
+    if(motionLoaded && nodeIndex.empty())
+      return;
+    const double t0 = PortEngine::ogTimeMs();
+    const auto* entry = manFile.empty() ? nullptr : PortEngine::ogFindVfs(manFile);
+    if(entry==nullptr) {
+      ensureHeader();
+      motionLoaded = true;
+      return;
+      }
+    auto reader = entry->open_read();
+    zenkit::ModelAnimation p;
+    p.load(reader.get());
+    if(!headerLoaded) {
+      headerLoaded = true;
+      fpsRate    = p.fps;
+      numFrames  = p.frame_count;
+      nodeCount  = p.node_count;
+      posMin     = p.sample_position_min;
+      posScale   = p.sample_position_scale;
+      headerValid = true;
+      setupEvents(fpsRate);
+      totalTimeMs = fpsRate>0.f ? float(numFrames)*1000.f/fpsRate : 0.f;
+      }
+    samples = std::move(p.samples);
+    if(!motionLoaded) {
+      nodeIndex = std::move(p.node_indices);
+      setupMoveTr();
+      motionLoaded = true;
+      }
+    ++PortEngine::loadStats().manSamples.count;
+    PortEngine::loadStats().manSamples.ms += PortEngine::ogTimeMs() - t0;
     }
-  return float(t)>totalTime();
-  }
 
-float Animation::Sequence::totalTime() const {
-  return float(data->numFrames)*1000.f/data->fpsRate;
+  // NPC ticks need the root track and node IDs even when the pose is offscreen.
+  // Only the full per-bone samples compete for the 3DS pose cache.
+  unlinkSamples();
+  older = newest;
+  if(newest) newest->newer = this; else oldest = this;
+  newest = this;
+  residentBytes += samples.capacity()*sizeof(zenkit::AnimationSample);
+  while(residentBytes>1536u*1024u && oldest!=this) {
+    auto* victim = oldest;
+    victim->unlinkSamples();
+    std::vector<zenkit::AnimationSample>().swap(victim->samples);
+    }
   }
 
 float Animation::Sequence::atkTotalTime(uint16_t comboLen) const {
+  data->ensureHeader();
   if(comboLen<data->defHitEnd.size()) {
     uint64_t time = data->defHitEnd[comboLen];
     return float(time);
     }
-  return totalTime();
-  }
-
-bool Animation::Sequence::canInterrupt(uint64_t now, uint64_t sTime, uint16_t comboLen) const {
-  const uint16_t cId = uint16_t(comboLen*2u);
-  if(animCls==Animation::Transition) {
-    if(size_t(cId+1)<data->defWindow.size() && data->defWindow.size()>0 && !data->defHitEnd.empty()) {
-      return !((now-sTime)<=data->defWindow[cId+0]);
-      }
-    return false;
-    }
-
-  if(size_t(cId+1)<data->defWindow.size() && isInComboWindow(now-sTime,comboLen)) {
-    return false;
-    }
-  return true;
+  return data->totalTimeMs;
   }
 
 bool Animation::Sequence::isInComboWindow(uint64_t t, uint16_t comboLen) const {
+  data->ensureHeader();
   uint16_t id = uint16_t(comboLen*2u);
   return (data->defWindow[id+0]<t && t<=data->defWindow[id+1]);
   }
 
 bool Animation::Sequence::isDefParWindow(uint64_t t) const {
+  data->ensureHeader();
   if(data->defParFrame.size()!=2)
     return false;
   return data->defParFrame[0]<=t && t<data->defParFrame[1];
   }
 
 bool Animation::Sequence::isDefWindow(uint64_t t) const {
+  data->ensureHeader();
   for(size_t i=0;i+1<data->defWindow.size();i+=2) {
     if(data->defWindow[i+0]<=t && t<data->defWindow[i+1])
       return true;
@@ -365,6 +406,7 @@ bool Animation::Sequence::isAttackAnim() const {
   }
 
 bool Animation::Sequence::isPrehit(uint64_t sTime, uint64_t now) const {
+  data->ensureHeader();
   auto& d         = *data;
   auto  numFrames = d.numFrames;
   if(numFrames==0)
@@ -381,6 +423,7 @@ bool Animation::Sequence::isPrehit(uint64_t sTime, uint64_t now) const {
   }
 
 bool Animation::Sequence::extractFrames(uint64_t& frameA,uint64_t& frameB,bool& invert,uint64_t barrier, uint64_t sTime, uint64_t now) const {
+  data->ensureHeader();
   auto& d         = *data;
   auto  numFrames = d.numFrames;
   if(numFrames==0)
@@ -593,7 +636,7 @@ Tempest::Vec3 Animation::Sequence::speed(uint64_t at, uint64_t dt) const {
   }
 
 Tempest::Vec3 Animation::Sequence::translateXZ(uint64_t at) const {
-  data->ensureSamples();
+  data->ensureMotion();
   auto&    d         = *data;
   uint32_t numFrames = d.numFrames;
   if(numFrames==0 || d.tr.size()==0)
@@ -606,6 +649,24 @@ Tempest::Vec3 Animation::Sequence::translateXZ(uint64_t at) const {
     }
 
   float    fr     = float(data->fpsRate*float(at))/1000.f;
+  // Avoid fmod and 64-bit software division on ARM for ordinary clip times.
+  // The next sample is adjacent unless this step wraps the root-motion track.
+  if(fr>=0.f && fr<4294967296.f) {
+    const uint32_t frame = uint32_t(fr);
+    const uint32_t count = uint32_t(d.tr.size());
+    uint32_t loop = 0;
+    if(frame>=count && count!=0) {
+      // Reciprocal + correction instead of a software uint32 divide on ARM11.
+      loop = uint32_t(float(frame)*d.trInvCount);
+      while(uint64_t(loop+1)*count<=frame) ++loop;
+      while(uint64_t(loop)*count>frame) --loop;
+      }
+    const uint32_t index = frame-loop*count;
+    const bool     wrap  = index+1==count;
+    auto pA = d.tr[index] + d.moveTr*float(loop);
+    auto pB = d.tr[wrap ? 0 : index+1] + d.moveTr*float(loop+uint32_t(wrap));
+    return pA + (pB-pA)*(fr-float(frame));
+    }
   float    a      = std::fmod(fr,1.f);
   uint64_t frameA = uint64_t(fr);
   uint64_t frameB = frameA+1;
@@ -655,6 +716,7 @@ void Animation::AnimData::setupMoveTr() {
     moveTr.z = b.z-a.z;
 
     tr.resize(samples.size()/sz - 1);
+    trInvCount = tr.empty() ? 0.f : 1.f/float(tr.size());
     for(size_t i=0, r=0; r<tr.size(); i+=sz,++r) {
       auto& p  = tr[r];
       auto& bi = samples[i].position;
@@ -662,7 +724,10 @@ void Animation::AnimData::setupMoveTr() {
       p.y = bi.y-a.y;
       p.z = bi.z-a.z;
       }
-    static const float eps = 0.4f;
+    // Idle/breathing clips often sway the root by 1-2 cm; treating that as
+    // root motion made every standing NPC evaluate animation speed each tick.
+    // Real locomotion clips move tens of centimetres.
+    static const float eps = 3.0f;
     for(auto& i:tr) {
       if(std::fabs(i.x)<eps && std::fabs(i.y)<eps && std::fabs(i.z)<eps)
         continue;

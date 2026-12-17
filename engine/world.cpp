@@ -233,6 +233,7 @@ bool World::chunkJob(u32 index, LoadJob& job) const {
 	job.index = index;
 	job.entry = *e;
 	job.info = _chunks[index];
+	job.noCollision = _cfg.skipCollision;
 	return true;
 }
 

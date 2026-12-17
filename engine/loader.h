@@ -29,6 +29,7 @@ struct LoadJob {
 	u32 index;      // chunk or texture index: handed back with the result
 	PakEntry entry; // where the data is
 	ChunkInfo info; // chunks: what the world index says the blob contains
+	bool noCollision = false; // render-only consumer: skip CPU collision grid building
 };
 
 struct LoadResult {

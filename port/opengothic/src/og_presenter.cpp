@@ -1,6 +1,8 @@
 #include "og_presenter.h"
+#include "og_diag.h"
 #include "og_terrain.h"
 #include "port_engine.h"
+#include "sys.h"
 #include "gfx.h"
 #include "g3ds/math.h"
 #include "settings.h"
@@ -29,11 +31,226 @@
 
 namespace PortEngine {
 
+#ifdef __3DS__
+// Only cache definite distance rejects. A moving or recycled cluster becomes
+// a candidate again immediately, independently of camera motion.
+static const DrawClusters* distanceOwner = nullptr;
+static std::vector<uint32_t> farMask;
+static Tempest::Vec3 distanceEye;
+static float distanceLimit = 0;
+static bool bvhDirty = false;
+
+struct ClusterBvh3ds {
+	struct Node {
+		float minx=0, miny=0, minz=0, maxx=0, maxy=0, maxz=0, maxR=0;
+		uint32_t first=0, count=0, sub=0;
+		int32_t left=-1, right=-1;
+	};
+	std::vector<Node> nodes;
+	std::vector<uint32_t> order;
+	std::vector<uint8_t> dynMark;
+	std::vector<uint32_t> dynList;
+	const DrawClusters* owner = nullptr;
+	size_t ownerSize = 0;
+	int32_t root = -1;
+	int32_t roots[4] = { -1, -1, -1, -1 };
+	float reach[4] = { 0, 0, 0, 0 };
+	bool terrainActive = false;
+	std::vector<uint8_t> cats;
+
+	int32_t buildRec(DrawClusters& cl, int l, int r) {
+		const int32_t idx = int32_t(nodes.size());
+		nodes.emplace_back();
+		Node n;
+		n.first = uint32_t(l);
+		n.sub = uint32_t(r - l);
+		if (r - l <= 4) {
+			float mnx=1e30f,mny=1e30f,mnz=1e30f,mxx=-1e30f,mxy=-1e30f,mxz=-1e30f,mr=0.f;
+			for (int i = l; i < r; ++i) {
+				const auto& c = cl[order[size_t(i)]];
+				const float r0 = std::max(c.r, 0.f);
+				if (c.pos.x-r0 < mnx) mnx = c.pos.x-r0;
+				if (c.pos.y-r0 < mny) mny = c.pos.y-r0;
+				if (c.pos.z-r0 < mnz) mnz = c.pos.z-r0;
+				if (c.pos.x+r0 > mxx) mxx = c.pos.x+r0;
+				if (c.pos.y+r0 > mxy) mxy = c.pos.y+r0;
+				if (c.pos.z+r0 > mxz) mxz = c.pos.z+r0;
+				if (r0 > mr) mr = r0;
+			}
+			n.minx=mnx; n.miny=mny; n.minz=mnz; n.maxx=mxx; n.maxy=mxy; n.maxz=mxz; n.maxR=mr;
+			n.count = uint32_t(r - l);
+			nodes[size_t(idx)] = n;
+			return idx;
+		}
+		float cx0=1e30f,cx1=-1e30f,cy0=1e30f,cy1=-1e30f,cz0=1e30f,cz1=-1e30f;
+		for (int i = l; i < r; ++i) {
+			const auto& c = cl[order[size_t(i)]];
+			if (c.pos.x < cx0) cx0 = c.pos.x;
+			if (c.pos.x > cx1) cx1 = c.pos.x;
+			if (c.pos.y < cy0) cy0 = c.pos.y;
+			if (c.pos.y > cy1) cy1 = c.pos.y;
+			if (c.pos.z < cz0) cz0 = c.pos.z;
+			if (c.pos.z > cz1) cz1 = c.pos.z;
+		}
+		const float ex = cx1 - cx0, ey = cy1 - cy0, ez = cz1 - cz0;
+		const int axis = (ex >= ey && ex >= ez) ? 0 : (ey >= ez ? 1 : 2);
+		const int mid = (l + r) >> 1;
+		auto cmp = [&](uint32_t a, uint32_t b) {
+			const auto& ca = cl[a]; const auto& cb = cl[b];
+			return axis == 0 ? ca.pos.x < cb.pos.x : (axis == 1 ? ca.pos.y < cb.pos.y : ca.pos.z < cb.pos.z);
+		};
+		std::nth_element(order.begin() + l, order.begin() + mid, order.begin() + r, cmp);
+		const int32_t left = buildRec(cl, l, mid);
+		const int32_t right = buildRec(cl, mid, r);
+		const Node& ln = nodes[size_t(left)];
+		const Node& rn = nodes[size_t(right)];
+		n.minx = std::min(ln.minx, rn.minx); n.miny = std::min(ln.miny, rn.miny); n.minz = std::min(ln.minz, rn.minz);
+		n.maxx = std::max(ln.maxx, rn.maxx); n.maxy = std::max(ln.maxy, rn.maxy); n.maxz = std::max(ln.maxz, rn.maxz);
+		n.maxR = std::max(ln.maxR, rn.maxR);
+		n.left = left; n.right = right;
+		n.count = 0;
+		nodes[size_t(idx)] = n;
+		return idx;
+	}
+
+	void build(DrawClusters& cl, size_t count, const std::vector<uint8_t>& catVec,
+	           const float lim[4], bool terrActive) {
+		owner = &cl; ownerSize = count;
+		terrainActive = terrActive;
+		for (int k = 0; k < 4; ++k) reach[k] = lim[k];
+		const size_t n = count;
+		cats = catVec;
+		order.resize(n);
+		size_t begin[5] = { 0, 0, 0, 0, 0 };
+		for (size_t i = 0; i < n; ++i) {
+			const uint8_t c = cats[i];
+			if (c < 4) ++begin[c + 1];
+		}
+		for (int k = 1; k < 5; ++k) begin[k] += begin[k - 1];
+		size_t cur[4] = { begin[0], begin[1], begin[2], begin[3] };
+		for (size_t i = 0; i < n; ++i) {
+			const uint8_t c = cats[i];
+			if (c < 4) order[cur[c]++] = uint32_t(i);
+		}
+		nodes.clear();
+		nodes.reserve(n * 4 / 5 + 128);
+		dynMark.assign(n, 0);
+		dynList.clear();
+		root = -1;
+		for (int c = 0; c < 4; ++c)
+			roots[c] = (begin[c] < begin[c + 1]) ? buildRec(cl, int(begin[c]), int(begin[c + 1])) : -1;
+	}
+
+	const Node* node(int32_t idx) const { return &nodes[size_t(idx)]; }
+};
+
+static ClusterBvh3ds clusterBvh;
+
+struct TerrainBvh3ds {
+	struct Node {
+		float minx=0, miny=0, minz=0, maxx=0, maxy=0, maxz=0, maxR=0;
+		uint32_t first=0, count=0, sub=0;
+		int32_t left=-1, right=-1;
+	};
+	std::vector<Node> nodes;
+	std::vector<uint32_t> order;
+	const std::vector<PortEngine::TerrainChunk>* owner = nullptr;
+	const void* terrPtr = nullptr;
+	uint32_t revision = 0;
+	int32_t root = -1;
+
+	int32_t buildRec(const std::vector<PortEngine::TerrainChunk>& ch, int l, int r) {
+		const int32_t idx = int32_t(nodes.size());
+		nodes.emplace_back();
+		Node n;
+		n.first = uint32_t(l);
+		n.sub = uint32_t(r - l);
+		if (r - l <= 4) {
+			float mnx=1e30f,mny=1e30f,mnz=1e30f,mxx=-1e30f,mxy=-1e30f,mxz=-1e30f,mr=0.f;
+			for (int i = l; i < r; ++i) {
+				const auto& c = ch[order[size_t(i)]];
+				const float r0 = std::max(c.radius, 0.f);
+				const float cx = c.center[0], cy = c.center[1], cz = c.center[2];
+				if (cx-r0 < mnx) mnx = cx-r0;
+				if (cy-r0 < mny) mny = cy-r0;
+				if (cz-r0 < mnz) mnz = cz-r0;
+				if (cx+r0 > mxx) mxx = cx+r0;
+				if (cy+r0 > mxy) mxy = cy+r0;
+				if (cz+r0 > mxz) mxz = cz+r0;
+				if (r0 > mr) mr = r0;
+			}
+			n.minx=mnx; n.miny=mny; n.minz=mnz; n.maxx=mxx; n.maxy=mxy; n.maxz=mxz; n.maxR=mr;
+			n.count = uint32_t(r - l);
+			nodes[size_t(idx)] = n;
+			return idx;
+		}
+		float cx0=1e30f,cx1=-1e30f,cy0=1e30f,cy1=-1e30f,cz0=1e30f,cz1=-1e30f;
+		for (int i = l; i < r; ++i) {
+			const auto& c = ch[order[size_t(i)]];
+			if (c.center[0] < cx0) cx0 = c.center[0];
+			if (c.center[0] > cx1) cx1 = c.center[0];
+			if (c.center[1] < cy0) cy0 = c.center[1];
+			if (c.center[1] > cy1) cy1 = c.center[1];
+			if (c.center[2] < cz0) cz0 = c.center[2];
+			if (c.center[2] > cz1) cz1 = c.center[2];
+		}
+		const float ex = cx1 - cx0, ey = cy1 - cy0, ez = cz1 - cz0;
+		const int axis = (ex >= ey && ex >= ez) ? 0 : (ey >= ez ? 1 : 2);
+		const int mid = (l + r) >> 1;
+		auto cmp = [&](uint32_t a, uint32_t b) {
+			const auto& ca = ch[a]; const auto& cb = ch[b];
+			return axis == 0 ? ca.center[0] < cb.center[0] : (axis == 1 ? ca.center[1] < cb.center[1] : ca.center[2] < cb.center[2]);
+		};
+		std::nth_element(order.begin() + l, order.begin() + mid, order.begin() + r, cmp);
+		const int32_t left = buildRec(ch, l, mid);
+		const int32_t right = buildRec(ch, mid, r);
+		const Node& ln = nodes[size_t(left)];
+		const Node& rn = nodes[size_t(right)];
+		n.minx = std::min(ln.minx, rn.minx); n.miny = std::min(ln.miny, rn.miny); n.minz = std::min(ln.minz, rn.minz);
+		n.maxx = std::max(ln.maxx, rn.maxx); n.maxy = std::max(ln.maxy, rn.maxy); n.maxz = std::max(ln.maxz, rn.maxz);
+		n.maxR = std::max(ln.maxR, rn.maxR);
+		n.left = left; n.right = right; n.count = 0;
+		nodes[size_t(idx)] = n;
+		return idx;
+	}
+
+	void build(const PortEngine::Terrain& terr) {
+		const auto& ch = terr.chunks();
+		owner = &ch; terrPtr = &terr; revision = terr.revision();
+		const size_t n = ch.size();
+		order.resize(n);
+		for (size_t i = 0; i < n; ++i) order[i] = uint32_t(i);
+		nodes.clear();
+		nodes.reserve(n * 4 / 5 + 128);
+		root = -1;
+		if (n != 0) root = buildRec(ch, 0, int(n));
+	}
+};
+
+static TerrainBvh3ds terrainBvh;
+
+void invalidateClusterDistance(const DrawClusters& clusters, uint32_t first, uint32_t count) {
+	if (clusterBvh.owner == &clusters) {
+		// A cluster that has been updated/moved is processed outside the static
+		// BVH from now on, so its stale BVH bounds never have to force a rebuild.
+		for (uint32_t i = first; i - first < count && i < clusterBvh.dynMark.size(); ++i) {
+			if (clusterBvh.dynMark[i] == 0) {
+				clusterBvh.dynMark[i] = 1;
+				clusterBvh.dynList.push_back(i);
+			}
+		}
+	}
+	if (distanceOwner != &clusters) return;
+	for (uint32_t i = first; i - first < count && i / 32 < farMask.size(); ++i)
+		farMask[i / 32] &= ~(1u << (i % 32));
+}
+#endif
+
 namespace {
 
 constexpr uint32_t kOgMaxVerts = 3072;
 constexpr uint32_t kOgMaxIndices = 3072;
-constexpr size_t kCacheBudget = 12u << 20;
+constexpr size_t kCacheBudget = 2u << 20;
 
 static_assert(sizeof(Resources::Vertex) == 36, "OpenGothic static vertex layout");
 static_assert(sizeof(Resources::VertexA) == 92, "OpenGothic skinned vertex layout");
@@ -46,10 +263,11 @@ struct StaticVert {
 
 struct SkinVert {
 	float norm[3];
-	float uv[2];
 	float pos[4][3];
 	uint8_t bone[4];
 	float weight[4];
+	uint16_t pu = 0, pv = 0;
+	uint8_t acount = 0;
 };
 
 struct Slice {
@@ -151,12 +369,12 @@ static void transformBone(const float* m, const float p[3], float out[3]) {
 	out[2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
 }
 
-static bool decodeStatic(const StaticMesh* mesh, uint32_t firstMeshlet, uint32_t meshletCount, Slice& out) {
+static bool decodeStatic(const StaticMesh* mesh, uint32_t firstMeshlet, uint32_t meshletCount, Slice& out,
+                         std::vector<uint8_t>& vertexData, std::vector<uint8_t>& indexData) {
 	if (mesh == nullptr) return false;
 	const uint8_t* vbo = nullptr;
 	const uint8_t* ibo = nullptr;
 	size_t vboBytes = 0, iboBytes = 0;
-	std::vector<uint8_t> vertexData, indexData;
 	vbo = PortEngine::tempestBufferData(mesh->vbo, &vboBytes, &vertexData);
 	ibo = PortEngine::tempestBufferData(mesh->ibo, &iboBytes, &indexData);
 	if (vbo == nullptr || ibo == nullptr) return false;
@@ -210,10 +428,10 @@ static bool decodeStatic(const StaticMesh* mesh, uint32_t firstMeshlet, uint32_t
 	return !out.si.empty();
 }
 
-static bool decodeAnim(const AnimMesh* mesh, uint32_t firstMeshlet, uint32_t meshletCount, Slice& out) {
+static bool decodeAnim(const AnimMesh* mesh, uint32_t firstMeshlet, uint32_t meshletCount, Slice& out,
+                       std::vector<uint8_t>& vertexData, std::vector<uint8_t>& indexData) {
 	if (mesh == nullptr) return false;
 	size_t vboBytes = 0, iboBytes = 0;
-	std::vector<uint8_t> vertexData, indexData;
 	const uint8_t* vbo = PortEngine::tempestBufferData(mesh->vbo, &vboBytes, &vertexData);
 	const uint8_t* ibo = PortEngine::tempestBufferData(mesh->ibo, &iboBytes, &indexData);
 	if (vbo == nullptr || ibo == nullptr) return false;
@@ -250,7 +468,13 @@ static bool decodeAnim(const AnimMesh* mesh, uint32_t firstMeshlet, uint32_t mes
 					const uint8_t* vp = vbo + size_t(vg) * sizeof(Resources::VertexA);
 					SkinVert sv {};
 					sv.norm[0] = rdF32(vp + 0 * 4); sv.norm[1] = rdF32(vp + 1 * 4); sv.norm[2] = rdF32(vp + 2 * 4);
-					sv.uv[0] = rdF32(vp + 3 * 4); sv.uv[1] = rdF32(vp + 4 * 4);
+					const float rawU = rdF32(vp + 3 * 4), rawV = rdF32(vp + 4 * 4);
+					const float pu = rawU - 32.0f * float(int(rawU * (1.0f / 32.0f)));
+					const float pv = rawV - 32.0f * float(int(rawV * (1.0f / 32.0f)));
+					int piu = int(pu * 1024.0f + 0.5f); if (piu > 32767) piu = 32767; if (piu < -32767) piu = -32767;
+					int piv = int(pv * 1024.0f + 0.5f); if (piv > 32767) piv = 32767; if (piv < -32767) piv = -32767;
+					sv.pu = uint16_t(int16_t(piu));
+					sv.pv = uint16_t(int16_t(piv));
 					for (int j = 0; j < 4; ++j) {
 						sv.pos[j][0] = rdF32(vp + size_t(6 + j * 3 + 0) * 4);
 						sv.pos[j][1] = rdF32(vp + size_t(6 + j * 3 + 1) * 4);
@@ -258,6 +482,18 @@ static bool decodeAnim(const AnimMesh* mesh, uint32_t firstMeshlet, uint32_t mes
 						sv.weight[j] = rdF32(vp + size_t(19 + j) * 4);
 					}
 					std::memcpy(sv.bone, vp + 18 * 4, 4);
+					uint8_t ac = 0;
+					for (int j = 0; j < 4; ++j) {
+						if (sv.weight[j] > 1e-5f && sv.bone[j] < out.bonesCount) {
+							if (ac != j) {
+								sv.bone[ac] = sv.bone[j];
+								sv.weight[ac] = sv.weight[j];
+								sv.pos[ac][0] = sv.pos[j][0]; sv.pos[ac][1] = sv.pos[j][1]; sv.pos[ac][2] = sv.pos[j][2];
+							}
+							++ac;
+						}
+					}
+					sv.acount = ac;
 					remap[local] = uint16_t(out.av.size());
 					out.av.push_back(sv);
 				}
@@ -326,11 +562,41 @@ struct CachedMesh {
 	g3::gfx::Mesh* skinMesh = nullptr;
 	float skinCenter[3] = {0.0f, 0.0f, 0.0f};
 	float skinScale = 1.0f;
+	// Persistent static GPU mesh for this cluster (WorldVertex layout). It is
+	// rebuilt/updated in place only when the packed CPU vertices change (light
+	// generation, instance transform or slice change), never per frame.
+	g3::gfx::Mesh* gpuMesh = nullptr;
+	uint32_t gpuBytes = 0;
+	uint32_t gpuVertexCount = 0;
+	uint32_t gpuIndexCount = 0;
+	uint32_t gpuRevision = 0;
+	uint32_t gpuLightGen = 0;
 	bool valid = false;
 	bool streaming = false;
 };
 
-constexpr size_t kMeshCacheBudget = 5u << 20;
+
+struct AnimSkinBase {
+	uint8_t instM[48] = {};
+	uint32_t lightGen = 0;
+	uint32_t lastFrame = 0;
+	uint32_t bucket = 0, firstMeshlet = 0, meshletCount = 0, instanceId = 0;
+	std::vector<g3::WorldVertex> base;
+};
+
+constexpr size_t kMeshCacheBudget = 2u << 20;
+// Linear-heap budgets for persistent GPU geometry. Terrain and static objects
+// are merged into per-material/texture batches, created lazily for visible
+// geometry and evicted LRU when over budget; anything that does not fit falls
+// back to per-cluster/streaming paths.
+constexpr size_t kTerrainMeshBudget = 1280u << 10;
+constexpr size_t kStaticGpuBudget = 1024u << 10;
+
+inline uint32_t floatBits(float v) {
+	uint32_t u = 0;
+	std::memcpy(&u, &v, sizeof(u));
+	return u;
+}
 
 inline int16_t cachePackI16(float v) {
 	int i = int(v + (v >= 0.0f ? 0.5f : -0.5f));
@@ -351,7 +617,9 @@ struct OpenGothicPresenter::Impl {
 	} light;
 
 	std::unordered_map<CacheKey, Slice, CacheKeyHash> cache;
-	std::vector<CachedMesh> meshSlots;
+	// One entry per cached cluster, allocated lazily. A dense array would cost
+	// more than 3 MB on the console for ~20k clusters before drawing anything.
+	std::vector<std::unique_ptr<CachedMesh>> meshSlots;
 	size_t meshCacheBytes = 0;
 	std::vector<g3::WorldVertex> packVerts;
 	std::vector<uint16_t> packIndices;
@@ -369,25 +637,72 @@ struct OpenGothicPresenter::Impl {
 		g3::gfx::Texture* tex = nullptr;
 	};
 	std::vector<BucketTex> bucketTex;
-	struct StaticRange {
+	// 1 byte per bucket: bit0 ready, bit1 has a mesh, bit2 animated. Lets the
+	// cluster loop decide distance reach without touching the large Bucket.
+	std::vector<uint8_t> bucketInfo;
+	// Persistent terrain batch (one per contiguous material-state run of the
+	// sorted visible chunk list). Keyed by the run's first material id; its
+	// geometry is rebuilt only when the visible chunk set or light changes.
+	struct TerrainBatch {
+		g3::gfx::Mesh* mesh = nullptr;
+		uint32_t firstMaterial = 0;
+		uint32_t lightGen = 0;
+		uint32_t lastFrame = 0;
+		uint32_t bytes = 0;
+		uint32_t itemCount = 0;
+		uint32_t totalVerts = 0;
+		uint32_t totalIndices = 0;
+		uint64_t hash = 0;
 		g3::gfx::Texture* tex = nullptr;
 		uint32_t flags = 0;
 		float opacity = 1.0f;
-		uint32_t first = 0;
-		uint32_t count = 0;
+		float origin[3] = {};
+		float scale = 1.0f;
 	};
-	struct StaticBatch {
+	std::vector<TerrainBatch> terrainBatches;
+	size_t terrainBatchBytes = 0;
+	uint32_t terrainRevisionKey = 0;
+	bool legacyWorld = false;
+	bool legacyCharacters = false;
+	bool legacyVobs = false;
+	// Persistent merged static batches, one per visible material state
+	// (texture + flags + opacity). Vertices are copied from the per-cluster
+	// CachedMesh CPU cache only when the visible cluster set or light changes.
+	struct StaticBatchEntry {
 		g3::gfx::Mesh* mesh = nullptr;
-		std::vector<StaticRange> ranges;
-		uint64_t hash = 0;
-		uint32_t itemCount = 0;
+		g3::gfx::Texture* tex = nullptr;
+		uint32_t flags = 0;
+		uint32_t opacityBits = 0;
 		uint32_t lightGen = 0;
+		uint32_t lastFrame = 0;
+		uint32_t bytes = 0;
+		uint32_t itemCount = 0;
 		uint32_t totalVerts = 0;
 		uint32_t totalIndices = 0;
+		uint64_t hash = 0;
 	};
-	StaticBatch staticBatch;
+	std::vector<StaticBatchEntry> staticBatches;
+	std::vector<DrawItem*> staticItems;
+	struct TerrainViewItem {
+		uint32_t ci = 0;
+		g3::gfx::Texture* tex = nullptr;
+		uint32_t flags = 0;
+		float opacity = 1.0f;
+	};
+	std::vector<TerrainViewItem> terrainView;
+	size_t staticGpuBytes = 0;
+	struct TrimOld {
+		uint32_t last = 0;
+		uint32_t slot = 0;
+	};
+	std::vector<TrimOld> trimOld;
+	std::vector<uint8_t> decodeVboScratch;
+	std::vector<uint8_t> decodeIboScratch;
 	std::vector<g3::WorldVertex> mergeVerts;
 	std::vector<uint16_t> mergeIndices;
+	std::vector<g3::WorldVertex> skinOut;
+	std::vector<uint16_t> skinIdxOut;
+	std::unordered_map<uint32_t, AnimSkinBase> animSkinBases;
 	struct PendingRange {
 		g3::gfx::Texture* tex = nullptr;
 		uint32_t flags = 0;
@@ -412,23 +727,72 @@ struct OpenGothicPresenter::Impl {
 	PresenterStats stats;
 	size_t cacheBytes = 0;
 
-	void clearStaticBatch() {
-		if (staticBatch.mesh != nullptr) g3::gfx::meshDestroy(staticBatch.mesh);
-		staticBatch.mesh = nullptr;
-		staticBatch.ranges.clear();
-		staticBatch.hash = 0;
-		staticBatch.itemCount = 0;
-		staticBatch.lightGen = 0;
-		staticBatch.totalVerts = 0;
-		staticBatch.totalIndices = 0;
+	void destroyCachedGpu(CachedMesh& cm) {
+		if (cm.gpuMesh != nullptr) {
+			if (staticGpuBytes >= cm.gpuBytes) staticGpuBytes -= cm.gpuBytes;
+			else staticGpuBytes = 0;
+			g3::gfx::meshDestroy(cm.gpuMesh);
+			cm.gpuMesh = nullptr;
+		}
+		cm.gpuBytes = 0;
+		cm.gpuVertexCount = 0;
+		cm.gpuIndexCount = 0;
+		cm.gpuRevision = 0;
+		cm.gpuLightGen = 0;
+	}
+
+	void destroyTerrainBatchMesh(TerrainBatch& b) {
+		if (b.mesh != nullptr) {
+			g3::gfx::meshDestroy(b.mesh);
+			b.mesh = nullptr;
+			if (terrainBatchBytes >= b.bytes) terrainBatchBytes -= b.bytes;
+			else terrainBatchBytes = 0;
+		}
+		b.bytes = 0;
+		b.hash = 0;
+		b.itemCount = 0;
+		b.totalVerts = 0;
+		b.totalIndices = 0;
+		b.lightGen = 0;
+	}
+
+	void clearTerrainCache() {
+		for (auto& b : terrainBatches) destroyTerrainBatchMesh(b);
+		terrainBatches.clear();
+		terrainView.clear();
+		terrainBatchBytes = 0;
+	}
+
+	void destroyStaticBatchMesh(StaticBatchEntry& b) {
+		if (b.mesh != nullptr) {
+			g3::gfx::meshDestroy(b.mesh);
+			b.mesh = nullptr;
+			if (staticGpuBytes >= b.bytes) staticGpuBytes -= b.bytes;
+			else staticGpuBytes = 0;
+		}
+		b.bytes = 0;
+		b.hash = 0;
+		b.itemCount = 0;
+		b.totalVerts = 0;
+		b.totalIndices = 0;
+		b.lightGen = 0;
 	}
 
 	void clearMeshCache() {
-		clearStaticBatch();
-		for (CachedMesh& cm : meshSlots)
-			if (cm.skinMesh != nullptr) g3::gfx::meshDestroy(cm.skinMesh);
+		for (auto& slot : meshSlots) {
+			if (!slot) continue;
+			if (slot->skinMesh != nullptr) {
+				g3::gfx::meshDestroy(slot->skinMesh);
+				slot->skinMesh = nullptr;
+			}
+			destroyCachedGpu(*slot);
+		}
 		meshSlots.clear();
 		meshCacheBytes = 0;
+		for (auto& b : staticBatches) destroyStaticBatchMesh(b);
+		staticBatches.clear();
+		staticItems.clear();
+		staticGpuBytes = 0;
 	}
 
 	void computeSceneFrame(const DrawClusters& clustersConst) {
@@ -462,8 +826,27 @@ struct OpenGothicPresenter::Impl {
 		if (sceneScale < 1.0f / 16384.0f) sceneScale = 1.0f / 16384.0f;
 	}
 
+	bool bucketInfoGet(size_t bid, const std::vector<DrawBuckets::Bucket>& buckets, bool& anim) {
+		if (bid >= buckets.size()) return false;
+		if (bid >= bucketInfo.size()) bucketInfo.resize(bid + 1, 0);
+		uint8_t f = bucketInfo[bid];
+		if ((f & 1u) == 0) {
+			const DrawBuckets::Bucket& b = buckets[bid];
+			f = 1u;
+			if (b.staticMesh != nullptr || b.animMesh != nullptr) {
+				f |= 2u;
+				if (b.animMesh != nullptr) f |= 4u;
+			}
+			bucketInfo[bid] = f;
+		}
+		anim = (f & 4u) != 0;
+		return (f & 2u) != 0;
+	}
+
 	void reset() {
 		bucketTex.clear();
+		bucketInfo.clear();
+		clearTerrainCache();
 		clearMeshCache();
 		cache.clear();
 		opaque.clear();
@@ -483,9 +866,26 @@ struct OpenGothicPresenter::Impl {
 		mergeVerts.clear();
 		mergeIndices.clear();
 		animRanges.clear();
+		staticItems.clear();
+		staticBatches.clear();
+		trimOld.clear();
+		animSkinBases.clear();
+		std::vector<uint8_t>().swap(decodeVboScratch);
+		std::vector<uint8_t>().swap(decodeIboScratch);
+		std::vector<g3::WorldVertex>().swap(skinOut);
+		std::vector<uint16_t>().swap(skinIdxOut);
+		std::vector<g3::gfx::OgVertex>().swap(frameVerts);
+		std::vector<g3::gfx::OgVertex>().swap(terrainVerts);
+		std::vector<uint16_t>().swap(emitSmall);
+		std::vector<g3::WorldVertex>().swap(mergeVerts);
+		std::vector<uint16_t>().swap(mergeIndices);
+		cache.clear();
+		cache.rehash(0);
 		cache.reserve(512);
 		cachedWorld = nullptr;
 		cacheBytes = 0;
+		terrainRevisionKey = 0;
+		staticGpuBytes = 0;
 		hasAppliedLight = false;
 		lightGeneration = 1;
 		frameSerial = 0;
@@ -499,9 +899,11 @@ struct OpenGothicPresenter::Impl {
 		Slice s;
 		bool ok = false;
 		if (item.anim)
-			ok = decodeAnim(item.bucket->animMesh, key.firstMeshlet, key.meshletCount, s);
+			ok = decodeAnim(item.bucket->animMesh, key.firstMeshlet, key.meshletCount, s,
+			                decodeVboScratch, decodeIboScratch);
 		else
-			ok = decodeStatic(item.bucket->staticMesh, key.firstMeshlet, key.meshletCount, s);
+			ok = decodeStatic(item.bucket->staticMesh, key.firstMeshlet, key.meshletCount, s,
+			                  decodeVboScratch, decodeIboScratch);
 		if (!ok) return nullptr;
 		s.anim = item.anim;
 		Slice& ref = cache.emplace(key, std::move(s)).first->second;
@@ -725,10 +1127,8 @@ struct OpenGothicPresenter::Impl {
 		for (size_t i = 0; i < slice.av.size(); ++i) {
 			const SkinVert& sv = slice.av[i];
 			float wp[3] = {0, 0, 0};
-			for (int k = 0; k < 4; ++k) {
+			for (int k = 0; k < sv.acount; ++k) {
 				const float w = sv.weight[k];
-				if (w == 0.0f) continue;
-				if (sv.bone[k] >= bonesCount) continue;
 				float tp[3];
 				transformBone(boneScratch.data() + size_t(sv.bone[k]) * 16u, sv.pos[k], tp);
 				wp[0] += tp[0] * w; wp[1] += tp[1] * w; wp[2] += tp[2] * w;
@@ -740,7 +1140,7 @@ struct OpenGothicPresenter::Impl {
 			}
 			g3::gfx::OgVertex& ov = dst[i];
 			ov.pos[0] = wp[0]; ov.pos[1] = wp[1]; ov.pos[2] = wp[2];
-			ov.u = sv.uv[0]; ov.v = sv.uv[1];
+			ov.u = float(sv.pu) * (1.0f / 1024.0f); ov.v = float(sv.pv) * (1.0f / 1024.0f);
 			float c[3];
 			shade(wn, c);
 			ov.r = c[0]; ov.g = c[1]; ov.b = c[2]; ov.a = 1.0f;
@@ -872,13 +1272,84 @@ struct OpenGothicPresenter::Impl {
 		return true;
 	}
 
+	bool makeStaticGpuRoom(size_t need) {
+		if (staticGpuBytes + need <= kStaticGpuBudget) return true;
+		const size_t target = kStaticGpuBudget * 3 / 4;
+		trimOld.clear();
+		for (size_t i = 0; i < staticBatches.size(); ++i) {
+			const StaticBatchEntry& b = staticBatches[i];
+			if (b.mesh == nullptr || b.lastFrame == frameSerial) continue;
+			trimOld.push_back(TrimOld {b.lastFrame, uint32_t(i)});
+		}
+		std::sort(trimOld.begin(), trimOld.end(), [](const TrimOld& a, const TrimOld& b) {
+			return a.last < b.last;
+		});
+		for (const TrimOld& e : trimOld) {
+			if (staticGpuBytes + need <= target) break;
+			if (e.slot >= staticBatches.size()) continue;
+			StaticBatchEntry& b = staticBatches[e.slot];
+			if (b.mesh == nullptr) continue;
+			destroyStaticBatchMesh(b);
+		}
+		if (staticGpuBytes + need <= kStaticGpuBudget) return true;
+		trimOld.clear();
+		for (size_t i = 0; i < meshSlots.size(); ++i) {
+			if (!meshSlots[i]) continue;
+			const CachedMesh& cm = *meshSlots[i];
+			if (cm.gpuMesh == nullptr || cm.lastFrame == frameSerial) continue;
+			trimOld.push_back(TrimOld {cm.lastFrame, uint32_t(i)});
+		}
+		std::sort(trimOld.begin(), trimOld.end(), [](const TrimOld& a, const TrimOld& b) {
+			return a.last < b.last;
+		});
+		for (const TrimOld& e : trimOld) {
+			if (staticGpuBytes + need <= target) break;
+			if (e.slot >= meshSlots.size() || !meshSlots[e.slot]) continue;
+			CachedMesh& cm = *meshSlots[e.slot];
+			if (cm.gpuMesh == nullptr) continue;
+			destroyCachedGpu(cm);
+		}
+		return staticGpuBytes + need <= kStaticGpuBudget;
+	}
+
+	bool ensureCachedGpu(CachedMesh& cm) {
+		if (!cm.valid || cm.vertexCount == 0 || cm.indexCount == 0 ||
+		    cm.verts.size() != cm.vertexCount || cm.indices.size() != cm.indexCount)
+			return false;
+		if (cm.gpuMesh != nullptr && cm.gpuRevision == cm.revision && cm.gpuLightGen == cm.lightGen)
+			return true;
+		// Rebuild rather than meshUpdate() in place: with overlapped frames the
+		// GPU may still be reading the previous frame's buffer. The old mesh is
+		// retired through the backend graveyard at frame end.
+		if (cm.gpuMesh != nullptr) destroyCachedGpu(cm);
+		const size_t need = size_t(cm.vertexCount) * sizeof(g3::WorldVertex) +
+		                    size_t(cm.indexCount) * sizeof(uint16_t);
+		if (!makeStaticGpuRoom(need)) return false;
+		g3::WorldVertex* vp = nullptr;
+		uint16_t* ip = nullptr;
+		if (!g3::gfx::ogMeshWriteBegin(cm.vertexCount, cm.indexCount, &vp, &ip)) return false;
+		std::memcpy(vp, cm.verts.data(), size_t(cm.vertexCount) * sizeof(g3::WorldVertex));
+		std::memcpy(ip, cm.indices.data(), size_t(cm.indexCount) * sizeof(uint16_t));
+		g3::gfx::Mesh* mesh = g3::gfx::ogMeshWriteEnd();
+		if (mesh == nullptr) return false;
+		cm.gpuMesh = mesh;
+		cm.gpuBytes = uint32_t(need);
+		cm.gpuVertexCount = cm.vertexCount;
+		cm.gpuIndexCount = cm.indexCount;
+		cm.gpuRevision = cm.revision;
+		cm.gpuLightGen = cm.lightGen;
+		staticGpuBytes += need;
+		return true;
+	}
+
 	CachedMesh* getCachedMesh(const DrawItem& item, const uint8_t* instBuf, size_t instBytes) {
 		const bool hasInst = !item.landscape;
 		InstDesc inst {};
 		if (hasInst && !readInst(instBuf, instBytes, item.cluster->instanceId, inst)) return nullptr;
 		const uint32_t ci = item.clusterIndex;
 		if (ci >= meshSlots.size()) meshSlots.resize(size_t(ci) + 1);
-		CachedMesh& cm = meshSlots[ci];
+		if (!meshSlots[ci]) meshSlots[ci] = std::make_unique<CachedMesh>();
+		CachedMesh& cm = *meshSlots[ci];
 		const MeshKey key {item.bucketId, item.cluster->firstMeshlet, item.cluster->meshletCount,
 		                   item.cluster->instanceId};
 		if (cm.valid && cm.key == key) {
@@ -968,6 +1439,7 @@ struct OpenGothicPresenter::Impl {
 			g3::gfx::meshDestroy(cm.skinMesh);
 			cm.skinMesh = nullptr;
 		}
+		destroyCachedGpu(cm);
 		cm.valid = true;
 		cm.streaming = false;
 		cm.key = key;
@@ -993,31 +1465,31 @@ struct OpenGothicPresenter::Impl {
 	}
 	void trimMeshCache() {
 		if (meshCacheBytes <= kMeshCacheBudget) return;
-		struct Old {
-			uint32_t last = 0;
-			uint32_t slot = 0;
-		};
-		std::vector<Old> old;
-		old.reserve(meshSlots.size());
+		trimOld.clear();
 		for (size_t i = 0; i < meshSlots.size(); ++i) {
-			const CachedMesh& cm = meshSlots[i];
+			if (!meshSlots[i]) continue;
+			const CachedMesh& cm = *meshSlots[i];
 			if (!cm.valid || cm.lastFrame == frameSerial) continue;
-			old.push_back(Old {cm.lastFrame, uint32_t(i)});
+			trimOld.push_back(TrimOld {cm.lastFrame, uint32_t(i)});
 		}
-		std::sort(old.begin(), old.end(), [](const Old& a, const Old& b) { return a.last < b.last; });
+		std::sort(trimOld.begin(), trimOld.end(), [](const TrimOld& a, const TrimOld& b) { return a.last < b.last; });
 		const size_t target = kMeshCacheBudget * 3 / 4;
-		for (const Old& e : old) {
+		for (const TrimOld& e : trimOld) {
 			if (meshCacheBytes <= target) break;
-			CachedMesh& cm = meshSlots[e.slot];
+			if (e.slot >= meshSlots.size() || !meshSlots[e.slot]) continue;
+			CachedMesh& cm = *meshSlots[e.slot];
 			if (!cm.valid) continue;
 			if (cm.skinMesh != nullptr) { g3::gfx::meshDestroy(cm.skinMesh); cm.skinMesh = nullptr; }
+			destroyCachedGpu(cm);
 			meshCacheBytes -= cm.bytes;
 			cm.valid = false;
 			cm.streaming = false;
 			cm.bytes = 0;
 			cm.vertexCount = cm.indexCount = 0;
-			cm.verts.clear();
-			cm.indices.clear();
+			// Actually return the heap allocation: clear() keeps capacity, and
+			// the console heap is tight.
+			std::vector<g3::WorldVertex>().swap(cm.verts);
+			std::vector<uint16_t>().swap(cm.indices);
 		}
 	}
 	void resolveOpaqueItems(std::vector<DrawItem>& items, const uint8_t* instBuf, size_t instBytes) {
@@ -1032,6 +1504,7 @@ struct OpenGothicPresenter::Impl {
 		}
 	}
 
+	__attribute__((noinline))
 	bool writeSkinnedPacked(const DrawItem& item, const Slice& slice, const uint8_t* instBuf, size_t instBytes,
 	                        g3::WorldVertex* dstV, uint16_t* dstI, uint16_t base, uint32_t& outIndices) {
 		if (slice.av.empty() || slice.ai.empty()) return false;
@@ -1047,155 +1520,298 @@ struct OpenGothicPresenter::Impl {
 		const float inv = 1.0f / sceneScale;
 		const float ox = sceneOrigin[0], oy = sceneOrigin[1], oz = sceneOrigin[2];
 		const float fatness = inst.fatness;
+		const float* const boneBase = boneScratch.data();
+		const float im0 = inst.m[0], im1 = inst.m[1], im2 = inst.m[2];
+		const float im3 = inst.m[3], im4 = inst.m[4], im5 = inst.m[5];
+		const float im6 = inst.m[6], im7 = inst.m[7], im8 = inst.m[8];
+		const float ldx = appliedLight.dir[0], ldy = appliedLight.dir[1], ldz = appliedLight.dir[2];
+		const float amb0 = appliedLight.amb[0], amb1 = appliedLight.amb[1], amb2 = appliedLight.amb[2];
+		const float sun0 = appliedLight.sunK[0], sun1 = appliedLight.sunK[1], sun2 = appliedLight.sunK[2];
+		AnimSkinBase* skinBase = nullptr;
+		if (fatness == 0.0f) {
+			const uint32_t ci = item.clusterIndex;
+			auto it = animSkinBases.find(ci);
+			if (it != animSkinBases.end()) {
+				AnimSkinBase& b = it->second;
+				if (b.lightGen == lightGeneration && b.bucket == item.bucketId &&
+				    b.firstMeshlet == item.cluster->firstMeshlet &&
+				    b.meshletCount == item.cluster->meshletCount &&
+				    b.instanceId == item.cluster->instanceId &&
+				    b.base.size() == slice.av.size() &&
+				    std::memcmp(b.instM, inst.m, sizeof(inst.m)) == 0) {
+					b.lastFrame = frameSerial;
+					skinBase = &b;
+				}
+			}
+			if (skinBase == nullptr) {
+				if (animSkinBases.size() >= 12) {
+					uint32_t oldKey = 0, oldest = 0xFFFFFFFFu;
+					for (const auto& kv : animSkinBases)
+						if (kv.second.lastFrame < oldest) { oldest = kv.second.lastFrame; oldKey = kv.first; }
+					animSkinBases.erase(oldKey);
+				}
+				AnimSkinBase& b = animSkinBases[ci];
+				b.lightGen = lightGeneration;
+				std::memcpy(b.instM, inst.m, sizeof(inst.m));
+				b.bucket = item.bucketId;
+				b.firstMeshlet = item.cluster->firstMeshlet;
+				b.meshletCount = item.cluster->meshletCount;
+				b.instanceId = item.cluster->instanceId;
+				b.lastFrame = frameSerial;
+				b.base.resize(slice.av.size());
+				g3::WorldVertex* bp = b.base.data();
+				for (size_t i = 0; i < slice.av.size(); ++i) {
+					const SkinVert& sv = slice.av[i];
+					const float nx = sv.norm[0], ny = sv.norm[1], nz = sv.norm[2];
+					float wx = im0 * nx + im3 * ny + im6 * nz;
+					float wy = im1 * nx + im4 * ny + im7 * nz;
+					float wz = im2 * nx + im5 * ny + im8 * nz;
+					const float l2 = wx * wx + wy * wy + wz * wz;
+					if (l2 <= 1e-12f) {
+						wx = 0.0f; wy = 1.0f; wz = 0.0f;
+					} else if (!(l2 >= 0.98f && l2 <= 1.02f)) {
+						const float invn = 1.0f / std::sqrt(l2);
+						wx *= invn; wy *= invn; wz *= invn;
+					}
+					float dot = wx * ldx + wy * ldy + wz * ldz;
+					if (dot < 0.0f) dot = 0.0f;
+					const float hemi = 0.75f + 0.25f * wy;
+					float c0 = amb0 * hemi + sun0 * dot;
+					float c1 = amb1 * hemi + sun1 * dot;
+					float c2 = amb2 * hemi + sun2 * dot;
+					if (c0 < 0.0f) c0 = 0.0f; else if (c0 > 1.0f) c0 = 1.0f;
+					if (c1 < 0.0f) c1 = 0.0f; else if (c1 > 1.0f) c1 = 1.0f;
+					if (c2 < 0.0f) c2 = 0.0f; else if (c2 > 1.0f) c2 = 1.0f;
+					g3::WorldVertex& w = bp[i];
+					w.x = 0; w.y = 0; w.z = 0; w.w = 1;
+					w.u = sv.pu; w.v = sv.pv;
+					w.r = cachePackU8(c0); w.g = cachePackU8(c1); w.b = cachePackU8(c2); w.a = 255;
+				}
+				skinBase = &b;
+			}
+		}
+		skinOut.resize(slice.av.size());
+		g3::WorldVertex* const outV = skinOut.data();
+		g3::WorldVertex* const baseV = skinBase != nullptr ? skinBase->base.data() : nullptr;
 		for (size_t i = 0; i < slice.av.size(); ++i) {
 			const SkinVert& sv = slice.av[i];
-			float wp[3] = {0, 0, 0};
-			for (int k = 0; k < 4; ++k) {
+			float bx = 0.0f, by = 0.0f, bz = 0.0f;
+			const int ac = sv.acount;
+			for (int k = 0; k < ac; ++k) {
 				const float w = sv.weight[k];
-				if (w == 0.0f || sv.bone[k] >= bonesCount) continue;
-				float tp[3];
-				transformBone(boneScratch.data() + size_t(sv.bone[k]) * 16u, sv.pos[k], tp);
-				wp[0] += tp[0] * w; wp[1] += tp[1] * w; wp[2] += tp[2] * w;
+				const float* m = boneBase + size_t(sv.bone[k]) * 16u;
+				const float px = sv.pos[k][0], py = sv.pos[k][1], pz = sv.pos[k][2];
+				bx += (m[0] * px + m[4] * py + m[8] * pz + m[12]) * w;
+				by += (m[1] * px + m[5] * py + m[9] * pz + m[13]) * w;
+				bz += (m[2] * px + m[6] * py + m[10] * pz + m[14]) * w;
 			}
-			float wn[3];
-			transformNorm(inst.m, sv.norm, wn);
-			if (fatness != 0.0f) {
-				wp[0] += wn[0] * fatness; wp[1] += wn[1] * fatness; wp[2] += wn[2] * fatness;
+			g3::WorldVertex& w = outV[i];
+			if (baseV != nullptr) {
+				w = baseV[i];
+				w.x = cachePackI16((bx - ox) * inv);
+				w.y = cachePackI16((by - oy) * inv);
+				w.z = cachePackI16((bz - oz) * inv);
+			} else {
+				const float nx = sv.norm[0], ny = sv.norm[1], nz = sv.norm[2];
+				float wx = im0 * nx + im3 * ny + im6 * nz;
+				float wy = im1 * nx + im4 * ny + im7 * nz;
+				float wz = im2 * nx + im5 * ny + im8 * nz;
+				const float l2 = wx * wx + wy * wy + wz * wz;
+				if (l2 <= 1e-12f) {
+					wx = 0.0f; wy = 1.0f; wz = 0.0f;
+				} else if (!(l2 >= 0.98f && l2 <= 1.02f)) {
+					const float invn = 1.0f / std::sqrt(l2);
+					wx *= invn; wy *= invn; wz *= invn;
+				}
+				if (fatness != 0.0f) {
+					bx += wx * fatness; by += wy * fatness; bz += wz * fatness;
+				}
+				w.x = cachePackI16((bx - ox) * inv);
+				w.y = cachePackI16((by - oy) * inv);
+				w.z = cachePackI16((bz - oz) * inv);
+				w.w = 1;
+				w.u = sv.pu;
+				w.v = sv.pv;
+				float dot = wx * ldx + wy * ldy + wz * ldz;
+				if (dot < 0.0f) dot = 0.0f;
+				const float hemi = 0.75f + 0.25f * wy;
+				float c0 = amb0 * hemi + sun0 * dot;
+				float c1 = amb1 * hemi + sun1 * dot;
+				float c2 = amb2 * hemi + sun2 * dot;
+				if (c0 < 0.0f) c0 = 0.0f; else if (c0 > 1.0f) c0 = 1.0f;
+				if (c1 < 0.0f) c1 = 0.0f; else if (c1 > 1.0f) c1 = 1.0f;
+				if (c2 < 0.0f) c2 = 0.0f; else if (c2 > 1.0f) c2 = 1.0f;
+				w.r = cachePackU8(c0);
+				w.g = cachePackU8(c1);
+				w.b = cachePackU8(c2);
+				w.a = 255;
 			}
-			g3::WorldVertex& w = dstV[i];
-			w.x = cachePackI16((wp[0] - ox) * inv);
-			w.y = cachePackI16((wp[1] - oy) * inv);
-			w.z = cachePackI16((wp[2] - oz) * inv);
-			w.w = 1;
-			const float u = sv.uv[0] - 32.0f * float(int(sv.uv[0] * (1.0f / 32.0f)));
-			const float vv = sv.uv[1] - 32.0f * float(int(sv.uv[1] * (1.0f / 32.0f)));
-			w.u = cachePackI16(u * 1024.0f);
-			w.v = cachePackI16(vv * 1024.0f);
-			float c[3];
-			shadeWith(appliedLight, wn, c);
-			w.r = cachePackU8(c[0]);
-			w.g = cachePackU8(c[1]);
-			w.b = cachePackU8(c[2]);
-			w.a = 255;
 		}
+		std::memcpy(dstV, outV, slice.av.size() * sizeof(g3::WorldVertex));
+		skinIdxOut.resize(slice.ai.size());
 		for (size_t i = 0; i < slice.ai.size(); ++i) {
 			if (slice.ai[i] > 0xFFFFu) return false;
-			dstI[i] = uint16_t(base + uint16_t(slice.ai[i]));
+			skinIdxOut[i] = uint16_t(base + uint16_t(slice.ai[i]));
 		}
+		std::memcpy(dstI, skinIdxOut.data(), slice.ai.size() * sizeof(uint16_t));
 		outIndices = uint32_t(slice.ai.size());
+		return true;
+	}
+
+	StaticBatchEntry* findStaticBatch(g3::gfx::Texture* tex, uint32_t flags, uint32_t opacityBits) {
+		StaticBatchEntry* reuseSlot = nullptr;
+		for (auto& b : staticBatches) {
+			if (b.tex == tex && b.flags == flags && b.opacityBits == opacityBits) return &b;
+			if (b.mesh == nullptr && b.lastFrame != frameSerial && reuseSlot == nullptr) reuseSlot = &b;
+		}
+		if (reuseSlot != nullptr) {
+			destroyStaticBatchMesh(*reuseSlot);
+			*reuseSlot = StaticBatchEntry {};
+			reuseSlot->tex = tex;
+			reuseSlot->flags = flags;
+			reuseSlot->opacityBits = opacityBits;
+			return reuseSlot;
+		}
+		staticBatches.emplace_back();
+		StaticBatchEntry& b = staticBatches.back();
+		b.tex = tex;
+		b.flags = flags;
+		b.opacityBits = opacityBits;
+		return &b;
+	}
+
+	bool buildStaticBatch(StaticBatchEntry& b, size_t start, size_t end, uint64_t hash) {
+		uint32_t tv = 0, ti = 0;
+		for (size_t k = start; k < end; ++k) {
+			const CachedMesh& cm = *staticItems[k]->cached;
+			tv += cm.vertexCount;
+			ti += cm.indexCount;
+			if (tv > 65000u || ti > (1u << 20)) return false;
+		}
+		if (tv == 0 || ti < 3) return false;
+		const size_t need = size_t(tv) * sizeof(g3::WorldVertex) + size_t(ti) * sizeof(uint16_t);
+		if (!makeStaticGpuRoom(need)) return false;
+		g3::WorldVertex* vp = nullptr;
+		uint16_t* ip = nullptr;
+		if (!g3::gfx::ogMeshWriteBegin(tv, ti, &vp, &ip)) return false;
+		uint32_t vo = 0, io = 0;
+		for (size_t k = start; k < end; ++k) {
+			CachedMesh& cm = *staticItems[k]->cached;
+			std::memcpy(vp + vo, cm.verts.data(), size_t(cm.vertexCount) * sizeof(g3::WorldVertex));
+			uint16_t* dst = ip + io;
+			const uint16_t* src = cm.indices.data();
+			const uint16_t base = uint16_t(vo);
+			for (uint32_t j = 0; j < cm.indexCount; ++j) dst[j] = uint16_t(base + src[j]);
+			vo += cm.vertexCount;
+			io += cm.indexCount;
+		}
+		g3::gfx::Mesh* mesh = g3::gfx::ogMeshWriteEnd();
+		if (mesh == nullptr) return false;
+		b.mesh = mesh;
+		b.bytes = uint32_t(need);
+		b.totalVerts = tv;
+		b.totalIndices = ti;
+		b.itemCount = uint32_t(end - start);
+		b.lightGen = lightGeneration;
+		b.lastFrame = frameSerial;
+		b.hash = hash;
+		staticGpuBytes += need;
+		return true;
+	}
+
+	uint64_t hashStaticRun(size_t start, size_t end) const {
+		uint64_t h = 1469598103934665603ull;
+		auto mix = [&](uint64_t v) {
+			h ^= v;
+			h *= 1099511628211ull;
+			h ^= h >> 32;
+		};
+		mix(lightGeneration);
+		mix(uint64_t(end - start));
+		for (size_t k = start; k < end; ++k) {
+			const DrawItem& it = *staticItems[k];
+			const CachedMesh& cm = *it.cached;
+			const DrawClusters::Cluster& c = *it.cluster;
+			mix(it.bucketId);
+			mix(c.firstMeshlet);
+			mix(c.meshletCount);
+			mix(c.instanceId);
+			mix(cm.revision);
+			mix(cm.vertexCount);
+			mix(cm.indexCount);
+		}
+		return h;
+	}
+
+	bool drawCachedSingle(DrawItem& item) {
+		CachedMesh& cm = *item.cached;
+		if (!ensureCachedGpu(cm)) {
+			if (item.slice == nullptr) item.slice = getSlice(item);
+			item.cached = nullptr;
+			return false;
+		}
+		g3::gfx::ogCachedMaterial(item.tex, item.gfxFlags, item.opacity);
+		g3::gfx::ogCachedDrawRange(cm.gpuMesh, 0, cm.indexCount, sceneOrigin, sceneScale);
+		stats.triangles += cm.indexCount / 3;
+		stats.vertices += cm.vertexCount;
 		return true;
 	}
 
 	void drawOpaqueItems(std::vector<DrawItem>& items, const uint8_t* instBuf, size_t instBytes) {
 		resolveOpaqueItems(items, instBuf, instBytes);
-		cachedItems.clear();
-		cachedItems.reserve(items.size());
-		for (DrawItem& item : items)
-			if (item.cached != nullptr && !item.cached->streaming) cachedItems.push_back(&item);
 
-		if (!cachedItems.empty()) {
-			uint64_t h = 1469598103934665603ull;
-			auto mix = [&](uint64_t v) {
-				h ^= v;
-				h *= 1099511628211ull;
-				h ^= h >> 32;
-			};
-			mix(lightGeneration);
-			mix(cachedItems.size());
-			uint32_t totalV = 0, totalI = 0;
-			for (DrawItem* ip : cachedItems) {
-				const DrawItem& it = *ip;
-				const CachedMesh& cm = *it.cached;
-				const DrawClusters::Cluster& c = *it.cluster;
-				mix(it.bucketId);
-				mix(c.firstMeshlet);
-				mix(c.meshletCount);
-				mix(c.instanceId);
-				mix(uintptr_t(it.tex));
-				mix(it.gfxFlags);
-				uint32_t ob = 0;
-				std::memcpy(&ob, &it.opacity, sizeof(ob));
-				mix(ob);
-				mix(cm.revision);
-				mix(cm.vertexCount);
-				mix(cm.indexCount);
-				totalV += cm.vertexCount;
-				totalI += cm.indexCount;
+		// Non-streaming static clusters are merged into persistent batches per
+		// material state (texture/flags/opacity) in the already sorted order.
+		// A batch is rebuilt only when its visible cluster set or light changes.
+		staticItems.clear();
+		staticItems.reserve(items.size());
+		for (DrawItem& item : items)
+			if (item.cached != nullptr && !item.cached->streaming) staticItems.push_back(&item);
+		size_t ss = 0;
+		while (ss < staticItems.size()) {
+			const DrawItem& first = *staticItems[ss];
+			const uint32_t firstOpacity = floatBits(first.opacity);
+			size_t se = ss + 1;
+			while (se < staticItems.size()) {
+				const DrawItem& it = *staticItems[se];
+				if (it.tex != first.tex || it.gfxFlags != first.gfxFlags ||
+				    floatBits(it.opacity) != firstOpacity)
+					break;
+				++se;
 			}
-			StaticBatch& sb = staticBatch;
-			const bool reusable = sb.mesh != nullptr && sb.hash == h &&
-			                      sb.itemCount == cachedItems.size() && sb.lightGen == lightGeneration;
+			uint32_t tv = 0, ti = 0;
+			bool fits = true;
+			for (size_t k = ss; k < se; ++k) {
+				const CachedMesh& cm = *staticItems[k]->cached;
+				if (cm.vertexCount == 0 || cm.indexCount < 3) { fits = false; break; }
+				tv += cm.vertexCount;
+				ti += cm.indexCount;
+				if (tv > 65000u || ti > (1u << 20)) { fits = false; break; }
+			}
+			if (!fits || tv == 0 || ti < 3) {
+				for (size_t k = ss; k < se; ++k) drawCachedSingle(*staticItems[k]);
+				ss = se;
+				continue;
+			}
+			const uint64_t h = hashStaticRun(ss, se);
+			StaticBatchEntry* b = findStaticBatch(first.tex, first.gfxFlags, firstOpacity);
+			bool reusable = b->mesh != nullptr && b->hash == h && b->itemCount == uint32_t(se - ss) &&
+			                b->lightGen == lightGeneration && b->totalIndices == ti;
 			if (!reusable) {
-				if (sb.mesh != nullptr) g3::gfx::meshDestroy(sb.mesh);
-				sb.mesh = nullptr;
-				sb.ranges.clear();
-				sb.hash = 0;
-				sb.itemCount = 0;
-				sb.totalVerts = sb.totalIndices = 0;
-				if (totalV <= 65000u && totalI <= (1u << 20)) {
-					mergeVerts.resize(totalV);
-					mergeIndices.resize(totalI);
-					uint32_t vo = 0, io = 0;
-					size_t k = 0;
-					while (k < cachedItems.size()) {
-						DrawItem& first = *cachedItems[k];
-						const uint32_t firstIndex = io;
-						const uint32_t rFlags = first.gfxFlags;
-						const float rOpacity = first.opacity;
-						g3::gfx::Texture* rTex = first.tex;
-						do {
-							CachedMesh& cm = *cachedItems[k]->cached;
-							std::memcpy(mergeVerts.data() + vo, cm.verts.data(), size_t(cm.vertexCount) * sizeof(g3::WorldVertex));
-							uint16_t* dst = mergeIndices.data() + io;
-							const uint16_t* src = cm.indices.data();
-							const uint16_t base = uint16_t(vo);
-							for (uint32_t j = 0; j < cm.indexCount; ++j) dst[j] = uint16_t(base + src[j]);
-							vo += cm.vertexCount;
-							io += cm.indexCount;
-							++k;
-						} while (k < cachedItems.size() &&
-						         cachedItems[k]->tex == rTex &&
-						         cachedItems[k]->gfxFlags == rFlags &&
-						         cachedItems[k]->opacity == rOpacity);
-						StaticRange r;
-						r.tex = rTex; r.flags = rFlags; r.opacity = rOpacity;
-						r.first = firstIndex; r.count = io - firstIndex;
-						sb.ranges.push_back(r);
-					}
-					g3::WorldVertex* vp = nullptr;
-					uint16_t* ip = nullptr;
-					if (g3::gfx::ogMeshWriteBegin(totalV, totalI, &vp, &ip)) {
-						std::memcpy(vp, mergeVerts.data(), size_t(totalV) * sizeof(g3::WorldVertex));
-						std::memcpy(ip, mergeIndices.data(), size_t(totalI) * sizeof(uint16_t));
-						g3::gfx::Mesh* mesh = g3::gfx::ogMeshWriteEnd();
-						if (mesh != nullptr) {
-							sb.mesh = mesh;
-							sb.hash = h;
-							sb.itemCount = uint32_t(cachedItems.size());
-							sb.lightGen = lightGeneration;
-							sb.totalVerts = totalV;
-							sb.totalIndices = totalI;
-						}
-					}
-					if (sb.mesh == nullptr) sb.ranges.clear();
-				}
+				if (b->mesh != nullptr) destroyStaticBatchMesh(*b);
+				reusable = buildStaticBatch(*b, ss, se, h);
 			}
-			if (sb.mesh != nullptr) {
-				for (const StaticRange& r : sb.ranges) {
-					g3::gfx::ogCachedMaterial(r.tex, r.flags, r.opacity);
-					g3::gfx::ogCachedDrawRange(sb.mesh, r.first, r.count, sceneOrigin, sceneScale);
-				}
-				stats.vertices += sb.totalVerts;
-				stats.triangles += sb.totalIndices / 3;
+			if (reusable && b->mesh != nullptr) {
+				b->lastFrame = frameSerial;
+				g3::gfx::ogCachedMaterial(first.tex, first.gfxFlags, first.opacity);
+				g3::gfx::ogCachedDrawRange(b->mesh, 0, b->totalIndices, sceneOrigin, sceneScale);
+				stats.triangles += b->totalIndices / 3;
+				stats.vertices += b->totalVerts;
 			} else {
-				for (DrawItem* ip : cachedItems) {
-					DrawItem& it = *ip;
-					if (it.slice == nullptr) it.slice = getSlice(it);
-					it.cached = nullptr;
-				}
+				for (size_t k = ss; k < se; ++k) drawCachedSingle(*staticItems[k]);
 			}
+			ss = se;
 		}
-		size_t start = 0;
 
 		g3::gfx::Texture* streamTex = nullptr;
 		uint32_t streamFlags = 0;
@@ -1238,7 +1854,7 @@ struct OpenGothicPresenter::Impl {
 			if (item.slice == nullptr) { ++stats.clustersSkipped; continue; }
 			if (item.anim) cachedItems.push_back(&item);
 		}
-		start = 0;
+		size_t start = 0;
 		while (start < cachedItems.size()) {
 			uint32_t tv = 0, ti = 0;
 			size_t end = start;
@@ -1254,9 +1870,20 @@ struct OpenGothicPresenter::Impl {
 				++end;
 			}
 			if (end == start) { ++stats.clustersSkipped; ++start; continue; }
-			mergeVerts.resize(tv);
-			mergeIndices.resize(ti);
 			animRanges.clear();
+			g3::WorldVertex* vp = nullptr;
+			uint16_t* ip = nullptr;
+			const bool began = g3::gfx::ogMergedBegin(tv, ti, &vp, &ip);
+			if (!began) {
+				for (size_t k = start; k < end; ++k) {
+					DrawItem& it = *cachedItems[k];
+					if (it.slice != nullptr) drawAnim(it, *it.slice, instBuf, instBytes);
+				}
+				start = end;
+				continue;
+			}
+			// Skin directly into the backend's merged buffer: no intermediate
+			// mergeVerts/mergeIndices copies.
 			uint32_t vo = 0, io = 0;
 			for (size_t k = start; k < end; ++k) {
 				DrawItem& item = *cachedItems[k];
@@ -1265,21 +1892,23 @@ struct OpenGothicPresenter::Impl {
 					CachedMesh& cm = *item.cached;
 					vc = cm.vertexCount;
 					ic = cm.indexCount;
-					std::memcpy(mergeVerts.data() + vo, cm.verts.data(), size_t(vc) * sizeof(g3::WorldVertex));
-					uint16_t* dst = mergeIndices.data() + io;
+					if (vc == 0 || ic < 3) continue;
+					std::memcpy(vp + vo, cm.verts.data(), size_t(vc) * sizeof(g3::WorldVertex));
+					uint16_t* dst = ip + io;
 					const uint16_t* src = cm.indices.data();
 					const uint16_t base = uint16_t(vo);
 					for (uint32_t j = 0; j < ic; ++j) dst[j] = uint16_t(base + src[j]);
 				} else {
 					Slice& sl = *item.slice;
 					vc = uint32_t(sl.av.size());
-					if (!writeSkinnedPacked(item, sl, instBuf, instBytes, mergeVerts.data() + vo,
-					                        mergeIndices.data() + io, uint16_t(vo), ic)) {
+					if (!writeSkinnedPacked(item, sl, instBuf, instBytes, vp + vo,
+					                        ip + io, uint16_t(vo), ic)) {
 						++stats.clustersSkipped;
 						continue;
 					}
 					++stats.skinnedClusters;
 				}
+				if (ic == 0) continue;
 				if (!animRanges.empty() && animRanges.back().tex == item.tex &&
 				    animRanges.back().flags == item.gfxFlags && animRanges.back().opacity == item.opacity) {
 					animRanges.back().count += ic;
@@ -1294,19 +1923,11 @@ struct OpenGothicPresenter::Impl {
 				stats.triangles += ic / 3;
 				stats.vertices += vc;
 			}
-			if (io == 0) { start = end; continue; }
-			g3::WorldVertex* vp = nullptr;
-			uint16_t* ip = nullptr;
-			if (!g3::gfx::ogMergedBegin(tv, ti, &vp, &ip)) {
-				for (size_t k = start; k < end; ++k) {
-					DrawItem& it = *cachedItems[k];
-					if (it.slice != nullptr) drawAnim(it, *it.slice, instBuf, instBytes);
-				}
+			if (io == 0) {
+				g3::gfx::ogMergedEnd();
 				start = end;
 				continue;
 			}
-			std::memcpy(vp, mergeVerts.data(), size_t(tv) * sizeof(g3::WorldVertex));
-			std::memcpy(ip, mergeIndices.data(), size_t(ti) * sizeof(uint16_t));
 			for (const PendingRange& r : animRanges) {
 				g3::gfx::ogCachedMaterial(r.tex, r.flags, r.opacity);
 				g3::gfx::ogMergedDraw(r.first, r.count, sceneOrigin, sceneScale);
@@ -1321,8 +1942,7 @@ struct OpenGothicPresenter::Impl {
 		bool curSet = false;
 		for (DrawItem& item : items) {
 			if (item.anim) continue;
-			if (item.cached != nullptr && !item.cached->streaming) continue;
-			if (item.cached != nullptr && item.cached->streaming) continue;
+			if (item.cached != nullptr) continue;
 			Slice* slice = item.slice;
 			if (slice == nullptr) continue;
 			if (!curSet || item.tex != curTex || item.gfxFlags != curFlags || item.opacity != curOpacity) {
@@ -1368,6 +1988,59 @@ struct OpenGothicPresenter::Impl {
 		PortEngine::Terrain& terr = PortEngine::terrain();
 		if (!terr.active()) return;
 		const auto& chunks = terr.chunks();
+#ifdef __3DS__
+		if (terrainBvh.terrPtr != &terr || terrainBvh.revision != terr.revision() ||
+		    terrainBvh.owner != &chunks)
+			terrainBvh.build(terr);
+		auto addChunk = [&](uint32_t i) {
+			const PortEngine::TerrainChunk& ch = chunks[i];
+			const float dx = ch.center[0] - eye.x;
+			const float dy = ch.center[1] - eye.y;
+			const float dz = ch.center[2] - eye.z;
+			const float lim = drawCm + ch.radius;
+			if (dx * dx + dy * dy + dz * dz > lim * lim) return;
+			for (int p = 0; p < 6; ++p) {
+				const float* pl = frustum.p[p];
+				if (pl[0] * ch.center[0] + pl[1] * ch.center[1] + pl[2] * ch.center[2] + pl[3] <
+				    -ch.radius * planeLen[p])
+					return;
+			}
+			Material* mat = terr.getMaterial(ch.material);
+			if (mat == nullptr) return;
+			if (mat->alpha == Material::Solid || mat->alpha == Material::AlphaTest)
+				terrainOpaque.push_back(i);
+			else
+				terrainBlended.push_back(i);
+		};
+		int32_t stack[128];
+		int sp = 0;
+		if (terrainBvh.root >= 0) stack[sp++] = terrainBvh.root;
+		while (sp > 0) {
+			const auto& n = terrainBvh.nodes[size_t(stack[--sp])];
+			bool out = false;
+			for (int p = 0; p < 6; ++p) {
+				const float* pl = frustum.p[p];
+				const float px = pl[0] >= 0.0f ? n.maxx : n.minx;
+				const float py = pl[1] >= 0.0f ? n.maxy : n.miny;
+				const float pz = pl[2] >= 0.0f ? n.maxz : n.minz;
+				if (pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0f) { out = true; break; }
+			}
+			if (out) continue;
+			const float dxn = eye.x < n.minx ? n.minx - eye.x : (eye.x > n.maxx ? eye.x - n.maxx : 0.0f);
+			const float dyn = eye.y < n.miny ? n.miny - eye.y : (eye.y > n.maxy ? eye.y - n.maxy : 0.0f);
+			const float dzn = eye.z < n.minz ? n.minz - eye.z : (eye.z > n.maxz ? eye.z - n.maxz : 0.0f);
+			const float lim = drawCm;
+			if (dxn * dxn + dyn * dyn + dzn * dzn > lim * lim) continue;
+			if (n.left < 0) {
+				const uint32_t e = n.first + n.count;
+				for (uint32_t k = n.first; k < e; ++k)
+					addChunk(terrainBvh.order[k]);
+			} else {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
+#else
 		for (uint32_t i = 0; i < chunks.size(); ++i) {
 			const PortEngine::TerrainChunk& ch = chunks[i];
 			const float dx = ch.center[0] - eye.x;
@@ -1392,6 +2065,7 @@ struct OpenGothicPresenter::Impl {
 			else
 				terrainBlended.push_back(i);
 		}
+#endif
 		auto cmp = [&terr](uint32_t a, uint32_t b) {
 			const auto& ca = terr.chunks()[a];
 			const auto& cb = terr.chunks()[b];
@@ -1402,69 +2076,277 @@ struct OpenGothicPresenter::Impl {
 		std::sort(terrainBlended.begin(), terrainBlended.end(), cmp);
 	}
 
+	static float terrainChunkScale(const PortEngine::TerrainChunk& ch) {
+		const float s = ch.radius / 30000.0f;
+		const float minS = 1.0f / 16384.0f;
+		return s > minS ? s : minS;
+	}
+
+	void packTerrainChunk(const PortEngine::TerrainChunk& ch, const PortEngine::TerrainVertex* src,
+	                      const float origin[3], float scale, g3::WorldVertex* dst) const {
+		const float inv = 1.0f / scale;
+		const float ox = origin[0], oy = origin[1], oz = origin[2];
+		for (uint32_t i = 0; i < ch.vertexCount; ++i) {
+			const PortEngine::TerrainVertex& tv = src[i];
+			float wn[3] = {float(tv.norm[0]) * (1.0f / 127.0f),
+			               float(tv.norm[1]) * (1.0f / 127.0f),
+			               float(tv.norm[2]) * (1.0f / 127.0f)};
+			normalizeNorm(wn);
+			float wp[3];
+			for (int c = 0; c < 3; ++c)
+				wp[c] = ch.origin[c] + float(tv.pos[c]) * ch.scale[c];
+			g3::WorldVertex& w = dst[i];
+			w.x = cachePackI16((wp[0] - ox) * inv);
+			w.y = cachePackI16((wp[1] - oy) * inv);
+			w.z = cachePackI16((wp[2] - oz) * inv);
+			w.w = 1;
+			const float u0 = PortEngine::terrainHalfToFloat(tv.uv[0]);
+			const float v0 = PortEngine::terrainHalfToFloat(tv.uv[1]);
+			const float u = u0 - 32.0f * float(int(u0 * (1.0f / 32.0f)));
+			const float v = v0 - 32.0f * float(int(v0 * (1.0f / 32.0f)));
+			w.u = cachePackI16(u * 1024.0f);
+			w.v = cachePackI16(v * 1024.0f);
+			float col[3];
+			shadeWith(appliedLight, wn, col);
+			w.r = cachePackU8(col[0]);
+			w.g = cachePackU8(col[1]);
+			w.b = cachePackU8(col[2]);
+			w.a = 255;
+		}
+	}
+
+	bool makeTerrainRoom(size_t need) {
+		if (terrainBatchBytes + need <= kTerrainMeshBudget) return true;
+		trimOld.clear();
+		for (size_t i = 0; i < terrainBatches.size(); ++i) {
+			const TerrainBatch& b = terrainBatches[i];
+			if (b.mesh == nullptr || b.lastFrame == frameSerial) continue;
+			trimOld.push_back(TrimOld {b.lastFrame, uint32_t(i)});
+		}
+		std::sort(trimOld.begin(), trimOld.end(), [](const TrimOld& a, const TrimOld& b) {
+			return a.last < b.last;
+		});
+		const size_t target = kTerrainMeshBudget * 3 / 4;
+		for (const TrimOld& o : trimOld) {
+			if (terrainBatchBytes + need <= target) break;
+			if (o.slot >= terrainBatches.size()) continue;
+			TerrainBatch& b = terrainBatches[o.slot];
+			if (b.mesh == nullptr) continue;
+			destroyTerrainBatchMesh(b);
+		}
+		return terrainBatchBytes + need <= kTerrainMeshBudget;
+	}
+
+	TerrainBatch* findTerrainBatch(uint32_t firstMaterial) {
+		TerrainBatch* reuseSlot = nullptr;
+		for (auto& b : terrainBatches) {
+			if (b.firstMaterial == firstMaterial) return &b;
+			if (b.mesh == nullptr && b.lastFrame != frameSerial && reuseSlot == nullptr) reuseSlot = &b;
+		}
+		if (reuseSlot != nullptr) {
+			destroyTerrainBatchMesh(*reuseSlot);
+			*reuseSlot = TerrainBatch {};
+			reuseSlot->firstMaterial = firstMaterial;
+			return reuseSlot;
+		}
+		terrainBatches.emplace_back();
+		TerrainBatch& b = terrainBatches.back();
+		b.firstMaterial = firstMaterial;
+		return &b;
+	}
+
+	void drawTerrainChunkCpu(const PortEngine::TerrainChunk& ch, const PortEngine::TerrainVertex* verts,
+	                         const uint16_t* indices) {
+		terrainVerts.resize(ch.vertexCount);
+		for (uint32_t i = 0; i < ch.vertexCount; ++i) {
+			const PortEngine::TerrainVertex& tv = verts[i];
+			float wn[3] = {float(tv.norm[0]) * (1.0f / 127.0f),
+			               float(tv.norm[1]) * (1.0f / 127.0f),
+			               float(tv.norm[2]) * (1.0f / 127.0f)};
+			normalizeNorm(wn);
+			g3::gfx::OgVertex& ov = terrainVerts[i];
+			for (int c = 0; c < 3; ++c)
+				ov.pos[c] = ch.origin[c] + float(tv.pos[c]) * ch.scale[c];
+			ov.u = PortEngine::terrainHalfToFloat(tv.uv[0]);
+			ov.v = PortEngine::terrainHalfToFloat(tv.uv[1]);
+			float c[3];
+			shade(wn, c);
+			ov.r = c[0]; ov.g = c[1]; ov.b = c[2]; ov.a = 1.0f;
+		}
+		g3::gfx::ogMesh(terrainVerts.data(), ch.vertexCount, indices, ch.indexCount);
+		stats.triangles += ch.indexCount / 3;
+		stats.vertices += ch.vertexCount;
+	}
+
 	void drawTerrainList(const std::vector<uint32_t>& list, uint64_t tick) {
 		if (list.empty()) return;
 		PortEngine::Terrain& terr = PortEngine::terrain();
+		if (terrainRevisionKey != terr.revision()) {
+			clearTerrainCache();
+			terrainRevisionKey = terr.revision();
+		}
 		const auto& chunks = terr.chunks();
 		const auto& verts = terr.vertices();
 		const auto& indices = terr.indices();
+		terrainView.clear();
+		if (terrainView.capacity() < list.size()) terrainView.reserve(list.size());
+		uint32_t curMatId = 0xFFFFFFFFu;
 		g3::gfx::Texture* curTex = nullptr;
 		uint32_t curFlags = 0;
-		float curOpacity = 0.0f;
-		bool curSet = false;
+		float curOpacity = 1.0f;
+		bool curHave = false;
 		for (uint32_t ci : list) {
 			const PortEngine::TerrainChunk& ch = chunks[ci];
-			Material* mat = terr.getMaterial(ch.material);
-			if (mat == nullptr) continue;
-			g3::gfx::Texture* tex = nullptr;
-			if (!mat->frames.empty() && mat->texAniFPSInv != 0) {
-				const Tempest::Texture2d* t2d = mat->frames[size_t(tick / mat->texAniFPSInv) % mat->frames.size()];
-				tex = PortEngine::tempestTextureGfx(t2d);
+			if (!curHave || ch.material != curMatId) {
+				curMatId = ch.material;
+				Material* mat = terr.getMaterial(ch.material);
+				if (mat == nullptr) { curHave = false; continue; }
+				if (!mat->frames.empty() && mat->texAniFPSInv != 0) {
+					const Tempest::Texture2d* t2d = mat->frames[size_t(tick / mat->texAniFPSInv) % mat->frames.size()];
+					curTex = PortEngine::tempestTextureGfx(t2d);
+				} else {
+					curTex = PortEngine::tempestTextureGfx(mat->tex);
+				}
+				curFlags = 0;
+				curOpacity = 1.0f;
+				switch (mat->alpha) {
+					case Material::Solid: break;
+					case Material::AlphaTest: curFlags = g3::MATF_ALPHA_TEST; break;
+					case Material::AdditiveLight:
+						curFlags = g3::MATF_ADD;
+						curOpacity = std::clamp(mat->alphaWeight, 0.0f, 1.0f);
+						break;
+					case Material::Transparent:
+					case Material::Water:
+					case Material::Multiply:
+					case Material::Multiply2:
+					case Material::Ghost:
+						curFlags = g3::MATF_BLEND;
+						curOpacity = std::clamp(mat->alphaWeight, 0.0f, 1.0f);
+						break;
+				}
+				curHave = true;
+			}
+			if (!curHave) continue;
+			terrainView.push_back(TerrainViewItem {ci, curTex, curFlags, curOpacity});
+		}
+
+		size_t vs = 0;
+		while (vs < terrainView.size()) {
+			const TerrainViewItem& vf = terrainView[vs];
+			const uint32_t firstOpacity = floatBits(vf.opacity);
+			size_t ve = vs + 1;
+			while (ve < terrainView.size()) {
+				const TerrainViewItem& v = terrainView[ve];
+				if (v.tex != vf.tex || v.flags != vf.flags || floatBits(v.opacity) != firstOpacity) break;
+				++ve;
+			}
+			uint32_t tv = 0, ti = 0;
+			bool fits = true;
+			for (size_t k = vs; k < ve; ++k) {
+				const PortEngine::TerrainChunk& ch = chunks[terrainView[k].ci];
+				tv += ch.vertexCount;
+				ti += ch.indexCount;
+				if (tv > 65000u || ti > (1u << 20)) { fits = false; break; }
+			}
+			if (!fits || tv == 0 || ti < 3) {
+				g3::gfx::ogCachedMaterial(vf.tex, vf.flags, vf.opacity);
+				for (size_t k = vs; k < ve; ++k) {
+					const uint32_t ci = terrainView[k].ci;
+					const PortEngine::TerrainChunk& ch = chunks[ci];
+					drawTerrainChunkCpu(ch, verts.data() + ch.firstVertex, indices.data() + ch.firstIndex);
+				}
+				vs = ve;
+				continue;
+			}
+
+			uint64_t h = 1469598103934665603ull;
+			auto mix = [&](uint64_t v) {
+				h ^= v;
+				h *= 1099511628211ull;
+				h ^= h >> 32;
+			};
+			mix(lightGeneration);
+			mix(uint64_t(ve - vs));
+			for (size_t k = vs; k < ve; ++k) mix(terrainView[k].ci);
+			const uint32_t firstMaterial = chunks[terrainView[vs].ci].material;
+			TerrainBatch* b = findTerrainBatch(firstMaterial);
+			bool reusable = b->mesh != nullptr && b->hash == h && b->lightGen == lightGeneration &&
+			                b->itemCount == uint32_t(ve - vs) && b->totalIndices == ti;
+			if (!reusable) {
+				if (b->mesh != nullptr) destroyTerrainBatchMesh(*b);
+				float lo[3] = {1e30f, 1e30f, 1e30f};
+				float hi[3] = {-1e30f, -1e30f, -1e30f};
+				for (size_t k = vs; k < ve; ++k) {
+					const PortEngine::TerrainChunk& ch = chunks[terrainView[k].ci];
+					for (int c = 0; c < 3; ++c) {
+						lo[c] = std::min(lo[c], ch.center[c] - ch.radius);
+						hi[c] = std::max(hi[c], ch.center[c] + ch.radius);
+					}
+				}
+				float origin[3];
+				float extent = 0.0f;
+				for (int c = 0; c < 3; ++c) {
+					origin[c] = (lo[c] + hi[c]) * 0.5f;
+					extent = std::max(extent, hi[c] - lo[c]);
+				}
+				float scale = extent > 1e-6f ? (extent * 1.02f) / 60000.0f : (1.0f / 16384.0f);
+				if (scale < 1.0f / 16384.0f) scale = 1.0f / 16384.0f;
+				const size_t need = size_t(tv) * sizeof(g3::WorldVertex) +
+				                    size_t(ti) * sizeof(uint16_t);
+				if (makeTerrainRoom(need)) {
+					g3::WorldVertex* vp = nullptr;
+					uint16_t* ip = nullptr;
+					if (g3::gfx::ogMeshWriteBegin(tv, ti, &vp, &ip)) {
+						uint32_t vo = 0, io = 0;
+						for (size_t k = vs; k < ve; ++k) {
+							const uint32_t ci = terrainView[k].ci;
+							const PortEngine::TerrainChunk& ch = chunks[ci];
+							packTerrainChunk(ch, verts.data() + ch.firstVertex, origin, scale, vp + vo);
+							const uint16_t* src = indices.data() + ch.firstIndex;
+							uint16_t*       dst = ip + io;
+							const uint16_t  base = uint16_t(vo);
+							for (uint32_t j = 0; j < ch.indexCount; ++j)
+								dst[j] = uint16_t(base + src[j]);
+							vo += ch.vertexCount;
+							io += ch.indexCount;
+						}
+						g3::gfx::Mesh* mesh = g3::gfx::ogMeshWriteEnd();
+						if (mesh != nullptr) {
+							b->mesh = mesh;
+							b->bytes = uint32_t(need);
+							for (int c = 0; c < 3; ++c) b->origin[c] = origin[c];
+							b->scale = scale;
+							b->hash = h;
+							b->lightGen = lightGeneration;
+							b->itemCount = uint32_t(ve - vs);
+							b->totalVerts = tv;
+							b->totalIndices = ti;
+							b->lastFrame = frameSerial;
+							terrainBatchBytes += need;
+							reusable = true;
+						}
+					}
+				}
+			}
+			if (reusable && b->mesh != nullptr) {
+				b->tex = vf.tex;
+				b->flags = vf.flags;
+				b->opacity = vf.opacity;
+				b->lastFrame = frameSerial;
+				g3::gfx::ogCachedMaterial(vf.tex, vf.flags, vf.opacity);
+				g3::gfx::ogCachedDrawRange(b->mesh, 0, b->totalIndices, b->origin, b->scale);
+				stats.triangles += b->totalIndices / 3;
+				stats.vertices += b->totalVerts;
 			} else {
-				tex = PortEngine::tempestTextureGfx(mat->tex);
+				g3::gfx::ogCachedMaterial(vf.tex, vf.flags, vf.opacity);
+				for (size_t k = vs; k < ve; ++k) {
+					const uint32_t ci = terrainView[k].ci;
+					const PortEngine::TerrainChunk& ch = chunks[ci];
+					drawTerrainChunkCpu(ch, verts.data() + ch.firstVertex, indices.data() + ch.firstIndex);
+				}
 			}
-			uint32_t flags = 0;
-			float opacity = 1.0f;
-			switch (mat->alpha) {
-				case Material::Solid: break;
-				case Material::AlphaTest: flags = g3::MATF_ALPHA_TEST; break;
-				case Material::AdditiveLight:
-					flags = g3::MATF_ADD;
-					opacity = std::clamp(mat->alphaWeight, 0.0f, 1.0f);
-					break;
-				case Material::Transparent:
-				case Material::Water:
-				case Material::Multiply:
-				case Material::Multiply2:
-				case Material::Ghost:
-					flags = g3::MATF_BLEND;
-					opacity = std::clamp(mat->alphaWeight, 0.0f, 1.0f);
-					break;
-			}
-			if (!curSet || tex != curTex || flags != curFlags || opacity != curOpacity) {
-				g3::gfx::ogCachedMaterial(tex, flags, opacity);
-				curTex = tex; curFlags = flags; curOpacity = opacity; curSet = true;
-			}
-			terrainVerts.resize(ch.vertexCount);
-			for (uint32_t i = 0; i < ch.vertexCount; ++i) {
-				const PortEngine::TerrainVertex& tv = verts[size_t(ch.firstVertex) + i];
-				float wn[3] = {float(tv.norm[0]) * (1.0f / 127.0f),
-				               float(tv.norm[1]) * (1.0f / 127.0f),
-				               float(tv.norm[2]) * (1.0f / 127.0f)};
-				normalizeNorm(wn);
-				g3::gfx::OgVertex& ov = terrainVerts[i];
-				for (int c = 0; c < 3; ++c)
-					ov.pos[c] = ch.origin[c] + float(tv.pos[c]) * ch.scale[c];
-				ov.u = PortEngine::terrainHalfToFloat(tv.uv[0]);
-				ov.v = PortEngine::terrainHalfToFloat(tv.uv[1]);
-				float c[3];
-				shade(wn, c);
-				ov.r = c[0]; ov.g = c[1]; ov.b = c[2]; ov.a = 1.0f;
-			}
-			g3::gfx::ogMesh(terrainVerts.data(), ch.vertexCount,
-			                indices.data() + ch.firstIndex, ch.indexCount);
-			stats.triangles += ch.indexCount / 3;
-			stats.vertices += ch.vertexCount;
+			vs = ve;
 		}
 	}
 };
@@ -1475,7 +2357,24 @@ OpenGothicPresenter::~OpenGothicPresenter() {
 }
 
 void OpenGothicPresenter::reset() {
+#ifdef __3DS__
+	distanceOwner = nullptr;
+	clusterBvh = ClusterBvh3ds();
+	terrainBvh = TerrainBvh3ds();
+#endif
 	if (impl_) impl_->reset();
+}
+
+void OpenGothicPresenter::setLegacyWorld(bool on) {
+	if (impl_) impl_->legacyWorld = on;
+}
+
+void OpenGothicPresenter::setLegacyCharacters(bool on) {
+	if (impl_) impl_->legacyCharacters = on;
+}
+
+void OpenGothicPresenter::setLegacyVobs(bool on) {
+	if (impl_) impl_->legacyVobs = on;
 }
 
 const PresenterStats& OpenGothicPresenter::stats() const { return impl_->stats; }
@@ -1486,13 +2385,23 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 	im.stats = PresenterStats {};
 	im.opaque.clear();
 	im.blended.clear();
+	if (im.legacyVobs) {
+		if (!g3::gfx::ogBegin(viewProject)) return false;
+		g3::gfx::ogEnd();
+		return true;
+	}
 	if (im.cachedWorld != &world) {
+#ifdef __3DS__
+		distanceOwner = nullptr;
+#endif
 		im.clearMeshCache();
+		im.clearTerrainCache();
 		im.cache.clear();
 		im.cacheBytes = 0;
 		im.bucketTex.clear();
+		im.bucketInfo.clear();
 		im.cachedWorld = &world;
-		if (im.cachedWorld != nullptr && PortEngine::terrain().active()) {
+		if (im.cachedWorld != nullptr && PortEngine::terrain().active() && !im.legacyWorld) {
 			float mn[3], mx[3];
 			PortEngine::terrain().bounds(mn, mx);
 			float extent = 0.0f;
@@ -1519,7 +2428,6 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 	const DrawClusters& clusters = view.clusters();
 	DrawClusters& clustersRo = const_cast<DrawClusters&>(clusters);
 	const size_t clusterCount = clusters.size();
-	if (im.meshSlots.size() < clusterCount) im.meshSlots.resize(clusterCount);
 	const DrawBuckets& db = view.drawBuckets();
 	const std::vector<DrawBuckets::Bucket>& buckets = const_cast<DrawBuckets&>(db).buckets();
 	size_t instBytes = 0;
@@ -1541,34 +2449,62 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 	const float mediumCm = settings.mediumObjectsCm();
 	const float npcCm = settings.npcRangeCm();
 	const uint64_t tick = world.tickCount();
-	const bool terrainActive = PortEngine::terrain().active();
+	PortEngine::Terrain& terr = PortEngine::terrain();
+	if (im.terrainRevisionKey != terr.revision()) {
+		im.clearTerrainCache();
+		im.terrainRevisionKey = terr.revision();
+	}
+	const bool terrainActive = terr.active() && !im.legacyWorld;
 	if (terrainActive) im.collectTerrain(frustum, planeLen, eye, drawCm);
 
-	for (size_t ci = 0; ci < clusterCount; ++ci) {
-		const DrawClusters::Cluster& c = clustersRo[ci];
-		++im.stats.clustersTotal;
-		if (terrainActive && c.instanceId == 0xFFFFFFFFu) continue;
-		if (c.meshletCount == 0 || c.r <= 0.0f) continue;
-		if (size_t(c.bucketId) >= buckets.size()) { ++im.stats.clustersSkipped; continue; }
-		const DrawBuckets::Bucket& bucket = buckets[c.bucketId];
-		if (bucket.staticMesh == nullptr && bucket.animMesh == nullptr) {
-			++im.stats.clustersSkipped;
-			continue;
+#ifdef __3DS__
+	{
+		float lim[4];
+		lim[0] = drawCm;
+		lim[1] = std::min(drawCm, mediumCm);
+		lim[2] = std::min(drawCm, smallCm);
+		lim[3] = std::min(drawCm, npcCm + 500.0f);
+		bool needBuild = clusterBvh.owner != &clusters || clusterBvh.ownerSize != clusterCount ||
+		                 clusterBvh.terrainActive != terrainActive;
+		for (int k = 0; k < 4 && !needBuild; ++k)
+			if (clusterBvh.reach[k] != lim[k]) needBuild = true;
+		if (needBuild) {
+			clusterBvh.cats.resize(clusterCount);
+			for (size_t ci = 0; ci < clusterCount; ++ci) {
+				const DrawClusters::Cluster& c = clustersRo[ci];
+				uint8_t cat = 255;
+				if (!(terrainActive && c.instanceId == 0xFFFFFFFFu) && c.meshletCount != 0 && c.r > 0.0f) {
+					bool anim = false;
+					if (!im.bucketInfoGet(c.bucketId, buckets, anim)) cat = 255;
+					else if (anim) cat = 3;
+					else if (c.instanceId == 0xFFFFFFFFu) cat = 0;
+					else if (c.r < 250.0f) cat = 2;
+					else if (c.r < 600.0f) cat = 1;
+					else cat = 0;
+				}
+				clusterBvh.cats[ci] = cat;
+			}
+			clusterBvh.build(clustersRo, clusterCount, clusterBvh.cats, lim, terrainActive);
 		}
-		const bool anim = bucket.animMesh != nullptr;
-		const bool landscape = (c.instanceId == 0xFFFFFFFFu);
+		bvhDirty = false;
+	}
+#endif
+	im.stats.clustersTotal = uint32_t(clusterCount);
+	auto processCluster = [&](size_t ci) {
+		const DrawClusters::Cluster& c = clustersRo[ci];
+		if (terrainActive && c.instanceId == 0xFFFFFFFFu) return;
+		if (c.meshletCount == 0 || c.r <= 0.0f) return;
 		const float cx = c.pos.x, cy = c.pos.y, cz = c.pos.z;
 		const float r = c.r;
+		// Loose distance and frustum cull before touching the (large, sparse)
+		// bucket record: most clusters are far outside the draw distance.
+		const float maxLim = drawCm + r;
 		const float dx = cx - eye.x, dy = cy - eye.y, dz = cz - eye.z;
 		const float dist2 = dx * dx + dy * dy + dz * dz;
-		float reach = drawCm;
-		if (anim) reach = std::min(reach, npcCm + 500.0f);
-		else if (!landscape) {
-			if (r < 250.0f) reach = std::min(reach, smallCm);
-			else if (r < 600.0f) reach = std::min(reach, mediumCm);
+		if (dist2 > maxLim * maxLim) {
+			++im.stats.clustersCulledDistance;
+			return;
 		}
-		const float lim = reach + r;
-		if (dist2 > lim * lim) { ++im.stats.clustersCulledDistance; continue; }
 		bool outFrustum = false;
 		for (int p = 0; p < 6; ++p) {
 			const float* pl = frustum.p[p];
@@ -1576,8 +2512,20 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 			// length: scale the sphere radius by the plane's normal length.
 			if (pl[0] * cx + pl[1] * cy + pl[2] * cz + pl[3] < -r * planeLen[p]) { outFrustum = true; break; }
 		}
-		if (outFrustum) { ++im.stats.clustersCulledFrustum; continue; }
+		if (outFrustum) { ++im.stats.clustersCulledFrustum; return; }
+		bool anim = false;
+		if (!im.bucketInfoGet(c.bucketId, buckets, anim)) { ++im.stats.clustersSkipped; return; }
+		const bool landscape = (c.instanceId == 0xFFFFFFFFu);
+		float reach = drawCm;
+		if (anim) reach = std::min(reach, npcCm + 500.0f);
+		else if (!landscape) {
+			if (r < 250.0f) reach = std::min(reach, smallCm);
+			else if (r < 600.0f) reach = std::min(reach, mediumCm);
+		}
+		const float lim = reach + r;
+		if (dist2 > lim * lim) { ++im.stats.clustersCulledDistance; return; }
 
+		const DrawBuckets::Bucket& bucket = buckets[c.bucketId];
 		const Material& mat = bucket.mat;
 		g3::gfx::Texture* tex = nullptr;
 		if (!mat.frames.empty() && mat.texAniFPSInv != 0) {
@@ -1592,6 +2540,7 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 			}
 			tex = bt.tex;
 		}
+		if (anim && im.legacyCharacters) { ++im.stats.clustersSkipped; return; }
 		DrawItem item;
 		item.bucket = &bucket;
 		item.cluster = &c;
@@ -1625,7 +2574,54 @@ bool OpenGothicPresenter::render(World& world, WorldView& view, Camera& camera, 
 		}
 		if (item.blended) im.blended.push_back(item);
 		else im.opaque.push_back(item);
+		};
+#ifdef __3DS__
+	int32_t stack[128];
+	for (int cat = 0; cat < 4; ++cat) {
+		const int32_t rootIdx = clusterBvh.roots[cat];
+		if (rootIdx < 0) continue;
+		const float reachCat = clusterBvh.reach[cat];
+		int sp = 0;
+		stack[sp++] = rootIdx;
+		while (sp > 0) {
+			const int32_t ni = stack[--sp];
+			const auto& n = *clusterBvh.node(ni);
+			bool out = false;
+			for (int p = 0; p < 6; ++p) {
+				const float* pl = frustum.p[p];
+				const float px = pl[0] >= 0.0f ? n.maxx : n.minx;
+				const float py = pl[1] >= 0.0f ? n.maxy : n.miny;
+				const float pz = pl[2] >= 0.0f ? n.maxz : n.minz;
+				if (pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0f) { out = true; break; }
+			}
+			if (out) { im.stats.clustersCulledFrustum += n.sub; continue; }
+			const float dxn = eye.x < n.minx ? n.minx - eye.x : (eye.x > n.maxx ? eye.x - n.maxx : 0.0f);
+			const float dyn = eye.y < n.miny ? n.miny - eye.y : (eye.y > n.maxy ? eye.y - n.maxy : 0.0f);
+			const float dzn = eye.z < n.minz ? n.minz - eye.z : (eye.z > n.maxz ? eye.z - n.maxz : 0.0f);
+			const float lim = reachCat;
+			if (dxn * dxn + dyn * dyn + dzn * dzn > lim * lim) {
+				im.stats.clustersCulledDistance += n.sub;
+				continue;
+			}
+			if (n.left < 0) {
+				const uint32_t e = n.first + n.count;
+				for (uint32_t k = n.first; k < e; ++k) {
+					const uint32_t ci = clusterBvh.order[k];
+					if (clusterBvh.dynMark[ci] == 0)
+						processCluster(ci);
+				}
+			} else {
+				stack[sp++] = n.left;
+				stack[sp++] = n.right;
+			}
+		}
 	}
+	for (uint32_t ci : clusterBvh.dynList)
+		processCluster(ci);
+#else
+	for (size_t ci = 0; ci < clusterCount; ++ci)
+		processCluster(ci);
+#endif
 
 	std::sort(im.opaque.begin(), im.opaque.end(), [](const DrawItem& a, const DrawItem& b) {
 		if (a.tex != b.tex) return uintptr_t(a.tex) < uintptr_t(b.tex);

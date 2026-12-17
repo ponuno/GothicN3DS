@@ -15,6 +15,7 @@
 #include "daedalus.h"
 #include "script_src.h"
 #include "og_script.h"
+#include "og_legacy.h"
 #include "g3ds/base.h"
 #include "g3ds/game.h"
 #include "g3ds/math.h"
@@ -1680,6 +1681,21 @@ int main(int argc, char** argv) {
 			CHECK(Resources::loadTexture("HUM_TEETH_V0.TGA", 2, 1) != nullptr);
 		}
 		fs::remove_all(root, ec);
+	}
+
+	{
+		// Legacy camera bridge: OpenGothic's Tempest view points +X forward,
+		// +Y down; Legacy viewLH points +Z forward, +Y up.
+		const g3::Mat4 lh = g3::viewLH({10.0f, 20.0f, 30.0f}, float(M_PI) * 0.5f, 0.0f);
+		const float ogView[16] = {
+		    0.0f, 0.0f, 1.0f, 0.0f,
+		    0.0f, -1.0f, 0.0f, 0.0f,
+		    -1.0f, 0.0f, 0.0f, 0.0f,
+		    30.0f, 20.0f, -10.0f, 1.0f,
+		};
+		const g3::Mat4 converted = PortEngine::legacyViewFromOpenGothic(ogView);
+		for (int i = 0; i < 16; ++i) CHECK(std::fabs(converted.m[i] - lh.m[i]) < 1e-6f);
+		CHECK(converted.at(1, 3) == -20.0f);
 	}
 
 	// WAV (16-bit mono 8000 Hz, 4 samples) through Sound -> SoundDevice ->

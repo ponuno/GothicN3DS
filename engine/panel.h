@@ -91,6 +91,17 @@ public:
 	// Drawing stays within this rectangle (x1, y1 not included) until reset.
 	void clip(int x0, int y0, int x1, int y1);
 	void unclip() { clip(0, 0, W, H); }
+	// Region changed since the last clearDirty() (empty if x1<=x0).
+	void dirtyRect(int& x0, int& y0, int& x1, int& y1) const {
+		x0 = _dx0; y0 = _dy0; x1 = _dx1; y1 = _dy1;
+	}
+	void clearDirty() const { _dx0 = W; _dy0 = H; _dx1 = 0; _dy1 = 0; }
+	void markDirty(int x0, int y0, int x1, int y1) const {
+		if (x0 < _dx0) _dx0 = x0;
+		if (y0 < _dy0) _dy0 = y0;
+		if (x1 > _dx1) _dx1 = x1;
+		if (y1 > _dy1) _dy1 = y1;
+	}
 
 	static u16 rgb565(u32 rgba) {
 		return u16(((rgba >> 16) & 0xF800) | ((rgba >> 13) & 0x07E0) | ((rgba >> 11) & 0x001F));
@@ -100,6 +111,7 @@ private:
 	void blend(int x, int y, u32 rgba, int alpha);
 	u16* _px = nullptr;
 	int _cx0 = 0, _cy0 = 0, _cx1 = W, _cy1 = H;
+	mutable int _dx0 = 0, _dy0 = 0, _dx1 = W, _dy1 = H;
 };
 
 // The pictures of the things (baked "icon/<visual>"), kept as the bottom
@@ -286,7 +298,7 @@ private:
 	void drawCharacter(const InventoryView& v);
 	void drawStrip(const InventoryView& v);
 	void drawLock(const InventoryView& v);
-	void drawDialog(const InventoryView& v);
+	void drawDialog(const InventoryView& v, bool selectedOnly = false);
 	void drawDoc(const InventoryView& v);
 	void drawThing(int x, int y, int w, int h, i16 picture, u8 icon, u32 tint, bool dim);
 	void slotTile(int slot, const InventoryView& v, bool picker);
@@ -338,6 +350,7 @@ private:
 	u8 _filteredPage = 0xFF, _filteredSide = 0xFF;
 	u32 _drawnVersion = 0xFFFFFFFFu;
 	bool _dirty = true;
+	bool _talkScrollDirty = false;
 	float _talkScroll = 0.0f; // fix202: seconds the chosen dialogue line has been running along
 	int _talkShift = 0;       // ... and how far it has run (pixels)
 	bool _assigning = false; // the ten slots are up: the next tap (or the D-Pad and A) picks one

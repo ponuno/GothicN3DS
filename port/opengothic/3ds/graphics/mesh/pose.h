@@ -34,9 +34,24 @@ class Pose final {
     void               load(Serialize& fin, const AnimationSolver &solver);
 
     void               setFlags(Flags f);
-    BodyState          bodyState() const;
-    bool               hasState(BodyState s) const;
-    bool               hasStateFlag(BodyState f) const;
+    BodyState          bodyState() const {
+      uint32_t b = BS_NONE;
+      for(auto& i:lay)
+        b = std::max(b,uint32_t(i.bs&(BS_MAX | BS_FLAG_MASK)));
+      return BodyState(b);
+      }
+    bool               hasState(BodyState s) const {
+      for(auto& i:lay)
+        if(i.bs==s)
+          return true;
+      return false;
+      }
+    bool               hasStateFlag(BodyState f) const {
+      for(auto& i:lay)
+        if((i.bs & (BS_FLAG_MASK | BS_MOD_MASK))==f)
+          return true;
+      return false;
+      }
     void               setSkeleton(const Skeleton *sk);
     bool               startAnim(const AnimationSolver &solver, const Animation::Sequence* sq,
                                  uint8_t comb, BodyState bs,
@@ -52,7 +67,29 @@ class Pose final {
     void               processLayers(AnimationSolver &solver, uint64_t tickCount);
     bool               processEvents(uint64_t& barrier, uint64_t now, Animation::EvCount &ev) const;
 
-    Tempest::Vec3      animMoveSpeed(uint64_t tickCount, uint64_t dt) const;
+    Tempest::Vec3      animMoveSpeed(uint64_t tickCount, uint64_t dt) const {
+      if(moveMotionState==0) {
+        uint8_t st = 1;
+        for(auto& lx:lay) {
+          auto& d = *lx.seq->data;
+          d.ensureMotion();
+          if(d.hasMoveTr) { st = 2; break; }
+          }
+        moveMotionState = st;
+        }
+      if(moveMotionState==1)
+        return Tempest::Vec3();
+      for(size_t i=lay.size(); i>0; ) {
+        --i;
+        auto& lx = lay[i];
+        auto& d  = *lx.seq->data;
+        d.ensureMotion();
+        if(!d.hasMoveTr)
+          continue;
+        return lx.seq->speed(tickCount-lx.sAnim,dt);
+        }
+      return Tempest::Vec3();
+      }
     void               processSfx(Npc &npc, uint64_t tickCount);
     void               processSfx(Interactive& mob, uint64_t tickCount);
     void               processPfx(MdlVisual& visual, World& world, uint64_t tickCount);
@@ -74,6 +111,22 @@ class Pose final {
 
     auto               continueCombo(const AnimationSolver &solver, const Animation::Sequence *sq, BodyState bs, uint64_t tickCount) -> const Animation::Sequence*;
     uint16_t           comboLength() const;
+
+    bool               hasAnyAnim() const { return !lay.empty(); }
+    bool               hasMoveEvents() const { return hasEvents>0; }
+    bool               hasMoveTransitions() const { return hasTransitions>0; }
+    bool               hasMoveMotionNow() const {
+      if(moveMotionState==0) {
+        uint8_t st = 1;
+        for(auto& lx:lay) {
+          auto& d = *lx.seq->data;
+          d.ensureMotion();
+          if(d.hasMoveTr) { st = 2; break; }
+          }
+        moveMotionState = st;
+        }
+      return moveMotionState==2;
+      }
 
     float              translateY() const { return trY; }
     auto               rootNode() const -> const Tempest::Matrix4x4;
@@ -144,6 +197,7 @@ class Pose final {
     uint8_t                         hasEvents = 0;
     uint8_t                         isFlyCombined = 0;
     uint8_t                         hasTransitions = 0;
+    mutable uint8_t                 moveMotionState = 0; // 0 unknown, 1 none, 2 some
 
     float                           headRotX = 0, headRotY = 0;
 

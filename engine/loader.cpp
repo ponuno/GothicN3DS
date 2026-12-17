@@ -76,13 +76,15 @@ void StreamLoader::process(Pak& pak, const LoadJob& job, const WorldMaterial* ma
 		return;
 	}
 	// From here on the data is good; what can still fail is memory.
-	if (!out.collider.build(h, batches, verts, indices, materials, MATF_NO_COLLISION, 0) ||
-	    !out.water.build(h, batches, verts, indices, materials, MATF_WATER, MATF_WATER)) {
-		out.collider.release();
-		out.water.release();
-		free(blob);
-		out.status = LOAD_NO_MEMORY;
-		return;
+	if (!job.noCollision) {
+		if (!out.collider.build(h, batches, verts, indices, materials, MATF_NO_COLLISION, 0) ||
+		    !out.water.build(h, batches, verts, indices, materials, MATF_WATER, MATF_WATER)) {
+			out.collider.release();
+			out.water.release();
+			free(blob);
+			out.status = LOAD_NO_MEMORY;
+			return;
+		}
 	}
 	out.blob = blob;
 	out.size = e.size;

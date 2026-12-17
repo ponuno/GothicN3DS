@@ -78,6 +78,7 @@
 #ifdef G3DS_OPENGOTHIC_RUNTIME
 #include "og_runtime.h"
 #include "port_engine.h"
+#include "og_diag.h"
 #endif
 
 #include <3ds.h>
@@ -96,6 +97,7 @@ using g3::WorldStats;
 namespace gfx = g3::gfx;
 
 static const char* kPakPath = "sdmc:/3ds/gothic3ds/data.pak";
+static const char* kLegacyPakPath = "sdmc:/3ds/gothic3ds/legacy.pak";
 // Where the player was when the program was left; the next start continues there. It is the quick save too.
 static const char* kStatePath = "sdmc:/3ds/gothic3ds/state.bin";
 // The ten slots of the menu's "Сохранить игру" (engine/saves.h).
@@ -106,7 +108,7 @@ static const char* kSlopePath = "sdmc:/3ds/gothic3ds/slope.txt";
 // 32 MB and the rest to the ordinary heap: on a New 3DS with 124 MB that is 32 + 90 (HUD `sys`). The world's cache
 // of chunks lives in the linear heap, and `rej`/`ev` of a long walk in the market showed it too small, so it takes
 // 42 MB here (48 before fix95: the ordinary heap ran dry at 60 of 74 MB, `nj`), if the system gave enough to leave the ordinary heap at least 56 MB (else the library's split).
-static const u32 kLinearWanted = 16u << 20, kHeapLeast = 56u << 20;
+static const u32 kLinearWanted = 12u << 20, kHeapLeast = 56u << 20;
 extern "C" {
 // OpenGothic's world/loading/render call depth is far larger than the 32 KB
 // default homebrew stack. The stack is carved from the application heap.
@@ -123,8 +125,11 @@ void __system_allocateHeaps(void) {
 	svcGetResourceLimitCurrentValues(&currentCommit, reslimit, &type, 1);
 	svcCloseHandle(reslimit);
 	const u32 remaining = u32(maxCommit - currentCommit) & ~0xFFFu;
+	const u32 heapLimit = OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN; // 96 MiB: the kernel rejects a bigger main heap
 	if (remaining >= kLinearWanted + kHeapLeast) {
-		__ctru_linear_heap_size = kLinearWanted;
+		__ctru_heap_size = remaining - kLinearWanted;
+		if (__ctru_heap_size > heapLimit) __ctru_heap_size = heapLimit;
+		__ctru_linear_heap_size = remaining - __ctru_heap_size;
 	} else {
 		// As libctru: half and half, the ordinary heap at most 24 MB, the linear one at most 32.
 		__ctru_linear_heap_size = (remaining / 2) & ~0xFFFu;
@@ -132,8 +137,12 @@ void __system_allocateHeaps(void) {
 			__ctru_linear_heap_size = remaining - (24u << 20);
 			if (__ctru_linear_heap_size > (32u << 20)) __ctru_linear_heap_size = 32u << 20;
 		}
+		__ctru_heap_size = remaining - __ctru_linear_heap_size;
+		if (__ctru_heap_size > heapLimit) {
+			__ctru_heap_size = heapLimit;
+			__ctru_linear_heap_size = remaining - heapLimit;
+		}
 	}
-	__ctru_heap_size = remaining - __ctru_linear_heap_size;
 	if (R_FAILED(svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0x0, __ctru_heap_size, MEMOP_ALLOC, MemPerm(MEMPERM_READ | MEMPERM_WRITE)))) svcBreak(USERBREAK_PANIC);
 	if (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0x0, 0x0, __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR, MemPerm(MEMPERM_READ | MEMPERM_WRITE)))) svcBreak(USERBREAK_PANIC);
 	mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
@@ -444,12 +453,21 @@ static void showPanel(const g3::Canvas& canvas) {
 	u16* fb = reinterpret_cast<u16*>(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &width, &height));
 	const u16* src = canvas.pixels();
 	if (!fb || !src || width != g3::Canvas::H || height != g3::Canvas::W) return;
-	for (int x = 0; x < g3::Canvas::W; ++x) {
+	int x0, y0, x1, y1;
+	canvas.dirtyRect(x0, y0, x1, y1);
+	canvas.clearDirty();
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > g3::Canvas::W) x1 = g3::Canvas::W;
+	if (y1 > g3::Canvas::H) y1 = g3::Canvas::H;
+	if (x1 <= x0 || y1 <= y0) return;
+	for (int x = x0; x < x1; ++x) {
 		u16* column = fb + x * g3::Canvas::H;
-		const u16* from = src + x;
-		for (int y = g3::Canvas::H - 1; y >= 0; --y, from += g3::Canvas::W) column[y] = *from;
+		const u16* from = src + (y1 - 1) * g3::Canvas::W + x;
+		for (int y = y1 - 1; y >= y0; --y, from -= g3::Canvas::W)
+			column[g3::Canvas::H - 1 - y] = *from;
 	}
-	GSPGPU_FlushDataCache(fb, u32(g3::Canvas::W) * g3::Canvas::H * sizeof(u16));
+	GSPGPU_FlushDataCache(fb + x0 * g3::Canvas::H, u32(x1 - x0) * g3::Canvas::H * sizeof(u16));
 }
 
 static void waitForStart() {
@@ -523,6 +541,7 @@ static int runOpenGothic3ds() {
 
 	PortEngine::OpenGothicConfig cfg;
 	cfg.pakPath = kPakPath;
+	cfg.legacyPakPath = kLegacyPakPath;
 	cfg.uiPakPath = kPakPath;
 	cfg.tempParent = "sdmc:/3ds/gothic3ds";
 	cfg.settingsPath = kSettingsPath;
@@ -569,6 +588,9 @@ static int runOpenGothic3ds() {
 	uint64_t last = g3::sys::timeMs();
 	uint8_t frameId = 0;
 	uint32_t frameCount = 0;
+	uint32_t samples = 0;
+	uint64_t elapsed = 0, tickSum = 0, renderSum = 0, bottomSum = 0, worst = 0;
+	double cpuSum = 0, gpuSum = 0;
 	float panelYHeld = -1.0f;
 	while (aptMainLoop()) {
 		hidScanInput();
@@ -580,6 +602,22 @@ static int runOpenGothic3ds() {
 			break;
 		}
 
+		// Legacy-compatible quick save/load chords: R + START / R + SELECT.
+		if (!runtime.menuOpen()) {
+			if ((down & KEY_START) && (held & KEY_R)) {
+				const bool ok = runtime.quickSave();
+				ogLog3dsMain("run: quickSave %s", ok ? "ok" : "fail");
+				last = g3::sys::timeMs();
+				continue;
+			}
+			if ((down & KEY_SELECT) && (held & KEY_R)) {
+				const bool ok = runtime.quickLoad();
+				ogLog3dsMain("run: quickLoad %s", ok ? "ok" : "fail");
+				last = g3::sys::timeMs();
+				continue;
+			}
+		}
+
 		// START opens the port's own pause/settings menu. While it is open
 		// the world is frozen and the buttons navigate the menu (drawn by
 		// g3::Ui over the OpenGothic scene).
@@ -589,6 +627,7 @@ static int runOpenGothic3ds() {
 			justOpenedMenu = true;
 		}
 		if (runtime.menuOpen()) {
+			samples = 0;
 			PortEngine::OpenGothicMenuInput mi;
 			if (!justOpenedMenu) {
 				mi.up = (repeat & (KEY_DUP | KEY_CPAD_UP)) != 0;
@@ -613,6 +652,7 @@ static int runOpenGothic3ds() {
 			}
 			++frameId;
 			++frameCount;
+			last = g3::sys::timeMs();
 			continue;
 		}
 
@@ -690,28 +730,47 @@ static int runOpenGothic3ds() {
 		if (runtime.updateBottomScreen()) {
 			if (const g3::Canvas* canvas = runtime.bottomCanvas()) showPanel(*canvas);
 		}
+		++frameId;
+		// Avoid periodic SD stalls during normal play after the startup trace.
+		const uint32_t measuredFrame = frameCount++;
+		if (measuredFrame > 960) continue;
 		const uint64_t tickT3 = g3::sys::timeMs();
-		if (frameCount < 4 || (frameCount % 120) == 0) {
+		const auto fs = g3::gfx::frameStats();
+		if (samples == 0) {
+			elapsed = tickSum = renderSum = bottomSum = worst = 0;
+			cpuSum = gpuSum = 0;
+		}
+		++samples;
+		elapsed += dt;
+		if (dt > worst) worst = dt;
+		tickSum += tickT1 - tickT0;
+		renderSum += tickT2 - tickT1;
+		bottomSum += tickT3 - tickT2;
+		cpuSum += fs.cpuMs;
+		gpuSum += fs.gpuMs;
+		if (measuredFrame < 8 || measuredFrame == 120 || measuredFrame == 480 || measuredFrame == 960 || samples == 480) {
+			if (measuredFrame < 8) PortEngine::ogDiagMem("main frame");
 			const auto rs = PortEngine::renderStats();
 			const auto os = g3::gfx::ogStats();
-			const auto fs = g3::gfx::frameStats();
 			const auto mm = g3::gfx::memStats();
 			char buf[640];
 			int n = snprintf(buf, sizeof(buf),
 			                 "run: frame %u dt=%llu tick=%llu render=%llu bottom=%llu cpu=%.0f gpu=%.0f fms=%.0f cmd=%.2f lin=%u meshB=%u texB=%u "
-			                 "clusters=%llu/%llu culled=%llu tris=%llu batches=%u vsub=%u draws=%u skip=%u drop=%u",
-			                 unsigned(frameCount), (unsigned long long)dt, (unsigned long long)(tickT1 - tickT0),
+			                 "clusters=%llu/%llu culled=%llu tris=%llu batches=%u vsub=%u draws=%u skip=%u drop=%u "
+			                 "n=%u fps=%.2f worst=%llu avgTick=%.2f avgRender=%.2f avgBottom=%.2f avgCpu=%.2f avgGpu=%.2f",
+			                 unsigned(measuredFrame), (unsigned long long)dt, (unsigned long long)(tickT1 - tickT0),
 			                 (unsigned long long)(tickT2 - tickT1), (unsigned long long)(tickT3 - tickT2),
 			                 double(fs.cpuMs), double(fs.gpuMs), double(fs.frameMs), double(fs.commandBufferUse),
 			                 unsigned(linearSpaceFree()), unsigned(mm.meshBytes), unsigned(mm.textureBytes),
 			                 (unsigned long long)rs.visibleClusters, (unsigned long long)rs.visibilityClusters,
 			                 (unsigned long long)rs.farCulledInstances, (unsigned long long)rs.sceneTriangles,
 			                 unsigned(os.batches), unsigned(os.verticesSubmitted), unsigned(os.draws), unsigned(os.skipped),
-			                 unsigned(fs.drawsDropped));
+			                 unsigned(fs.drawsDropped), unsigned(samples), 1000.0 * samples / elapsed,
+			                 (unsigned long long)worst, double(tickSum)/samples, double(renderSum)/samples,
+			                 double(bottomSum)/samples, cpuSum/samples, gpuSum/samples);
 			if (n > 0) ogLog3dsMain("%s", buf);
+			samples = 0;
 		}
-		++frameId;
-		++frameCount;
 	}
 	ogLog3dsMain("run: loop ended frames=%u aptLoop=%d", unsigned(frameCount), aptMainLoop() ? 1 : 0);
 

@@ -5,6 +5,7 @@
 #include "drawcommands.h"
 #include "instancestorage.h"
 
+#include <deque>
 #include <memory>
 #include <unordered_set>
 
@@ -150,7 +151,7 @@ class VisualObjects final {
     DrawClusters               clustersMem;
     DrawCommands               drawCmd;
 
-    std::vector<Object>        objects;
+    std::deque<Object>         objects;
     std::unordered_set<size_t> objectsWind;
     std::unordered_set<size_t> objectsMorph;
     std::unordered_set<size_t> objectsFree;

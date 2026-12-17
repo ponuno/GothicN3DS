@@ -87,7 +87,12 @@ void signalDestroy(Signal* s) { free(s); }
 void signalWait(Signal* s) { LightEvent_Wait(&s->event); }
 void signalWake(Signal* s) { LightEvent_Signal(&s->event); }
 
-double timeMs() { return double(svcGetSystemTick()) / double(CPU_TICKS_PER_MSEC); }
+double timeMs() {
+	// The clock is a constant 268 MHz; a VFP double divide per call is slow
+	// both on ARM11 and under emulation. Multiply by the reciprocal instead.
+	static const double kTicksToMs = 1.0 / double(CPU_TICKS_PER_MSEC);
+	return double(svcGetSystemTick()) * kTicksToMs;
+}
 
 } // namespace sys
 } // namespace g3

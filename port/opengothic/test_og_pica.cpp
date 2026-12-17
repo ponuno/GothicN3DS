@@ -215,6 +215,34 @@ int main() {
 		CHECK(os.trianglesSubmitted == 1 && os.draws == 1 && os.batches == 1);
 		std::printf("  PICA OpenGothic draw: %u draw, %u vertices shaded, clip err %.4g, colour %.4g, uv %.4g\n",
 		            ctx.draws, ctx.vertices, ctx.worstClip, ctx.worstColor, ctx.worstUv);
+
+		// The presenter draws world geometry, rigid attachments, then CPU-skinned
+		// bodies. The last draw must not inherit the attachment's local transform.
+		WorldVertex vertices[3] = {};
+		for (int i = 0; i < 3; ++i) {
+			vertices[i].x = i16(gWorld[i][0]);
+			vertices[i].y = i16(gWorld[i][1]);
+			vertices[i].z = i16(gWorld[i][2]);
+		}
+		const u16 indices[] = {0, 1, 2};
+		auto* mesh = gfx::meshCreate(vertices, 3, indices, 3);
+		CHECK(mesh != nullptr);
+		gfx::frameBegin(fd);
+		CHECK(gfx::ogBegin(sceneWords.data()));
+		const float origin[3] = {};
+		const float bone[] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+		gfx::SkinDraw skin {bone, 1, {100, 200, 300}, 0.01f, 1.f / 1024, {1, 1, 1}};
+		gfx::ogCachedMaterial(nullptr, 0);
+		gfx::ogCachedDraw(mesh, origin, 1);
+		gfx::drawSkinned(mesh, 0, 3, skin);
+		HookCtx body;
+		mock3ds::setDrawHook(picaHook, &body);
+		gfx::ogCachedDraw(mesh, origin, 1);
+		mock3ds::setDrawHook(nullptr, nullptr);
+		CHECK(body.vertices == 3 && body.badClip == 0);
+		gfx::ogEnd();
+		gfx::frameEnd();
+		gfx::meshDestroy(mesh);
 	}
 	gfx::shutdown();
 	CHECK(mock3ds::violations() == 0);

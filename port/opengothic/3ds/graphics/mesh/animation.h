@@ -51,13 +51,22 @@ class Animation final {
       uint32_t                                    nodeCount=0;
       float                                       posMin=0.f;
       float                                       posScale=1.f;
-      bool                                        samplesLoaded=true;
+      bool                                        headerLoaded=false;
+      bool                                        headerValid=false;
+      bool                                        motionLoaded=false;
+      bool                                        hasComboWindow=false;
+      float                                       totalTimeMs=0.f;
+      void                                        ensureHeader() { if(!headerLoaded) loadHeader(); }
+      void                                        loadHeader();
+      void                                        ensureMotion() { if(!motionLoaded) ensureSamples(); }
       void                                        ensureSamples();
+      ~AnimData();
 
       std::vector<zenkit::AnimationSample>        samples;
       std::vector<uint32_t>                       nodeIndex;
       std::vector<Tempest::Vec3>                  tr;
       bool                                        hasMoveTr=false;
+      float                                       trInvCount=0.f;
 
       uint32_t                                    firstFrame=0;
       uint32_t                                    lastFrame =0;
@@ -78,6 +87,14 @@ class Animation final {
 
       void                                        setupMoveTr();
       void                                        setupEvents(float fpsRate);
+
+      private:
+        void unlinkSamples();
+        AnimData* newer = nullptr;
+        AnimData* older = nullptr;
+        static inline AnimData* newest = nullptr;
+        static inline AnimData* oldest = nullptr;
+        static inline size_t residentBytes = 0;
       };
 
     struct Sequence final {
@@ -88,13 +105,37 @@ class Animation final {
       bool                                   isMove()   const { return bool(flags & zenkit::AnimationFlags::MOVE);   }
       bool                                   isFly()    const { return bool(flags & zenkit::AnimationFlags::FLY);    }
       bool                                   isIdle()   const { return bool(flags & zenkit::AnimationFlags::IDLE);   }
-      bool                                   isFinished(uint64_t now, uint64_t sTime, uint16_t comboLen) const;
+      bool                                   isFinished(uint64_t now, uint64_t sTime, uint16_t comboLen) const {
+        data->ensureHeader();
+        const uint64_t t = now-sTime;
+        if(comboLen<data->defHitEnd.size()) {
+          if(t>data->defHitEnd[comboLen])
+            return true;
+          }
+        return float(t)>data->totalTimeMs;
+        }
       float                                  atkTotalTime(uint16_t comboLen) const;
-      bool                                   canInterrupt(uint64_t now, uint64_t sTime, uint16_t comboLen) const;
+      bool                                   canInterrupt(uint64_t now, uint64_t sTime, uint16_t comboLen) const {
+        data->ensureHeader();
+        const uint16_t cId = uint16_t(comboLen*2u);
+        if(animCls==Transition) {
+          if(size_t(cId+1)<data->defWindow.size() && data->defWindow.size()>0 && !data->defHitEnd.empty()) {
+            return !((now-sTime)<=data->defWindow[cId+0]);
+            }
+          return false;
+          }
+        if(size_t(cId+1)<data->defWindow.size() && isInComboWindow(now-sTime,comboLen)) {
+          return false;
+          }
+        return true;
+        }
       bool                                   isInComboWindow(uint64_t t, uint16_t comboLen) const;
       bool                                   isDefParWindow(uint64_t t) const;
       bool                                   isDefWindow(uint64_t t) const;
-      float                                  totalTime() const;
+      float                                  totalTime() const {
+        data->ensureHeader();
+        return data->totalTimeMs;
+        }
 
       bool                                   isAttackAnim() const;
       bool                                   isPrehit(uint64_t sTime, uint64_t now) const;

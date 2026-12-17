@@ -18,8 +18,13 @@ struct Settings;
 class World;
 class WorldView;
 class Camera;
+class DrawClusters;
 
 namespace PortEngine {
+
+#ifdef __3DS__
+void invalidateClusterDistance(const DrawClusters& clusters, uint32_t first, uint32_t count = 1);
+#endif
 
 struct PresenterStats {
 	uint32_t clustersTotal = 0;
@@ -46,6 +51,11 @@ public:
 	// the OpenGothic world/resources are destroyed.
 	void reset();
 
+	// When the Legacy g3::World path draws baked landscape/static chunks, the
+	// presenter skips OpenGothic's own terrain and draws only dynamic VOBs.
+	void setLegacyWorld(bool on);
+	void setLegacyCharacters(bool on);
+	void setLegacyVobs(bool on);
 	// Draws the current OpenGothic scene inside frameBegin()..frameEnd().
 	// `viewProject` is the Tempest column-major Vulkan-style view-projection
 	// matrix (as passed to gfx::ogBegin).

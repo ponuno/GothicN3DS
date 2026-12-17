@@ -6,6 +6,7 @@
 #include "Internal.hh"
 #include "zenkit/Error.hh"
 #include "zenkit/Stream.hh"
+#include "og_vfs_3ds.h"
 
 #ifdef _ZK_WITH_ZIPPED_VDF
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
@@ -19,11 +20,18 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <stack>
 #include <unordered_map>
+#include <vector>
+
+namespace PortEngine {
+	thread_local bool gVfsTinyPrefetch = false;
+}
 
 namespace zenkit {
+	static constexpr std::size_t kHostChunk = 32 * 1024;
 	// On the 3DS the materialized OpenGothic tree is large (several hundred
 	// megabytes of worlds, textures, meshes and animation clips) and the heap
 	// cannot hold it. Upstream ZenKit's mount_host/mount_disk read every file
@@ -35,6 +43,7 @@ namespace zenkit {
 		std::uint64_t offset = 0;
 		std::uint64_t size = 0;
 		bool toEnd = false;
+		bool pooled = false;
 	};
 
 	static std::mutex& hostRangeMutex() {
@@ -47,12 +56,67 @@ namespace zenkit {
 		return *map;
 	}
 
-	static std::byte const* registerHostRange(std::string path, std::uint64_t offset, std::uint64_t size, bool toEnd) {
+	// Opening the multi-hundred-megabyte VDF archives through the 3DS SD
+	// filesystem is expensive once per resource. Keep the handful of archive
+	// handles open and reuse them across reads; each reader still keeps its
+	// own logical position and cache.
+	struct PooledFile {
+		~PooledFile() { if (file) std::fclose(file); }
+		FILE*        file = nullptr;
+		std::vector<char> stdioBuf;
+		std::uint64_t pos = 0;
+		bool         posValid = false;
+		bool         tiny = false;
+		std::mutex   sync;
+	};
+
+	static std::mutex& hostFilePoolMutex() {
+		static std::mutex m;
+		return m;
+	}
+
+	static std::unordered_map<std::string, std::shared_ptr<PooledFile>>& hostFilePool() {
+		static auto* map = new std::unordered_map<std::string, std::shared_ptr<PooledFile>>();
+		return *map;
+	}
+
+	static std::shared_ptr<PooledFile> acquirePooledFile(const std::string& path, bool tiny = false) {
+		std::string key;
+		if (tiny) {
+			key.reserve(path.size() + 1);
+			key.push_back('\x01');
+			key += path;
+		} else {
+			key = path;
+		}
+		std::lock_guard<std::mutex> guard(hostFilePoolMutex());
+		auto& pool = hostFilePool();
+		auto it = pool.find(key);
+		if (it != pool.end()) return it->second;
+		auto pf = std::make_shared<PooledFile>();
+		pf->file = std::fopen(path.c_str(), "rb");
+		if (pf->file == nullptr) return nullptr;
+		pf->tiny = tiny;
+		if (tiny) {
+			// Header-only readers ask for a few dozen bytes; stdio's read
+			// buffer would otherwise still pull a full 32 KB chunk from SD.
+			std::setvbuf(pf->file, nullptr, _IONBF, 0);
+		} else {
+			pf->stdioBuf.resize(kHostChunk);
+			std::setvbuf(pf->file, pf->stdioBuf.data(), _IOFBF, pf->stdioBuf.size());
+		}
+		pool.emplace(std::move(key), pf);
+		return pf;
+	}
+
+	static std::byte const* registerHostRange(std::string path, std::uint64_t offset, std::uint64_t size, bool toEnd,
+	                                          bool pooled = false) {
 		auto range = std::make_unique<HostRange>();
 		range->path = std::move(path);
 		range->offset = offset;
 		range->size = size;
 		range->toEnd = toEnd;
+		range->pooled = pooled;
 		void const* token = range.get();
 		std::lock_guard<std::mutex> guard(hostRangeMutex());
 		hostRanges().emplace(token, std::move(range));
@@ -69,11 +133,29 @@ namespace zenkit {
 
 	class HostFileRead final : public Read {
 	public:
-		HostFileRead(std::string const& path, std::uint64_t offset, std::uint64_t size, bool toEnd)
+		HostFileRead(std::string const& path, std::uint64_t offset, std::uint64_t size, bool toEnd,
+		             bool pooled = false)
 		    : _m_base(offset) {
+			if (pooled) {
+				_m_pool = acquirePooledFile(path, PortEngine::gVfsTinyPrefetch);
+				if (!_m_pool || !_m_pool->file) return;
+				_m_ok = true;
+				if (toEnd) {
+					std::lock_guard<std::mutex> guard(_m_pool->sync);
+					if (std::fseek(_m_pool->file, 0, SEEK_END) == 0) {
+						const long end = std::ftell(_m_pool->file);
+						if (end >= 0 && static_cast<std::uint64_t>(end) > offset)
+							_m_length = static_cast<std::uint64_t>(end) - offset;
+					}
+					_m_pool->posValid = false;
+				} else {
+					_m_length = size;
+				}
+				return;
+			}
 			_m_file = std::fopen(path.c_str(), "rb");
 			if (_m_file == nullptr) return;
-			_m_stdio.resize(kFileBuf);
+			_m_stdio.resize(kHostChunk);
 			std::setvbuf(_m_file, _m_stdio.data(), _IOFBF, _m_stdio.size());
 			_m_ok = true;
 			if (toEnd) {
@@ -85,12 +167,6 @@ namespace zenkit {
 			} else {
 				_m_length = size;
 			}
-			if (std::fseek(_m_file, static_cast<long>(_m_base), SEEK_SET) != 0) {
-				_m_ok = false;
-				return;
-			}
-			_m_filePos = _m_base;
-			_m_filePosValid = true;
 		}
 
 		~HostFileRead() noexcept override {
@@ -108,7 +184,7 @@ namespace zenkit {
 				if (_m_position >= _m_cachePos && _m_position < _m_cachePos + _m_cacheLen) {
 					const std::size_t off = static_cast<std::size_t>(_m_position - _m_cachePos);
 					const std::size_t n = std::min(maxn - done, static_cast<std::size_t>(_m_cacheLen - off));
-					std::memcpy(out + done, _m_cache.data() + off, n);
+					std::memcpy(out + done, _m_cache.get() + off, n);
 					_m_position += n;
 					done += n;
 					continue;
@@ -120,9 +196,16 @@ namespace zenkit {
 					done += n;
 					continue;
 				}
-				const std::size_t want =
-				    static_cast<std::size_t>(std::min<std::uint64_t>(kChunk, _m_length - _m_position));
-				if (!fillCache(_m_position, want)) break;
+				const std::size_t want = static_cast<std::size_t>(
+				    std::min<std::uint64_t>(kHostChunk, _m_length - _m_position));
+				std::size_t need = want;
+				if (PortEngine::gVfsTinyPrefetch) {
+					// Explicit one-off header read (ZTEX/MAN): do not pull
+					// a full 32 KB chunk out of the VDF.
+					const std::size_t request = maxn - done;
+					need = std::min(want, std::max(request, std::size_t(64)));
+				}
+				if (!fillCache(_m_position, need)) break;
 			}
 			return done;
 		}
@@ -143,39 +226,69 @@ namespace zenkit {
 		[[nodiscard]] bool eof() const noexcept override { return _m_position >= _m_length; }
 
 	private:
-		static constexpr std::size_t kChunk = 32 * 1024;
-		static constexpr std::size_t kFileBuf = 32 * 1024;
+		static constexpr std::size_t kChunk = kHostChunk;
 
-		bool seekFile(std::uint64_t pos) noexcept {
-			if (_m_file == nullptr) return false;
-			if (_m_filePosValid && _m_filePos == pos) return true;
-			if (std::fseek(_m_file, static_cast<long>(pos), SEEK_SET) != 0) {
-				_m_filePosValid = false;
-				return false;
+		bool readAt(FILE* f, std::uint64_t& cachedPos, bool& cachedValid, std::uint64_t pos, void* dst,
+		            std::size_t n) noexcept {
+			if (f == nullptr) return false;
+			if (!cachedValid || cachedPos != pos) {
+				if (std::fseek(f, static_cast<long>(pos), SEEK_SET) != 0) {
+					cachedValid = false;
+					return false;
+				}
+				cachedPos = pos;
+				cachedValid = true;
 			}
-			_m_filePos = pos;
-			_m_filePosValid = true;
-			return true;
-		}
-
-		bool readRaw(std::uint64_t pos, void* dst, std::size_t n) noexcept {
-			if (!seekFile(_m_base + pos)) return false;
-			const std::size_t got = std::fread(dst, 1, n, _m_file);
-			if (got != 0) _m_filePos += got;
+			const std::size_t got = std::fread(dst, 1, n, f);
+			if (got != 0) cachedPos += got;
 			return got == n;
 		}
 
+		bool readRaw(std::uint64_t pos, void* dst, std::size_t n) noexcept {
+			const std::uint64_t filePos = _m_base + pos;
+			if (_m_pool) {
+				std::lock_guard<std::mutex> guard(_m_pool->sync);
+				return readAt(_m_pool->file, _m_pool->pos, _m_pool->posValid, filePos, dst, n);
+			}
+			return readAt(_m_file, _m_filePos, _m_filePosValid, filePos, dst, n);
+		}
+
 		bool fillCache(std::uint64_t pos, std::size_t want) noexcept {
-			if (_m_cache.size() < kChunk) _m_cache.resize(kChunk);
-			if (!seekFile(_m_base + pos)) return false;
-			const std::size_t got = std::fread(_m_cache.data(), 1, want, _m_file);
-			if (got != 0) _m_filePos += got;
+			if (want > kChunk) want = kChunk;
+			if (!_m_cache || _m_cacheCap < want) {
+				_m_cache.reset(new unsigned char[want]);
+				_m_cacheCap = want;
+			}
+			std::uint64_t filePos = _m_base + pos;
+			std::size_t got = 0;
+			if (_m_pool) {
+				std::lock_guard<std::mutex> guard(_m_pool->sync);
+				FILE* f = _m_pool->file;
+				if (f == nullptr) return false;
+				if (!_m_pool->posValid || _m_pool->pos != filePos) {
+					if (std::fseek(f, static_cast<long>(filePos), SEEK_SET) != 0) {
+						_m_pool->posValid = false;
+						return false;
+					}
+					_m_pool->pos = filePos;
+					_m_pool->posValid = true;
+				}
+				got = std::fread(_m_cache.get(), 1, want, f);
+				if (got != 0) _m_pool->pos += got;
+			} else {
+				if (!readAt(_m_file, _m_filePos, _m_filePosValid, filePos, _m_cache.get(), want)) {
+					_m_cacheLen = 0;
+					return false;
+					}
+				got = want;
+			}
 			_m_cachePos = pos;
 			_m_cacheLen = got;
 			return got > 0;
 		}
 
 		FILE* _m_file = nullptr;
+		std::shared_ptr<PooledFile> _m_pool;
 		bool _m_ok = false;
 		std::uint64_t _m_base = 0;
 		std::uint64_t _m_length = 0;
@@ -185,7 +298,8 @@ namespace zenkit {
 		std::uint64_t _m_filePos = 0;
 		bool _m_filePosValid = false;
 		std::vector<char> _m_stdio;
-		std::vector<unsigned char> _m_cache;
+		std::unique_ptr<unsigned char[]> _m_cache;
+		std::size_t _m_cacheCap = 0;
 	};
 
 	static constexpr std::string_view VFS_DISK_SIGNATURE_G1 = "PSVDSC_V2.00\r\n\r\n";
@@ -294,7 +408,8 @@ namespace zenkit {
 	std::unique_ptr<Read> VfsNode::open_read() const {
 		auto fd = std::get<VfsFileDescriptor>(_m_data);
 		if (HostRange const* range = findHostRange(fd.memory)) {
-			auto reader = std::make_unique<HostFileRead>(range->path, range->offset, range->size, range->toEnd);
+			auto reader = std::make_unique<HostFileRead>(range->path, range->offset, range->size, range->toEnd,
+			                                             range->pooled);
 			if (reader->ok()) return reader;
 			return Read::from(fd.memory, 0);
 		}
@@ -586,7 +701,7 @@ namespace zenkit {
 		}
 		const std::string path = host.generic_string();
 		const std::uint64_t size = static_cast<std::uint64_t>(fileSize);
-		auto r = std::make_unique<HostFileRead>(path, 0, size, false);
+		auto r = std::make_unique<HostFileRead>(path, 0, size, false, true);
 		if (!r->ok()) {
 			throw VfsBrokenDiskError {"<unreadable>"};
 		}
@@ -716,7 +831,7 @@ namespace zenkit {
 
 				    const std::size_t desc_size = zipped ? static_cast<std::size_t>(size - e_offset)
 				                                         : static_cast<std::size_t>(e_size);
-				    std::byte const* token = registerHostRange(path, e_offset, e_size, false);
+				    std::byte const* token = registerHostRange(path, e_offset, e_size, false, true);
 				    (void)parent->create(
 				        VfsNode::file(e_name, VfsFileDescriptor {token, desc_size, false, zipped, e_size}, timestamp));
 			    }
@@ -1029,3 +1144,9 @@ namespace zenkit {
 			;
 	}
 } // namespace zenkit
+
+namespace PortEngine {
+void setVfsTinyPrefetch(bool on) {
+	gVfsTinyPrefetch = on;
+}
+} // namespace PortEngine

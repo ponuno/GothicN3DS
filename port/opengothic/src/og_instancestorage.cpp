@@ -107,7 +107,16 @@ void InstanceStorage::Id::set(const void* data, size_t offset, size_t size) {
   }
 
 
+#ifdef __3DS__
+// Keep the large CPU instance buffer across WorldView lifetimes (save/load):
+// the 3DS heap is too fragmented to reliably re-grow a multi-megabyte vector.
+static std::vector<uint8_t> g3dsReusedInstanceData;
+#endif
+
 InstanceStorage::InstanceStorage() {
+#ifdef __3DS__
+  dataCpu.swap(g3dsReusedInstanceData);
+#endif
   dataCpu.reserve(131072);
   dataCpu.resize(sizeof(Matrix4x4)); // also avoid null-ssbo
   reinterpret_cast<Matrix4x4*>(dataCpu.data())->identity();
@@ -118,7 +127,14 @@ InstanceStorage::InstanceStorage() {
 #endif
   }
 
-InstanceStorage::~InstanceStorage() {}
+InstanceStorage::~InstanceStorage() {
+#ifdef __3DS__
+  PortEngine::bindCpuStorage(dataGpu,nullptr,0);
+  dataCpu.clear();
+  if(dataCpu.capacity()>g3dsReusedInstanceData.capacity())
+    g3dsReusedInstanceData.swap(dataCpu);
+#endif
+  }
 
 bool InstanceStorage::commit(Encoder<CommandBuffer>& cmd, uint8_t fId) {
 #ifdef __3DS__

@@ -72,6 +72,7 @@ OG_OBJS      :=
 
 ifeq ($(OPENGOTHIC),1)
 CXXFLAGS += -DG3DS_OPENGOTHIC_RUNTIME
+LDFLAGS  += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc_usable_size
 INCLUDES += port/opengothic/src port/opengothic/compat
 
 # OpenGothic is built from an out-of-tree copy so the port-side compatibility
@@ -81,6 +82,9 @@ OG_COMMON_REL := $(patsubst $(OG_DIR)/common/%,%,$(call rwildcard,$(OG_DIR)/comm
 OG_COMMON_REL := $(filter-out graphics/instancestorage.cpp world/world.cpp,$(OG_COMMON_REL))
 OG_CPPS += $(addprefix $(BUILD)/og_src/common/,$(OG_COMMON_REL))
 OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc $(patsubst $(TOPDIR)/%,%,$(OG_ZENKIT)/src/Vfs.cc),$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
+# Use port-side ZenKit VM/script sources for 3DS optimizations.
+OG_CCS  := $(filter-out third_party/OpenGothic/lib/ZenKit/src/DaedalusScript.cc third_party/OpenGothic/lib/ZenKit/src/DaedalusVm.cc third_party/OpenGothic/lib/ZenKit/src/Mesh.cc,$(OG_CCS))
+OG_CCS  += port/opengothic/3ds/zenkit/DaedalusScript.cc port/opengothic/3ds/zenkit/DaedalusVm.cc port/opengothic/3ds/zenkit/Mesh.cc
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(wildcard $(OG_ZENKIT)/vendor/libsquish/*.cpp))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletDynamics/,*.cpp))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletCollision/,*.cpp))
@@ -96,10 +100,12 @@ OG_CPPS += port/opengothic/src/tempest_headless.cpp \
            port/opengothic/src/baked_model.cpp \
            port/opengothic/src/og_runtime.cpp \
            port/opengothic/src/og_world.cpp \
+           port/opengothic/src/og_loadstats.cpp \
            port/opengothic/src/og_terrain.cpp \
            port/opengothic/src/og_ui.cpp \
            port/opengothic/src/og_instancestorage.cpp \
            port/opengothic/src/og_presenter.cpp \
+           port/opengothic/src/og_legacy.cpp \
            port/opengothic/src/zenkit_vfs_3ds.cpp \
            third_party/rg_etc1/rg_etc1.cpp
 
@@ -132,6 +138,7 @@ OG_CPPS += third_party/OpenGothic/lib/Tempest/Engine/math/matrix.cpp \
 OG_OBJS := $(OG_CPPS:%.cpp=$(OG_BUILD)/%.o) $(OG_CCS:%.cc=$(OG_BUILD)/%.o) $(OG_CS:%.c=$(OG_BUILD)/%.o)
 
 OG_INCLUDES := \
+	-I$(TOPDIR)/port/opengothic/3ds/zenkit/include \
 	-I$(TOPDIR)/port/opengothic/src \
 	-I$(TOPDIR)/port/opengothic/compat \
 	-I$(OG_SRC)/common \
@@ -217,10 +224,24 @@ ifeq ($(OPENGOTHIC),1)
 	@cp -p $(TOPDIR)/port/opengothic/compat/upstream/utils/string_frm.h $(OG_SRC)/common/utils/string_frm.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/pose.* $(OG_SRC)/common/graphics/mesh/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/animation.* $(OG_SRC)/common/graphics/mesh/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/animationsolver.* $(OG_SRC)/common/graphics/mesh/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/meshobjects.cpp $(OG_SRC)/common/graphics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/objvisual.* $(OG_SRC)/common/graphics/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mdlvisual.* $(OG_SRC)/common/graphics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/visualobjects.* $(OG_SRC)/common/graphics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/resources.cpp $(OG_SRC)/common/resources.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/gamesession.cpp $(OG_SRC)/common/game/gamesession.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/gamescript.cpp $(OG_SRC)/common/game/gamescript.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/movealgo.h $(OG_SRC)/common/game/movealgo.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/movealgo.cpp $(OG_SRC)/common/game/movealgo.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/serialize.cpp $(OG_SRC)/common/game/serialize.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/npc.h $(OG_SRC)/common/world/objects/npc.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/npc.cpp $(OG_SRC)/common/world/objects/npc.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/interactive.h $(OG_SRC)/common/world/objects/interactive.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/collisionworld.* $(OG_SRC)/common/physics/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/physicvbo.h $(OG_SRC)/common/physics/physicvbo.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/dynamicworld.h $(OG_SRC)/common/physics/dynamicworld.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/dynamicworld.cpp $(OG_SRC)/common/physics/dynamicworld.cpp
 	@mkdir -p $(dir $(OG_SRC)/$(OG_BVH))
 	@sed 's/^#define MAX_NUM_PARTS_IN_BITS 4$$/#define MAX_NUM_PARTS_IN_BITS 12 \/\/ 3DS: 4096 sectors, 524288 triangles per sector/' $(OG_DIR)/lib/bullet3/src/$(OG_BVH) > $(OG_SRC)/$(OG_BVH).tmp
 	@cmp -s $(OG_SRC)/$(OG_BVH).tmp $(OG_SRC)/$(OG_BVH) || cp $(OG_SRC)/$(OG_BVH).tmp $(OG_SRC)/$(OG_BVH)

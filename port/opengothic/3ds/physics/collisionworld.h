@@ -35,6 +35,9 @@ class CollisionWorld : public btDiscreteDynamicsWorld {
     void tick(uint64_t dt);
     void setBBox(const btVector3& min, const btVector3& max);
     void setItemHitCallback(std::function<void(Item& itm, zenkit::MaterialGroup mat, float impulse, float mass)> f);
+    void setRigidPostStepCallback(std::function<void(CollisionWorld&, btRigidBody&, uint64_t dt)> f) {
+      rigidPostStep = std::move(f);
+    }
 
     void updateAabbs() override;
     void touchAabbs();
@@ -82,6 +85,7 @@ class CollisionWorld : public btDiscreteDynamicsWorld {
     std::unique_ptr<btSequentialImpulseConstraintSolver> solver;
 
     std::function<void(Item& itm, zenkit::MaterialGroup mat, float impulse, float mass)>  hitItem;
+    std::function<void(CollisionWorld&, btRigidBody&, uint64_t dt)>                      rigidPostStep;
 
     std::vector<btRigidBody*>                   rigid;
     btVector3                                   gravity = btVector3(0,0,0);

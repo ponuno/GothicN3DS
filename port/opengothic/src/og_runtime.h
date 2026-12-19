@@ -31,6 +31,7 @@ class PortUi;
 struct OpenGothicConfig {
 	const char* pakPath = nullptr;     // optional G3PK data.pak (with vfs/ + baked assets)
 	const char* legacyPakPath = nullptr; // G3PK with baked Legacy G3WD/G3CH assets (defaults to pakPath)
+	const char* collisionDir = nullptr;  // directory with <world>.col compact collision caches (defaults to legacy pak dir/collision)
 	bool legacyWorld = true;           // draw the static baked world with Legacy g3::World
 	const char* uiPakPath = nullptr;   // optional G3PK data.pak for legacy UI assets (defaults to pakPath)
 	const char* vfsRoot = nullptr;     // already materialized OpenGothic root
@@ -62,6 +63,13 @@ enum OpenGothicButton : uint32_t {
 	OGButton_ActionRight = 1u << 13,
 	OGButton_LookBack    = 1u << 14,
 	OGButton_FirstPerson = 1u << 15,
+	// Legacy 3DS controller layout.
+	OGButton_Cycle       = 1u << 16, // ZL: next weapon / bow / spell
+	OGButton_Focus       = 1u << 17, // ZR: lock / unlock the target
+	OGButton_DpadUp      = 1u << 18,
+	OGButton_DpadDown    = 1u << 19,
+	OGButton_DpadLeft    = 1u << 20,
+	OGButton_DpadRight   = 1u << 21,
 };
 
 // Raw input for the Legacy 3DS UI (bottom touch screen and panel buttons).
@@ -76,9 +84,12 @@ struct OpenGothicPanelInput {
 };
 
 struct OpenGothicInput {
-	float lookX = 0.0f; // -1..1 (right positive), applied to camera/hero
-	float lookY = 0.0f; // -1..1 (down positive)
-	float moveX = 0.0f; // free-camera movement, -1..1
+	// C-Stick: -1..1, right positive, up positive. The runtime applies the
+	// "invert Y" setting and the camera speed just like the Legacy engine.
+	float lookX = 0.0f;
+	float lookY = 0.0f;
+	// Circle Pad: -1..1, right positive, up positive.
+	float moveX = 0.0f;
 	float moveY = 0.0f;
 	uint32_t buttons = 0; // held OpenGothicButton bits
 	OpenGothicPanelInput panel;

@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: MIT
 #include "zenkit/DaedalusScript.hh"
 #include "zenkit/Stream.hh"
+#ifdef __3DS__
+#include "og_range_read.h"
+#endif
 
 #include "Internal.hh"
 
 #include <algorithm>
+#include <cstring>
 #ifdef __3DS__
 namespace {
 struct InstrCacheEntry {
@@ -15,6 +19,15 @@ struct InstrCacheEntry {
 };
 constexpr std::uint32_t kInstrCacheSize = 8192;
 InstrCacheEntry gInstrCache[kInstrCacheSize];
+}
+#endif
+
+#ifdef __3DS__
+namespace {
+std::vector<std::unique_ptr<std::string[]>>* gGrownStringBlocks() {
+	static auto* blocks = new std::vector<std::unique_ptr<std::string[]>>();
+	return blocks;
+}
 }
 #endif
 
@@ -102,24 +115,43 @@ namespace zenkit {
 		this->_m_version = r->read_ubyte();
 		auto symbol_count = r->read_uint();
 
+		_m_stringBlocks.clear();
+		_m_stringCur = nullptr;
+		_m_stringLeft = 0;
+		this->_m_symbols.reserve(symbol_count + 64);
 		this->_m_symbols.resize(symbol_count);
-		this->_m_symbols_by_name.reserve(symbol_count + 1);
-		this->_m_symbols_by_address.reserve(symbol_count);
 
 		r->seek(static_cast<ssize_t>(symbol_count * sizeof(std::uint32_t)), Whence::CUR); // Sort table
 		// The sort table is a list of indexes into the symbol table sorted lexicographically by symbol name!
 
+		std::vector<std::pair<std::uint32_t, std::uint32_t>> addrMap;
+		addrMap.reserve(symbol_count / 4);
+
 		for (std::uint32_t i = 0; i < symbol_count; ++i) {
 			auto& sym = this->_m_symbols[i];
-			sym.load(r);
+			sym.load(r, this);
 
-			this->_m_symbols_by_name[sym.name()] = i;
-			sym._m_index = i;
+			sym.setIndex(i);
 
 			if (sym.type() == DaedalusDataType::PROTOTYPE || sym.type() == DaedalusDataType::INSTANCE ||
 			    (sym.type() == DaedalusDataType::FUNCTION && sym.is_const() && !sym.is_member())) {
-				this->_m_symbols_by_address[sym.address()] = i;
+				addrMap.emplace_back(sym.address(), i);
 			}
+		}
+
+		_buildNameTable();
+
+		// Compact address -> symbol index map (sorted vectors instead of
+		// unordered_map buckets). Duplicate addresses keep the last symbol,
+		// matching the previous operator[] behaviour.
+		std::stable_sort(addrMap.begin(), addrMap.end(),
+		                 [](auto const& a, auto const& b) { return a.first < b.first; });
+		_m_addrKeys.reserve(addrMap.size());
+		_m_addrVals.reserve(addrMap.size());
+		for (size_t i = 0; i < addrMap.size(); ++i) {
+			if (i + 1 < addrMap.size() && addrMap[i].first == addrMap[i + 1].first) continue;
+			_m_addrKeys.push_back(addrMap[i].first);
+			_m_addrVals.push_back(addrMap[i].second);
 		}
 
 		std::uint32_t text_size = r->read_uint();
@@ -130,6 +162,45 @@ namespace zenkit {
 #ifdef __3DS__
 		for (auto& e : gInstrCache) e.owner = nullptr;
 #endif
+	}
+
+	static inline std::uint32_t nameHash(std::string_view s) {
+		std::uint32_t h = 2166136261u;
+		for (unsigned char c : s) {
+			h ^= c;
+			h *= 16777619u;
+		}
+		return h;
+	}
+
+	void DaedalusScript::_addNameEntry(std::uint32_t index) {
+		if (_m_nameTable.empty()) return;
+		auto const& sym = _m_symbols[index];
+		auto const& name = sym.name();
+		std::uint32_t pos = nameHash(name) & _m_nameMask;
+		for (;;) {
+			std::uint32_t e = _m_nameTable[pos];
+			if (e == 0) {
+				_m_nameTable[pos] = index + 1;
+				return;
+			}
+			auto const& other = _m_symbols[e - 1].name();
+			if (other.size() == name.size() && std::memcmp(other.data(), name.data(), name.size()) == 0) {
+				_m_nameTable[pos] = index + 1;
+				return;
+			}
+			pos = (pos + 1) & _m_nameMask;
+		}
+	}
+
+	void DaedalusScript::_buildNameTable() {
+		size_t cap = 16;
+		// ~0.79 load factor: 262144 slots instead of 524288 for GOTHIC.DAT.
+		const size_t want = _m_symbols.size() + (_m_symbols.size() >> 2);
+		while (cap < want) cap <<= 1;
+		_m_nameTable.assign(cap, 0);
+		_m_nameMask = std::uint32_t(cap - 1);
+		for (std::uint32_t i = 0; i < _m_symbols.size(); ++i) _addNameEntry(i);
 	}
 
 	DaedalusInstruction DaedalusScript::instruction_at(std::uint32_t address) const {
@@ -156,21 +227,27 @@ namespace zenkit {
 	}
 
 	DaedalusSymbol const* DaedalusScript::find_symbol_by_name(std::string_view name) const {
+		if (_m_nameTable.empty()) return nullptr;
 		std::string up {name};
-		std::transform(up.begin(), up.end(), up.begin(), toupper);
-
-		if (auto it = _m_symbols_by_name.find(up); it != _m_symbols_by_name.end()) {
-			return find_symbol_by_index(it->second);
+		for (char& c : up) {
+			if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
 		}
 
-		return nullptr;
+		std::uint32_t pos = nameHash(up) & _m_nameMask;
+		for (;;) {
+			std::uint32_t e = _m_nameTable[pos];
+			if (e == 0) return nullptr;
+			auto const& nm = _m_symbols[e - 1].name();
+			if (nm.size() == up.size() && std::memcmp(nm.data(), up.data(), up.size()) == 0)
+				return find_symbol_by_index(e - 1);
+			pos = (pos + 1) & _m_nameMask;
+		}
 	}
 
 	DaedalusSymbol const* DaedalusScript::find_symbol_by_address(std::uint32_t address) const {
-		if (auto it = _m_symbols_by_address.find(address); it != _m_symbols_by_address.end()) {
-			return find_symbol_by_index(it->second);
-		}
-
+		auto it = std::lower_bound(_m_addrKeys.begin(), _m_addrKeys.end(), address);
+		if (it != _m_addrKeys.end() && *it == address)
+			return find_symbol_by_index(_m_addrVals[size_t(it - _m_addrKeys.begin())]);
 		return nullptr;
 	}
 
@@ -182,22 +259,13 @@ namespace zenkit {
 	}
 
 	DaedalusSymbol* DaedalusScript::find_symbol_by_name(std::string_view name) {
-		std::string up {name};
-		std::transform(up.begin(), up.end(), up.begin(), toupper);
-
-		if (auto it = _m_symbols_by_name.find(up); it != _m_symbols_by_name.end()) {
-			return find_symbol_by_index(it->second);
-		}
-
-		return nullptr;
+		return const_cast<DaedalusSymbol*>(
+		    static_cast<DaedalusScript const*>(this)->find_symbol_by_name(name));
 	}
 
 	DaedalusSymbol* DaedalusScript::find_symbol_by_address(std::uint32_t address) {
-		if (auto it = _m_symbols_by_address.find(address); it != _m_symbols_by_address.end()) {
-			return find_symbol_by_index(it->second);
-		}
-
-		return nullptr;
+		return const_cast<DaedalusSymbol*>(
+		    static_cast<DaedalusScript const*>(this)->find_symbol_by_address(address));
 	}
 
 	void DaedalusScript::enumerate_instances_by_class_name(std::string_view name,
@@ -268,7 +336,7 @@ namespace zenkit {
 			case DaedalusDataType::FUNCTION:
 			case DaedalusDataType::PROTOTYPE:
 			case DaedalusDataType::INSTANCE:
-				member->_m_member_offset = class_size;
+				member->setMemberOffset(class_size);
 				class_size += 4 * member->count();
 				break;
 			case DaedalusDataType::STRING: {
@@ -279,7 +347,7 @@ namespace zenkit {
 				auto offset_remain = remain == 0 ? 0 : align - remain;
 
 				class_size += offset_remain;
-				member->_m_member_offset = class_size;
+				member->setMemberOffset(class_size);
 
 				class_size += sizeof(std::string) * member->count();
 				break;
@@ -288,19 +356,47 @@ namespace zenkit {
 		}
 
 		sym->_m_registered_to = registered_to;
-		sym->_m_class_size = class_size;
+		sym->setClassSize(class_size);
 	}
+
+	std::string* DaedalusScript::allocStringValues(std::uint32_t count) {
+		if (count == 0) return nullptr;
+		constexpr std::uint32_t kBlock = 4096;
+		if (_m_stringCur != nullptr && _m_stringLeft >= count) {
+			auto* p = _m_stringCur;
+			_m_stringCur += count;
+			_m_stringLeft -= count;
+			return p;
+		}
+		const std::uint32_t sz = count > kBlock ? count : kBlock;
+		auto block = std::make_unique<std::string[]>(sz);
+		auto* p = block.get();
+		_m_stringBlocks.emplace_back(std::move(block));
+		if (sz > count) {
+			_m_stringCur = p + count;
+			_m_stringLeft = sz - count;
+		} else {
+			_m_stringCur = nullptr;
+			_m_stringLeft = 0;
+		}
+		return p;
+		}
 
 	DaedalusSymbol* DaedalusScript::add_temporary_strings_symbol() {
 		DaedalusSymbol sym {};
 		sym._m_name = "$PHOENIX_FAKE_STRINGS";
-		sym._m_generated = true;
-		sym._m_type = DaedalusDataType::STRING;
-		sym._m_count = 1;
-		sym._m_value = std::unique_ptr<std::string[]> {new std::string[sym._m_count]};
-		sym._m_index = static_cast<std::uint32_t>(_m_symbols.size());
-
-		return &_m_symbols.emplace_back(std::move(sym));
+		sym.setGenerated(true);
+		sym.setType(DaedalusDataType::STRING);
+		sym.setCount(1);
+		sym._m_value = allocStringValues(1);
+		auto index = static_cast<std::uint32_t>(_m_symbols.size());
+		sym.setIndex(index);
+		auto* ret = &_m_symbols.emplace_back(std::move(sym));
+		if (!_m_nameTable.empty() && _m_symbols.size() * 5 > _m_nameTable.size() * 4)
+			_buildNameTable();
+		else
+			_addNameEntry(index);
+		return ret;
 	}
 
 	std::uint32_t DaedalusScript::size() const noexcept {
@@ -331,84 +427,92 @@ namespace zenkit {
 	}
 
 	void DaedalusSymbol::load(Read* r) {
+		load(r, nullptr);
+		}
+
+	void DaedalusSymbol::load(Read* r, DaedalusScript* owner) {
+		this->setGenerated(false);
 		if (r->read_uint() != 0) {
 			this->_m_name = r->read_line(false);
 
 			// If the name starts with \xFF, this DaedalusSymbol was automatically generated by the compiler
 			if (this->_m_name[0] == '\xFF') {
 				this->_m_name[0] = '$';
-				this->_m_generated = true;
+				this->setGenerated(true);
 			}
 		}
 
 		auto vary = r->read_uint();
 		auto properties = r->read_uint();
 
-		this->_m_count = (properties >> 0U) & 0xFFFU;                              // 12 bits
-		this->_m_type = static_cast<DaedalusDataType>((properties >> 12U) & 0xFU); // 4 bits
-		this->_m_flags = properties >> 16U & 0x3FU;                                // 6 bits
+		this->setCount((properties >> 0U) & 0xFFFU);                                  // 12 bits
+		this->setType(static_cast<DaedalusDataType>((properties >> 12U) & 0xFU));      // 4 bits
+		this->setFlags((properties >> 16U) & 0x3FU);                                   // 6 bits
 
 		if (this->is_member()) {
-			this->_m_member_offset = vary;
+			this->setMemberOffset(vary);
 		} else if (this->type() == DaedalusDataType::CLASS) {
-			this->_m_class_size = vary;
+			this->setClassSize(vary);
 		} else if (this->type() == DaedalusDataType::FUNCTION) {
-			this->_m_return_type = static_cast<DaedalusDataType>(vary);
+			this->setRtype(static_cast<DaedalusDataType>(vary));
 		}
 
-		this->_m_file_index = r->read_uint() & 0x7FFFFU;  // 19 bits
-		this->_m_line_start = r->read_uint() & 0x7FFFFU;  // 19 bits
-		this->_m_line_count = r->read_uint() & 0x7FFFFU;  // 19 bits
-		this->_m_char_start = r->read_uint() & 0xFFFFFFU; // 24 bits
-		this->_m_char_count = r->read_uint() & 0xFFFFFFU; // 24 bits
+		// Source location metadata is not used for gameplay; discard it to keep
+		// the 206k-symbol table smaller on the console.
+		(void) r->read_uint();
+		(void) r->read_uint();
+		(void) r->read_uint();
+		(void) r->read_uint();
+		(void) r->read_uint();
 
 		if (!this->is_member()) {
-			switch (this->_m_type) {
+			const std::uint32_t cnt = this->count();
+			switch (this->type()) {
 			case DaedalusDataType::FLOAT: {
-				std::unique_ptr<float[]> value {new float[this->_m_count]};
-				r->read(value.get(), this->_m_count * sizeof(float));
+				std::unique_ptr<float[]> value {new float[cnt]};
+				r->read(value.get(), cnt * sizeof(float));
 				this->_m_value = std::move(value);
 				break;
 			}
 			case DaedalusDataType::INT: {
-				std::unique_ptr<std::int32_t[]> value {new std::int32_t[this->_m_count]};
-				r->read(value.get(), this->_m_count * sizeof(std::uint32_t));
+				std::unique_ptr<std::int32_t[]> value {new std::int32_t[cnt]};
+				r->read(value.get(), cnt * sizeof(std::uint32_t));
 				this->_m_value = std::move(value);
 				break;
 			}
 			case DaedalusDataType::STRING: {
-				std::unique_ptr<std::string[]> value {new std::string[this->_m_count]};
-				for (std::uint32_t i = 0; i < this->_m_count; ++i) {
+				std::string* value = owner != nullptr ? owner->allocStringValues(cnt) : new std::string[cnt];
+				for (std::uint32_t i = 0; i < cnt; ++i) {
 					value[i] = r->read_line(false);
 					zk_internal_escape(value[i]);
 				}
-				this->_m_value = std::move(value);
+				this->_m_value = value;
 				break;
 			}
 			case DaedalusDataType::CLASS:
-				this->_m_class_offset = r->read_int();
+				(void)r->read_int(); // class_offset is unused by OpenGothic
 				break;
 			case DaedalusDataType::INSTANCE:
 				this->_m_value = std::shared_ptr<DaedalusInstance> {nullptr};
-				this->_m_address = r->read_int();
+				this->setAddress(static_cast<std::uint32_t>(r->read_int()));
 				break;
 			case DaedalusDataType::FUNCTION:
-				if (!this->is_const()) {
-					this->_m_value = std::unique_ptr<std::int32_t[]>(new int32_t[1]);
-				}
-				this->_m_address = r->read_int();
+				// Mutable function variables are allocated lazily on first write;
+				// most of them stay null and never need a heap block.
+				this->setAddress(static_cast<std::uint32_t>(r->read_int()));
 				break;
 			case DaedalusDataType::PROTOTYPE:
-				this->_m_address = r->read_int();
+				this->setAddress(static_cast<std::uint32_t>(r->read_int()));
 				break;
 			default:
 				break;
 			}
 		}
 
-		this->_m_parent = r->read_int();
+		const std::uint32_t parentValue = static_cast<std::uint32_t>(r->read_int());
+		this->setParent(parentValue);
 		if (this->type() == DaedalusDataType::STRING && !this->is_member() && this->is_const() &&
-		    std::isspace(this->_m_parent & 0xFF)) {
+		    std::isspace(parentValue & 0xFF)) {
 
 			// Possible string newline issues here.
 			auto savepoint = r->tell();
@@ -420,7 +524,7 @@ namespace zenkit {
 
 				if (auto parent_index = r->read_int(); parent_index == -1) {
 					// This parent index is valid.
-					this->_m_parent = parent_index;
+					this->setParent(static_cast<std::uint32_t>(parent_index));
 					break;
 				}
 			}
@@ -428,7 +532,7 @@ namespace zenkit {
 			if (byte == 0) {
 				// We didn't find any match.
 				r->seek(static_cast<ssize_t>(savepoint), Whence::BEG);
-				this->_m_parent = r->read_int();
+				this->setParent(static_cast<std::uint32_t>(r->read_int()));
 				ZKLOGW("DaedalusSymbol", "Heuristic: No valid endpoint found. Aborting search. Issues might arise.");
 			}
 		}
@@ -462,7 +566,7 @@ namespace zenkit {
 			return *reinterpret_cast<const std::string*>(data_ptr + offset_as_member() + index * sizeof(std::string));
 		}
 
-		return std::get<std::unique_ptr<std::string[]>>(_m_value)[index];
+		return std::get<std::string*>(_m_value)[index];
 	}
 	float DaedalusSymbol::get_float(std::uint16_t index, DaedalusInstance const* context) const {
 		if (type() != DaedalusDataType::FLOAT) {
@@ -522,7 +626,8 @@ namespace zenkit {
 			return *reinterpret_cast<const std::int32_t*>(data_ptr + offset_as_member() + index * sizeof(std::int32_t));
 		}
 
-		return std::get<std::unique_ptr<std::int32_t[]>>(_m_value)[index];
+		auto& ints = std::get<std::unique_ptr<std::int32_t[]>>(_m_value);
+		return ints ? ints[index] : 0;
 	}
 	void DaedalusSymbol::set_string(std::string_view value, std::uint16_t index, DaedalusInstance* context) {
 		if (type() != DaedalusDataType::STRING) {
@@ -552,7 +657,7 @@ namespace zenkit {
 			    : reinterpret_cast<std::uint8_t*>(context);
 			*reinterpret_cast<std::string*>(data_ptr + offset_as_member() + index * sizeof(std::string)) = value;
 		} else {
-			std::get<std::unique_ptr<std::string[]>>(_m_value)[index] = value;
+			std::get<std::string*>(_m_value)[index] = value;
 		}
 	}
 	void DaedalusSymbol::set_float(float value, std::uint16_t index, DaedalusInstance* context) {
@@ -614,7 +719,9 @@ namespace zenkit {
 			    : reinterpret_cast<std::uint8_t*>(context);
 			*reinterpret_cast<std::int32_t*>(data_ptr + offset_as_member() + index * sizeof(std::int32_t)) = value;
 		} else {
-			std::get<std::unique_ptr<std::int32_t[]>>(_m_value)[index] = value;
+			auto& ints = std::get<std::unique_ptr<std::int32_t[]>>(_m_value);
+			if (!ints) ints.reset(new std::int32_t[count()]());
+			ints[index] = value;
 		}
 	}
 	std::shared_ptr<DaedalusInstance> const& DaedalusSymbol::get_instance() {
@@ -635,49 +742,55 @@ namespace zenkit {
 
 	void DaedalusSymbol::grow(uint32_t n) {
 		auto& value = this->_m_value;
+		const std::uint32_t oldCount = this->count();
+		const std::uint32_t newCount = oldCount + n;
 
-		if (std::holds_alternative<std::unique_ptr<std::string[]>>(value)) {
-			auto new_value = std::make_unique<std::string[]>(this->_m_count + n);
-			auto& old_value = std::get<std::unique_ptr<std::string[]>>(value);
+		if (std::holds_alternative<std::string*>(value)) {
+			auto new_value = std::make_unique<std::string[]>(newCount);
+			auto* old_value = std::get<std::string*>(value);
 
 			// Move strings from the current value into the new, larger array.
-			for (uint32_t i = 0; i < this->_m_count; ++i) {
+			for (uint32_t i = 0; i < oldCount; ++i) {
 				new_value[i] = std::move(old_value[i]);
 			}
-
-			this->_m_value = std::move(new_value);
+			this->_m_value = new_value.get();
+			gGrownStringBlocks()->emplace_back(std::move(new_value));
 		} else if (std::holds_alternative<std::unique_ptr<std::int32_t[]>>(value)) {
-			auto new_value = std::make_unique<std::int32_t[]>(this->_m_count + n);
+			auto new_value = std::make_unique<std::int32_t[]>(newCount);
 			auto& old_value = std::get<std::unique_ptr<std::int32_t[]>>(value);
 
-			std::copy_n(&old_value[0], this->_m_count, &new_value[0]);
+			if (old_value) std::copy_n(&old_value[0], oldCount, &new_value[0]);
 			this->_m_value = std::move(new_value);
 		} else if (std::holds_alternative<std::unique_ptr<float[]>>(value)) {
-			auto new_value = std::make_unique<float[]>(this->_m_count + n);
+			auto new_value = std::make_unique<float[]>(newCount);
 			auto& old_value = std::get<std::unique_ptr<float[]>>(value);
 
-			std::copy_n(&old_value[0], this->_m_count, &new_value[0]);
+			std::copy_n(&old_value[0], oldCount, &new_value[0]);
 			this->_m_value = std::move(new_value);
 		} else {
 			// Cannot grow other symbol types.
 			throw DaedalusIllegalTypeAccess(this, this->type());
 		}
 
-		this->_m_count = this->_m_count + n;
+		this->setCount(newCount);
 	}
 
 	void DaedalusSymbol::set_access_trap_enable(bool enable) noexcept {
+		auto f = flagsBits();
 		if (enable)
-			_m_flags |= DaedalusSymbolFlag::TRAP_ACCESS;
+			f |= DaedalusSymbolFlag::TRAP_ACCESS;
 		else
-			_m_flags &= ~DaedalusSymbolFlag::TRAP_ACCESS;
+			f &= ~DaedalusSymbolFlag::TRAP_ACCESS;
+		setFlags(f);
 	}
 
 	void zenkit::DaedalusSymbol::set_local_variables_enable(bool enable) noexcept {
+		auto f = flagsBits();
 		if (enable)
-			_m_flags |= DaedalusSymbolFlag::FUNC_LOCALS;
+			f |= DaedalusSymbolFlag::FUNC_LOCALS;
 		else
-			_m_flags &= ~DaedalusSymbolFlag::FUNC_LOCALS;
+			f &= ~DaedalusSymbolFlag::FUNC_LOCALS;
+		setFlags(f);
 	}
 
 	DaedalusOpaqueInstance::DaedalusOpaqueInstance(DaedalusSymbol const& sym,

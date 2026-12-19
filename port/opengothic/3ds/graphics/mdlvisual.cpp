@@ -8,6 +8,7 @@
 #include "world/world.h"
 #include "objvisual.h"
 #include "gothic.h"
+#include "og_legacy.h"
 
 using namespace Tempest;
 
@@ -139,7 +140,8 @@ void MdlVisual::implSetBody(Npc* npc, WorldView& world, MeshObjects::Mesh&& body
   view.setFatness(npc==nullptr ? 0 : npc->fatness());
   view.setSkeleton(skeleton);
   view.setPose(pos,*skInst);
-  hnpcVisual.view.setMesh(&view);
+  if(hnpcVisual)
+    hnpcVisual->view.setMesh(&view);
   }
 
 void MdlVisual::setSlotAttachment(MeshObjects::Mesh&& itm, std::string_view bone) {
@@ -181,20 +183,25 @@ void MdlVisual::setAmmoItem(MeshObjects::Mesh&& a, std::string_view bone) {
   }
 
 void MdlVisual::setMagicWeapon(Effect&& spell, World& owner) {
-  auto n = std::move(pfx.view);
+  Effect n;
+  if(pfx)
+    n = std::move(pfx->view);
   n.setLooped(false);
   n.setActive(false);
   startEffect(owner,std::move(n),0,true);
 
-  pfx.view = std::move(spell);
-  pfx.view.setLooped(true);
-  pfx.view.setPhysicsDisable();
+  if(!pfx)
+    pfx = std::make_unique<PfxSlot>();
+  pfx->view = std::move(spell);
+  pfx->view.setLooped(true);
+  pfx->view.setPhysicsDisable();
   if(skeleton!=nullptr)
-    pfx.view.bindAttaches(*skInst,*skeleton);
+    pfx->view.bindAttaches(*skInst,*skeleton);
   }
 
 void MdlVisual::setMagicWeaponKey(World& owner, SpellFxKey key, int32_t keyLvl) {
-  pfx.view.setKey(owner,key,keyLvl);
+  if(pfx)
+    pfx->view.setKey(owner,key,keyLvl);
   }
 
 void MdlVisual::setSlotItem(MeshObjects::Mesh &&itm, std::string_view bone) {
@@ -379,15 +386,18 @@ void MdlVisual::implSetNpcEffect(World& owner, Npc& npc, std::string_view s, zen
     hnpcVisualName = s;
     auto vfx = Gothic::inst().loadVisualFx(s);
     if(vfx==nullptr) {
-      hnpcVisual.view = Effect();
+      if(hnpcVisual)
+        hnpcVisual->view = Effect();
       return;
       }
-    hnpcVisual.view = Effect(*vfx,owner,npc,SpellFxKey::Count);
+    if(!hnpcVisual)
+      hnpcVisual = std::make_unique<PfxSlot>();
+    hnpcVisual->view = Effect(*vfx,owner,npc,SpellFxKey::Count);
     if(skeleton!=nullptr)
-      hnpcVisual.view.bindAttaches(*skInst,*skeleton);
-    hnpcVisual.view.setActive(true);
-    hnpcVisual.view.setLooped(true);
-    hnpcVisual.view.setMesh(&view);
+      hnpcVisual->view.bindAttaches(*skInst,*skeleton);
+    hnpcVisual->view.setActive(true);
+    hnpcVisual->view.setLooped(true);
+    hnpcVisual->view.setMesh(&view);
     }
 
   const bool nextGhost = (flags & zenkit::NpcFlag::GHOST);
@@ -468,7 +478,8 @@ void MdlVisual::updateWeaponSkeleton(const Item* weapon, const Item* range) {
 
   bind(shield, st==WeaponState::W1H ? "ZS_LEFTARM" : "ZS_SHIELD");
 
-  pfx.view.setActive(st==WeaponState::Mage);
+  if(pfx)
+    pfx->view.setActive(st==WeaponState::Mage);
   syncAttaches();
   }
 
@@ -522,11 +533,22 @@ bool MdlVisual::updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint
 
   solver.update(tickCount);
   pose.setObjectMatrix(pos,false);
+#ifdef __3DS__
+  if(mobsi!=nullptr && PortEngine::legacyWorldEnabled()) {
+    // Legacy draws interactive objects from its own pak; per-bone sampling
+    // is only needed when an interaction asks for an attachment bone.
+    return false;
+    }
+#endif
   const bool changed = pose.update(tickCount, force);
 
   if(changed)
     view.setPose(pos,pose);
   return changed;
+  }
+
+void MdlVisual::releasePoseSamples() {
+  skInst->releaseSamples();
   }
 
 void MdlVisual::processLayers(World& world) {
@@ -859,8 +881,10 @@ void MdlVisual::rebindAttaches(const Skeleton& to) {
     rebindAttaches(i,to);
   for(auto& i:effects)
     i.view.bindAttaches(*skInst,to);
-  pfx.view.bindAttaches(*skInst,to);
-  hnpcVisual.view.bindAttaches(*skInst,to);
+  if(pfx)
+    pfx->view.bindAttaches(*skInst,to);
+  if(hnpcVisual)
+    hnpcVisual->view.bindAttaches(*skInst,to);
   }
 
 template<class View>
@@ -882,8 +906,10 @@ void MdlVisual::syncAttaches() {
     i.view.setObjMatrix(pos);
     // i.view.setTarget(targetPos);
     }
-  pfx.view.setObjMatrix(pos);
-  hnpcVisual.view.setObjMatrix(pos);
+  if(pfx)
+    pfx->view.setObjMatrix(pos);
+  if(hnpcVisual)
+    hnpcVisual->view.setObjMatrix(pos);
   if(torch.view!=nullptr) {
     auto& pose = *skInst;
     auto  p    = pos;

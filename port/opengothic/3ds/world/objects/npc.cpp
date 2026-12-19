@@ -18,6 +18,14 @@
 #include "camera.h"
 #include "gothic.h"
 #include "resources.h"
+#include "og_legacy.h"
+#ifdef __3DS__
+#include "og_diag.h"
+#include "sys.h"
+#ifdef G3DS_OG_PROFILE
+extern "C" uint64_t gOgProf[56] = {};
+#endif
+#endif
 
 using namespace Tempest;
 
@@ -181,6 +189,19 @@ struct Npc::TransformBack {
 
 Npc::Npc(World &owner, size_t instance, std::string_view waypoint, NpcProcessPolicy aiPolicy)
   :owner(owner),aiPolicy(aiPolicy),mvAlgo(*this) {
+#ifdef __3DS__
+  {
+    static bool loggedSizes = false;
+    if(!loggedSizes) {
+      loggedSizes = true;
+      PortEngine::ogDiag("sizes npc=%u mdl=%u pose=%u aiq=%u inv=%u inpc=%u item=%u routine=%u waypath=%u mesh=%u effect=%u solver=%u",
+                         unsigned(sizeof(Npc)), unsigned(sizeof(MdlVisual)), unsigned(sizeof(Pose)),
+                         unsigned(sizeof(AiQueue)), unsigned(sizeof(Inventory)), unsigned(sizeof(zenkit::INpc)),
+                         unsigned(sizeof(Item)), unsigned(sizeof(Routine)), unsigned(sizeof(WayPath)),
+                         unsigned(sizeof(MeshObjects::Mesh)), unsigned(sizeof(Effect)), unsigned(sizeof(AnimationSolver)));
+    }
+  }
+#endif
   outputPipe     = owner.script().openAiOuput();
 
   hnpc           = std::make_shared<zenkit::INpc>();
@@ -930,9 +951,18 @@ void Npc::setVisualBody(int32_t headTexNr, int32_t teethTexNr, int32_t bodyTexNr
   vColor  = bodyTexNr;
   bdColor = bodyTexColor;
 
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled()) {
+    // The Legacy renderer draws characters from legacy models; the OpenGothic
+    // body/head meshes and textures are unused.
+    visual.setVisualBody(*this,MeshObjects::Mesh(),MeshObjects::Mesh(),bdColor);
+  } else
+#endif
+  {
   auto  vhead = head.empty() ? MeshObjects::Mesh() : owner.addView(FileExt::addExt(head,".MMB"),vHead,vTeeth,bdColor);
   auto  vbody = body.empty() ? MeshObjects::Mesh() : owner.addView(FileExt::addExt(body,".ASC"),vColor,0,bdColor);
   visual.setVisualBody(*this,std::move(vhead),std::move(vbody),bdColor);
+  }
   // With no armor equipped, setVisualBody already installed the base body;
   // updateArmor() would load the same .ASC a second time and replace it.
   if(invent.currentArmor()!=nullptr)
@@ -942,6 +972,10 @@ void Npc::setVisualBody(int32_t headTexNr, int32_t teethTexNr, int32_t bodyTexNr
   }
 
 void Npc::updateArmor() {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return;
+#endif
   auto  ar = invent.currentArmor();
   auto& w  = owner;
 
@@ -1507,15 +1541,28 @@ bool Npc::implGoTo(uint64_t dt, float destDist) {
     // nop
     }
   else {
-    bool close = go2.isClose(*this, destDist);
+    bool close = false;
+#ifdef __3DS__
+    { OgProf _p(10); close = go2.isClose(*this, destDist); }
+#else
+    close = go2.isClose(*this, destDist);
+#endif
     if(close) {
       bool finished = true;
       if(go2.flag==GT_Way) {
         go2.wp = go2.wp->hasLadderConn(wayPath.first()) ? wayPath.first() : wayPath.pop();
         if(go2.wp!=nullptr) {
           attachToPoint(go2.wp);
+#ifdef __3DS__
+          bool ladder = false;
+          { OgProf _p(11); ladder = setGoToLadder(); }
+#else
           bool ladder = setGoToLadder();
+#endif
           if(ladder) {
+#ifdef __3DS__
+            OgProf _p(13);
+#endif
             mvAlgo.tick(dt);
             return true;
             }
@@ -1523,22 +1570,39 @@ bool Npc::implGoTo(uint64_t dt, float destDist) {
           }
         }
       if(finished) {
+#ifdef __3DS__
+        OgProf _p(14);
+#endif
         if(go2.flag==Npc::GT_NextFp && implTurnTo(go2.wp,AnimationSolver::TurnType::Std,dt))
           return true;
         clearGoTo();
         }
       }
     else {
+#ifdef __3DS__
+      bool ladder = false;
+      { OgProf _p(11); ladder = setGoToLadder(); }
+#else
       bool ladder = setGoToLadder();
+#endif
       if(ladder) {
+#ifdef __3DS__
+        OgProf _p(13);
+#endif
         mvAlgo.tick(dt);
         return true;
         }
       bool bounce = mvAlgo.checkLastBounce();
       if(bounce) {
+#ifdef __3DS__
+        OgProf _p(14);
+#endif
         auto dpos = go2.target() - position();
         bool turned = implTurnTo(dpos.x,dpos.z,AnimationSolver::TurnType::Std,dt);
         if(turned) {
+#ifdef __3DS__
+          OgProf _p(13);
+#endif
           mvAlgo.tick(dt);
           return true;
           }
@@ -1547,8 +1611,13 @@ bool Npc::implGoTo(uint64_t dt, float destDist) {
     }
 
   if(!go2.empty()) {
+#ifdef __3DS__
+    { OgProf _p(12); setAnim(AnimationSolver::Move); }
+    { OgProf _p(13); mvAlgo.tick(dt); }
+#else
     setAnim(AnimationSolver::Move);
     mvAlgo.tick(dt);
+#endif
     return true;
     }
   return false;
@@ -1882,11 +1951,22 @@ bool Npc::implAttack(uint64_t dt) {
 bool Npc::implAiTick(uint64_t dt) {
   // Note AI-action queue takes priority, test case: Vatras pray at night
   if(aiQueue.size()==0) {
+#ifdef __3DS__
+    { OgProf _p(8); tickRoutine(); }
+#else
     tickRoutine();
-    if(aiQueue.size()>0)
+#endif
+    if(aiQueue.size()>0) {
+#ifdef __3DS__
+      OgProf _p(9);
+#endif
       nextAiAction(aiQueue,dt);
+      }
     return false;
     }
+#ifdef __3DS__
+  OgProf _p(9);
+#endif
   nextAiAction(aiQueue,dt);
   return true;
   }
@@ -2337,7 +2417,63 @@ void Npc::tick(uint64_t dt) {
   assert(go2.flag!=GoToHint::GT_Enemy && go2.flag!=GoToHint::GT_EnemyG);
 
   const uint64_t tickNow = owner.tickCount();
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+  struct NpcProf final {
+    uint64_t tick;
+    uint64_t t0;
+    ~NpcProf() {
+      static uint64_t accMs = 0;
+      static uint32_t accCnt = 0;
+      static uint64_t accTick = ~uint64_t(0);
+      const uint64_t dtMs = uint64_t(g3::sys::timeMs()) - t0;
+      if(accTick != tick) {
+        if(accTick != ~uint64_t(0)) {
+          PortEngine::ogDiag("runtime.npctick tick=%llu n=%u ms=%llu",
+                             (unsigned long long)accTick, unsigned(accCnt), (unsigned long long)accMs);
+          PortEngine::ogDiag("runtime.profA tick=%llu p0=%llu p1=%llu p2=%llu p3=%llu p4=%llu p5=%llu p6=%llu p7=%llu p8=%llu p9=%llu p10=%llu p11=%llu",
+                             (unsigned long long)accTick,
+                             (unsigned long long)gOgProf[0], (unsigned long long)gOgProf[1], (unsigned long long)gOgProf[2],
+                             (unsigned long long)gOgProf[3], (unsigned long long)gOgProf[4], (unsigned long long)gOgProf[5],
+                             (unsigned long long)gOgProf[6], (unsigned long long)gOgProf[7], (unsigned long long)gOgProf[8],
+                             (unsigned long long)gOgProf[9], (unsigned long long)gOgProf[10], (unsigned long long)gOgProf[11]);
+          PortEngine::ogDiag("runtime.profB tick=%llu p12=%llu p13=%llu p14=%llu p15=%llu p16=%llu p17=%llu p18=%llu p19=%llu p20=%llu p21=%llu p22=%llu p23=%llu",
+                             (unsigned long long)accTick,
+                             (unsigned long long)gOgProf[12], (unsigned long long)gOgProf[13], (unsigned long long)gOgProf[14],
+                             (unsigned long long)gOgProf[15], (unsigned long long)gOgProf[16], (unsigned long long)gOgProf[17],
+                             (unsigned long long)gOgProf[18], (unsigned long long)gOgProf[19], (unsigned long long)gOgProf[20],
+                             (unsigned long long)gOgProf[21], (unsigned long long)gOgProf[22], (unsigned long long)gOgProf[23]);
+          PortEngine::ogDiag("runtime.profC tick=%llu p24=%llu p25=%llu p26=%llu p27=%llu p28=%llu p29=%llu p30=%llu p31=%llu p32=%llu p33=%llu p34=%llu p35=%llu p36=%llu p37=%llu p38=%llu p39=%llu",
+                             (unsigned long long)accTick,
+                             (unsigned long long)gOgProf[24], (unsigned long long)gOgProf[25], (unsigned long long)gOgProf[26],
+                             (unsigned long long)gOgProf[27], (unsigned long long)gOgProf[28], (unsigned long long)gOgProf[29],
+                             (unsigned long long)gOgProf[30], (unsigned long long)gOgProf[31], (unsigned long long)gOgProf[32],
+                             (unsigned long long)gOgProf[33], (unsigned long long)gOgProf[34], (unsigned long long)gOgProf[35],
+                             (unsigned long long)gOgProf[36], (unsigned long long)gOgProf[37], (unsigned long long)gOgProf[38],
+                             (unsigned long long)gOgProf[39]);
+          PortEngine::ogDiag("runtime.profD tick=%llu p40=%llu p41=%llu p42=%llu p43=%llu p44=%llu p45=%llu p46=%llu p47=%llu p48=%llu p49=%llu p50=%llu p51=%llu p52=%llu p53=%llu p54=%llu p55=%llu",
+                             (unsigned long long)accTick,
+                             (unsigned long long)gOgProf[40], (unsigned long long)gOgProf[41], (unsigned long long)gOgProf[42],
+                             (unsigned long long)gOgProf[43], (unsigned long long)gOgProf[44], (unsigned long long)gOgProf[45],
+                             (unsigned long long)gOgProf[46], (unsigned long long)gOgProf[47], (unsigned long long)gOgProf[48],
+                             (unsigned long long)gOgProf[49], (unsigned long long)gOgProf[50], (unsigned long long)gOgProf[51],
+                             (unsigned long long)gOgProf[52], (unsigned long long)gOgProf[53], (unsigned long long)gOgProf[54],
+                             (unsigned long long)gOgProf[55]);
+          for(auto& v : gOgProf) v = 0;
+        }
+        accTick = tick;
+        accMs   = 0;
+        accCnt  = 0;
+      }
+      accMs += dtMs;
+      ++accCnt;
+    }
+  } npcProf {tickNow, uint64_t(g3::sys::timeMs())};
+#endif
   const bool dead = isDead();
+  {
+#ifdef __3DS__
+    OgProf _p(0);
+#endif
   if(!dead && tickNow >= dt) {
     static uint64_t regenTick = ~uint64_t(0);
     static int32_t  regenTime0 = 0;
@@ -2355,11 +2491,23 @@ void Npc::tick(uint64_t dt) {
   if(hnpc->attribute[ATR_HITPOINTS]>1)
     physic.setEnable(true); else
     checkHealth(false,HS_NoSound);
+  }
 
+#ifdef __3DS__
+  {
+    OgProf _p(1);
+    tickAnimationTags(tickNow);
+  }
+#else
   tickAnimationTags(tickNow);
+#endif
 
-  if(!visual.pose().hasAnyAnim())
+  if(!visual.pose().hasAnyAnim()) {
+#ifdef __3DS__
+    OgProf _p(2);
+#endif
     setAnim(AnimationSolver::Idle);
+    }
 
   if(isDive()) {
     uint32_t gl = guild();
@@ -2394,13 +2542,24 @@ void Npc::tick(uint64_t dt) {
 
   if(!isDown()) {
     if(currentLookAtNpc!=nullptr || currentLookAt!=nullptr) {
+#ifdef __3DS__
+      OgProf _p(3);
+#endif
       implLookAtNpc(dt);
       implLookAtWp(dt);
       }
-    if(currentTarget!=nullptr && implAttack(dt))
-      return;
+    if(currentTarget!=nullptr) {
+#ifdef __3DS__
+      OgProf _p(4);
+#endif
+      if(implAttack(dt))
+        return;
+      }
 
     if(go2.flag!=GT_No) {
+#ifdef __3DS__
+      OgProf _p(5);
+#endif
       if(implGoTo(dt)) {
         if(go2.flag==GT_Flee)
           implAiTick(dt);
@@ -2409,8 +2568,19 @@ void Npc::tick(uint64_t dt) {
       }
     }
 
+#ifdef __3DS__
+  {
+    OgProf _p(6);
+    mvAlgo.tick(dt);
+  }
+  {
+    OgProf _p(7);
+    implAiTick(dt);
+  }
+#else
   mvAlgo.tick(dt);
   implAiTick(dt);
+#endif
   }
 
 bool Npc::prepareTurn() {
@@ -2446,6 +2616,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
       }
     case AI_TurnAway: {
+#ifdef __3DS__
+      OgProf _g(26);
+#endif
       if(!prepareTurn()) {
         queue.pushFront(std::move(act));
         break;
@@ -2457,6 +2630,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
       }
     case AI_TurnToNpc: {
+#ifdef __3DS__
+      OgProf _g(26);
+#endif
       if(!prepareTurn()) {
         queue.pushFront(std::move(act));
         break;
@@ -2472,6 +2648,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
       }
     case AI_WhirlToNpc: {
+#ifdef __3DS__
+      OgProf _g(26);
+#endif
       if(!prepareTurn()) {
         queue.pushFront(std::move(act));
         break;
@@ -2482,7 +2661,10 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         }
       break;
       }
-    case AI_GoToNpc:
+    case AI_GoToNpc: {
+#ifdef __3DS__
+      OgProf _g(23);
+#endif
       if(!setInteraction(nullptr)) {
         queue.pushFront(std::move(act));
         break;
@@ -2491,7 +2673,11 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       go2.set(act.target);
       wayPath.clear();
       break;
+      }
     case AI_GoToNextFp: {
+#ifdef __3DS__
+      OgProf _g(22);
+#endif
       if(!setInteraction(nullptr)) {
         queue.pushFront(std::move(act));
         break;
@@ -2505,12 +2691,21 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
       }
     case AI_GoToPoint: {
+#ifdef __3DS__
+      OgProf _g(21);
+#endif
       if(isInAir() || !setInteraction(nullptr)) {
         queue.pushFront(std::move(act));
         break;
         }
       if(wayPath.last()!=act.point) {
+#ifdef __3DS__
+        { OgProf _g(34);
         wayPath     = owner.wayTo(*this,*act.point);
+        }
+#else
+        wayPath     = owner.wayTo(*this,*act.point);
+#endif
         auto wpoint = wayPath.pop();
 
         if(wpoint!=nullptr) {
@@ -2528,7 +2723,10 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       currentLookAt=nullptr;
       visual.setHeadRotation(0,0);
       break;
-    case AI_RemoveWeapon:
+    case AI_RemoveWeapon: {
+#ifdef __3DS__
+      OgProf _g(27);
+#endif
       if(!isDead()) {
         if(closeWeapon(false)) {
           stopWalkAnimation();
@@ -2539,7 +2737,11 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
           }
         }
       break;
-    case AI_StartState:
+      }
+    case AI_StartState: {
+#ifdef __3DS__
+      OgProf _g(25);
+#endif
       // NOTE: a new state can be started within a daily routine, such as TA_Sleep, with: ZS_GotoBed -> ZS_Sleep.
       // In such cases it's important to preserve aiState.eTime.
       if(startState(act.func,act.s0,aiState.eTime,act.i0==0)) {
@@ -2547,7 +2749,11 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         setVictim(act.victim);
         }
       break;
+      }
     case AI_PlayAnim:{
+#ifdef __3DS__
+      OgProf _g(28);
+#endif
       owner.script().eventPlayAni(*this, act.s0);
       if(auto sq = playAnimByName(act.s0,BS_NONE)) {
         implAniWait(uint64_t(sq->totalTime()));
@@ -2559,6 +2765,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
       }
     case AI_PlayAnimBs:{
+#ifdef __3DS__
+      OgProf _g(29);
+#endif
       BodyState bs = BodyState(act.i0);
       if(auto sq = playAnimByName(act.s0,bs)) {
         implAniWait(uint64_t(sq->totalTime()));
@@ -2614,6 +2823,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       invent.equipBestRangedWeapon(*this);
       break;
     case AI_UseMob: {
+#ifdef __3DS__
+      OgProf _g(24);
+#endif
       if(act.i0<0) {
         if(!setInteraction(nullptr))
           queue.pushFront(std::move(act));
@@ -2626,7 +2838,12 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         break;
         }*/
 
+#ifdef __3DS__
+      Interactive* inter = nullptr;
+      { OgProf _g(30); inter = owner.availableMob(*this,act.s0); }
+#else
       auto inter = owner.availableMob(*this,act.s0);
+#endif
       if(inter==nullptr) {
         /* in L`Hiver, version 1.3 there is a typo: "COOL" instead of "BSCOOL"
          * maybe 'scheme' need to be checked loosely, or maybe ignored.
@@ -2644,16 +2861,29 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         }
 
       if(inter!=nullptr) {
+#ifdef __3DS__
+        auto pos = Tempest::Vec3();
+        { OgProf _g(31); pos = inter->nearestPoint(*this); }
+#else
         auto pos = inter->nearestPoint(*this);
+#endif
         if(currentInteract==nullptr && !MoveAlgo::isClose(*this, pos, MAX_AI_USE_DISTANCE)) { // too far
           go2.set(pos);
           // go to MOBSI and then complete AI_UseMob
           queue.pushFront(std::move(act));
           return;
           }
+#ifdef __3DS__
+        { OgProf _g(32);
+          if(!setInteraction(inter)) {
+          // queue.pushFront(std::move(act));
+          }
+        }
+#else
         if(!setInteraction(inter)) {
           // queue.pushFront(std::move(act));
           }
+#endif
         }
 
       if(currentInteract==nullptr || currentInteract->stateId()!=act.i0) {
@@ -4732,10 +4962,34 @@ Matrix4x4 Npc::mkPositionMatrix() const {
   }
 
 void Npc::updateTransform() {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled() && !isPlayer()) {
+    updateAnimation(0, true, false);
+    return;
+    }
+#endif
   updateAnimation(0, true);
   }
 
-void Npc::updateAnimation(uint64_t dt, bool force) {
+void Npc::updateAnimation(uint64_t dt, bool force, bool updateSamples) {
+#ifdef __3DS__
+  if(!updateSamples && !isPlayer()) {
+    if(durtyTranform) {
+      const auto ground = groundNormal();
+      if(lastGroundNormal!=ground) {
+        durtyTranform |= TR_Rot;
+        lastGroundNormal = ground;
+        }
+      sfxWeapon.setPosition(x,y,z);
+      const Matrix4x4 pos = mkPositionMatrix();
+      visual.setObjMatrix(pos,false);
+      durtyTranform = 0;
+      }
+    return;
+    }
+#else
+  (void)updateSamples;
+#endif
   const auto camera = Gothic::inst().camera();
   if(isPlayer() && camera!=nullptr && camera->isFree())
     dt = 0;

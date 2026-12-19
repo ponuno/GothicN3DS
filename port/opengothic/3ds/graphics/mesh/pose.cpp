@@ -14,7 +14,7 @@
 using namespace Tempest;
 
 Pose::Pose() {
-  lay.reserve(4);
+  pos.identity();
   }
 
 uint8_t Pose::calcAniComb(const Vec3& dpos, float rotation) {
@@ -117,6 +117,7 @@ void Pose::load(Serialize &fin, const AnimationSolver& solver) {
   readBones(base, zenkit::AnimationSample{});
   readBones(prev, zenkit::AnimationSample{});
   readBones(tr, Matrix4x4{});
+  trDirty = false;
   }
 
 void Pose::setFlags(Pose::Flags f) {
@@ -129,19 +130,39 @@ void Pose::setSkeleton(const Skeleton* sk) {
     return;
   skeleton = sk;
   numBones = sk!=nullptr ? sk->nodes.size() : 0;
-  tr.assign(numBones, Matrix4x4::mkIdentity());
-  base.clear();
-  prev.clear();
-  hasSamples.clear();
+  std::vector<Tempest::Matrix4x4>().swap(tr);
+  std::vector<zenkit::AnimationSample>().swap(base);
+  std::vector<zenkit::AnimationSample>().swap(prev);
+  std::vector<SampleStatus>().swap(hasSamples);
+  trDirty      = true;
   trY          = skeleton!=nullptr ? skeleton->rootTr.y : 0;
   needToUpdate = true;
   if(lay.size()>0) //TODO
     Log::d("WARNING: ",__func__," animation adjustment is not implemented");
   lay.clear();
   moveMotionState = 0;
+  }
 
-  if(skeleton!=nullptr)
-    mkSkeleton(Matrix4x4::mkIdentity());
+void Pose::releaseSamples() {
+  if(hasSamples.empty() && base.empty() && prev.empty())
+    return;
+  std::vector<SampleStatus>().swap(hasSamples);
+  std::vector<zenkit::AnimationSample>().swap(base);
+  std::vector<zenkit::AnimationSample>().swap(prev);
+  }
+
+void Pose::ensureTr() const {
+  if(skeleton==nullptr || numBones==0)
+    return;
+  auto* self = const_cast<Pose*>(this);
+  if(self->tr.size()!=self->numBones) {
+    self->tr.assign(self->numBones, Matrix4x4::mkIdentity());
+    self->trDirty = true;
+    }
+  if(self->trDirty) {
+    self->mkSkeleton(self->pos);
+    self->trDirty = false;
+    }
   }
 
 bool Pose::startAnim(const AnimationSolver& solver, const Animation::Sequence *sq, uint8_t comb, BodyState bs,
@@ -310,8 +331,9 @@ void Pose::processLayers(AnimationSolver& solver, uint64_t tickCount) {
 bool Pose::update(uint64_t tickCount, bool force) {
   if(lay.size()==0) {
     const bool ret = needToUpdate;
-    if(needToUpdate || lastUpdate==0)
-      mkSkeleton(pos);
+    if((needToUpdate || lastUpdate==0) && tr.size()==numBones && numBones>0)
+      mkSkeleton(pos); else
+      trDirty = true;
     needToUpdate = false;
     lastUpdate   = tickCount;
     return ret;
@@ -351,7 +373,7 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
   auto&        d         = *s.data;
   const size_t idSize    = d.nodeIndex.size();
   const size_t numFrames = d.numFrames;
-  if(numFrames==0 || idSize==0 || d.samples.size()/idSize!=numFrames || d.samples.size()%idSize!=0)
+  if(numFrames==0 || idSize==0 || d.sampleCount/idSize!=numFrames || d.sampleCount%idSize!=0)
     return false; // error
 
   (void)barrier;
@@ -377,22 +399,27 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
     frameB = d.numFrames-1-frameB;
     }
 
-  auto* sampleA = &d.samples[size_t(frameA*idSize)];
-  auto* sampleB = &d.samples[size_t(frameB*idSize)];
+  const size_t sampleA = size_t(frameA*idSize);
+  const size_t sampleB = size_t(frameB*idSize);
 
   const uint64_t blendMax = std::max(s.blendOut,s.blendIn);
   const uint64_t blend    = std::max<uint64_t>(0, now-sBlend);
   if(hasSamples.size()<numBones) {
     hasSamples.resize(numBones, S_None);
     base.resize(numBones);
-    prev.resize(numBones);
     }
+  auto ensurePrev = [&]() {
+    if(prev.size()<numBones) {
+      prev = base;
+      prev.resize(numBones);
+      }
+    };
 
   for(size_t i=0; i<idSize; ++i) {
     size_t idx = d.nodeIndex[i];
     if(idx>=numBones)
       continue;
-    auto smp = mix(sampleA[i],sampleB[i],a);
+    auto smp = mix(d.sample(sampleA+i),d.sample(sampleB+i),a);
     if(i==0) {
       if(bs==BS_CLIMB)
         smp.position.y = trY;
@@ -409,16 +436,20 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
         break;
       case S_Old:
         hasSamples[idx] = S_Valid;
-        prev      [idx] = base[idx];
+        if(blend < blendMax) {
+          ensurePrev();
+          prev[idx] = base[idx];
+          }
         [[fallthrough]];
       case S_Valid:
         if(blend < blendMax) {
+          ensurePrev();
           float a2 = float(blend)/float(blendMax);
           assert(0.f<=a2 && a2<=1.f);
           base[idx] = mix(prev[idx],smp,a2);
           } else {
-          prev[idx] = smp;
           base[idx] = smp;
+          if(!prev.empty()) prev[idx] = smp;
           }
         break;
       }
@@ -429,6 +460,9 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
 void Pose::mkSkeleton(const Tempest::Matrix4x4& mt) {
   if(skeleton==nullptr)
     return;
+  if(tr.size()<numBones)
+    tr.assign(numBones, Matrix4x4::mkIdentity());
+  trDirty = false;
   Matrix4x4 m = mt;
   m.translate(mkBaseTranslation());
   if(skeleton->ordered)
@@ -597,9 +631,10 @@ void Pose::setObjectMatrix(const Tempest::Matrix4x4& obj, bool sync) {
   if(pos==obj)
     return;
   pos = obj;
-  if(sync)
-    mkSkeleton(pos); else
+  if(sync && tr.size()==numBones && numBones>0) mkSkeleton(pos); else {
     needToUpdate = true;
+    trDirty = true;
+    }
   }
 
 bool Pose::isDefParWindow(uint64_t tickCount) const {
@@ -812,6 +847,7 @@ const Matrix4x4 Pose::rootBone() const {
 
 const Tempest::Matrix4x4& Pose::bone(size_t id) const {
   static const auto identity = Matrix4x4::mkIdentity();
+  ensureTr();
   return id<numBones ? tr[id] : identity;
   }
 
@@ -897,6 +933,7 @@ bool Pose::stopItemStateAnim(const AnimationSolver& solver, uint64_t tickCount) 
   }
 
 const Matrix4x4* Pose::transform() const {
+  ensureTr();
   return tr.data();
   }
 

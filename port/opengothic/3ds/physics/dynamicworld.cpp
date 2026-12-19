@@ -22,6 +22,8 @@
 #ifdef __3DS__
 #include <3ds.h>
 #include "og_diag.h"
+#include "og_collision.h"
+#include "og_vob_collision.h"
 #endif
 
 const float DynamicWorld::worldHeight = 20000; //TODO: remove
@@ -585,6 +587,8 @@ struct DynamicWorld::LandGrid3ds final {
   const std::vector<btVector3>* srcVerts=nullptr;
   const PhysicVbo* mesh=nullptr;
   const PhysicVbo* waterMesh=nullptr;
+  PortEngine::WorldCollisionCache* cache=nullptr;
+  const PortEngine::StaticVobCollision* vobCache=nullptr;
   WaterGrid3ds  waterGrid;
   std::vector<uint32_t> cellStart;
   std::vector<uint32_t> entries;
@@ -595,6 +599,8 @@ struct DynamicWorld::LandGrid3ds final {
   btCollisionObject** staticObjs=nullptr;
   uint32_t staticCount=0, staticCap=0;
   bool objDirty=true;
+
+  bool hasCache() const { return cache!=nullptr; }
 
   ~LandGrid3ds() { if(staticObjs!=nullptr) linearFree(staticObjs); }
   void addStatic(btCollisionObject* o) {
@@ -651,6 +657,7 @@ struct DynamicWorld::LandGrid3ds final {
   void ensureLand() {
     if(landBuilt) return;
     landBuilt=true;
+    if(cache!=nullptr) return;
     const size_t nt=triCount;
     if(nt==0 || nx<=0 || nz<=0) return;
     std::vector<uint32_t> counts(size_t(nx)*size_t(nz),0);
@@ -732,11 +739,31 @@ struct DynamicWorld::LandGrid3ds final {
                        unsigned(nv),unsigned(triCount),nx,nz,cell,mnx,mxx,mnz,mxz);
     }
 
+  void hitToResult(const PortEngine::CollisionHit& hit, DynamicWorld::RayLandResult& out) const {
+    out.v={hit.v[0],hit.v[1],hit.v[2]};
+    out.surfaceNormal={hit.n[0],hit.n[1],hit.n[2]};
+    out.n={hit.n[0],hit.n[1],hit.n[2]};
+    out.mat=hit.mat;
+    out.hasCol=true;
+    out.movable=false;
+    out.hitFraction=hit.hitFraction;
+    out.sector=hit.sector;
+    out.vob=nullptr;
+    out.uptr=nullptr;
+    }
+
   bool capsule(float cx,float cy,float cz,float R,float halfH,float out[3], Interactive** outVob=nullptr) {
     ensureObj();
     ensureLand();
     bool landHit=false;
     float landN[3]={0,0,0};
+    if(cache!=nullptr) {
+#ifdef __3DS__
+      OgProf _p(38);
+#endif
+      if(cache->capsule(cx,cy,cz,R,halfH,landN))
+        landHit=true;
+      } else
     if(nx>0 && nz>0 && !entries.empty()) {
     float lo=cy-halfH, hi=cy+halfH;
     int c0x=cellCoordX(cx-R), c1x=cellCoordX(cx+R);
@@ -785,13 +812,23 @@ struct DynamicWorld::LandGrid3ds final {
     } // land grid block
     float objN[3]={0,0,0};
     Interactive* objVob=nullptr;
+#ifdef __3DS__
+    bool objHit=false;
+    { OgProf _p(39); objHit=objGrid.capsule(cx,cy,cz,R,halfH,objN,&objVob); }
+#else
     bool objHit=objGrid.capsule(cx,cy,cz,R,halfH,objN,&objVob);
-    if(!landHit && !objHit) return false;
-    if(landHit && objHit) {
-      out[0]=landN[0]+objN[0]; out[1]=landN[1]+objN[1]; out[2]=landN[2]+objN[2];
-      }
-    else if(landHit) { out[0]=landN[0]; out[1]=landN[1]; out[2]=landN[2]; }
-    else { out[0]=objN[0]; out[1]=objN[1]; out[2]=objN[2]; }
+#endif
+    bool vobHit=false;
+    float vobN[3]={0,0,0};
+    if(vobCache!=nullptr)
+      vobHit=vobCache->capsule(cx,cy,cz,R,halfH,vobN);
+    bool any=false;
+    float sumN[3]={0,0,0};
+    if(landHit) { for(int k=0;k<3;++k) sumN[k]+=landN[k]; any=true; }
+    if(vobHit)  { for(int k=0;k<3;++k) sumN[k]+=vobN[k];  any=true; }
+    if(objHit)  { for(int k=0;k<3;++k) sumN[k]+=objN[k];  any=true; }
+    if(!any) return false;
+    out[0]=sumN[0]; out[1]=sumN[1]; out[2]=sumN[2];
     if(objHit && outVob!=nullptr) *outVob=objVob;
     return true;
     }
@@ -801,47 +838,95 @@ struct DynamicWorld::LandGrid3ds final {
     ensureLand();
     DynamicWorld::RayLandResult landRes;
     bool landHit = rayDownLand(from,to,sectors,landRes);
+    DynamicWorld::RayLandResult vobRes;
+    bool vobHit = false;
+    if(vobCache!=nullptr) {
+      const float f[3]={from.x,from.y,from.z};
+      const float t[3]={to.x,to.y,to.z};
+      PortEngine::CollisionHit hit;
+      if(vobCache->rayDown(f,t,false,hit)) { hitToResult(hit,vobRes); vobHit=true; }
+      }
     DynamicWorld::RayLandResult objRes;
     bool objHit = objGrid.rayDown(from,to,objRes);
-    if(landHit && objHit) {
-      if(objRes.hitFraction < landRes.hitFraction) { out=objRes; return true; }
-      out=landRes; return true;
-      }
-    if(landHit) { out=landRes; return true; }
-    if(objHit) { out=objRes; return true; }
-    return false;
+    bool have=false;
+    DynamicWorld::RayLandResult best;
+    if(landHit) { best=landRes; have=true; }
+    if(vobHit && (!have || vobRes.hitFraction<best.hitFraction)) { best=vobRes; have=true; }
+    if(objHit && (!have || objRes.hitFraction<best.hitFraction)) { best=objRes; have=true; }
+    if(!have) return false;
+    out=best;
+    return true;
     }
 
-  float maxWaterY() const { return waterGrid.maxWaterY; }
+  float maxWaterY() const {
+    if(cache!=nullptr) return cache->maxWaterY();
+    return waterGrid.maxWaterY;
+    }
 
   bool waterSurface(const Tempest::Vec3& from, float stepHeight, float& outY) {
     ensureLand();
+    if(cache!=nullptr) {
+      if(!cache->hasWater()) return false;
+      return cache->waterSurface(from.x,from.y,from.z,stepHeight,outY);
+      }
     if(!waterGrid.built)
       waterGrid.build(*srcVerts,waterMesh,minX,minZ,maxX,maxZ);
     return waterGrid.rayUp(from.x,from.y,from.z,stepHeight,outY);
     }
 
+  int waterCrossings(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
+    if(cache==nullptr) return 0;
+    const float f[3]={from.x,from.y,from.z};
+    const float t[3]={to.x,to.y,to.z};
+    return cache->rayCrossings(f,t,true);
+    }
+
+  bool raySegment(const Tempest::Vec3& from, const Tempest::Vec3& to, DynamicWorld::RayLandResult& out) const {
+    if(cache==nullptr && vobCache==nullptr) return false;
+    const float f[3]={from.x,from.y,from.z};
+    const float t[3]={to.x,to.y,to.z};
+    bool have=false;
+    PortEngine::CollisionHit hit;
+    if(cache!=nullptr && cache->ray(f,t,false,hit)) {
+      hitToResult(hit,out);
+      have=true;
+      }
+    if(vobCache!=nullptr) {
+      PortEngine::CollisionHit vh;
+      if(vobCache->ray(f,t,false,vh) && (!have || vh.hitFraction<out.hitFraction)) {
+        hitToResult(vh,out);
+        have=true;
+        }
+      }
+    return have;
+    }
+
   bool rayDown(const Tempest::Vec3& from, const Tempest::Vec3& to, const std::vector<std::string>& sectors, DynamicWorld::RayLandResult& out,
-               bool terrainFirst=false) {
+               bool /*terrainFirst*/ = false) {
     ensureObj();
     ensureLand();
     DynamicWorld::RayLandResult landRes;
     bool landHit = rayDownLand(from,to,sectors,landRes);
-    // Walking NPCs are almost always on terrain at foot level; only query the
-    // static-object BVHs when the terrain is well below the feet (docks,
-    // bridges, movers) or missing.
-    if(terrainFirst && landHit && landRes.v.y >= to.y + 60.f) {
-      out=landRes; return true;
+    // Query every layer even when the terrain is close below the feet: a low
+    // static object (table, dock edge) or mover can still be the nearest hit.
+    DynamicWorld::RayLandResult vobRes;
+    bool vobHit=false;
+    if(vobCache!=nullptr) {
+      const float f[3]={from.x,from.y,from.z};
+      const float t[3]={to.x,to.y,to.z};
+      PortEngine::CollisionHit hit;
+      if(vobCache->rayDown(f,t,false,hit)) { hitToResult(hit,vobRes); vobHit=true; }
       }
     DynamicWorld::RayLandResult objRes;
     bool objHit = objGrid.rayDown(from,to,objRes);
-    if(landHit && objHit) {
-      if(objRes.hitFraction < landRes.hitFraction) { out=objRes; return true; }
-      out=landRes; return true;
-      }
-    if(landHit) { out=landRes; return true; }
-    if(objHit) { out=objRes; return true; }
-    return false;
+    bool have=false;
+    DynamicWorld::RayLandResult best;
+    if(landHit) { best=landRes; have=true; }
+    if(vobHit && (!have || vobRes.hitFraction<best.hitFraction)) { best=vobRes; have=true; }
+    if(objHit && (!have || objRes.hitFraction<best.hitFraction)) { best=objRes; have=true; }
+    if(!have) return false;
+    out=best;
+    return true;
     }
   bool rayDownTerrainFirst(const Tempest::Vec3& from, const Tempest::Vec3& to, const std::vector<std::string>& sectors,
                            DynamicWorld::RayLandResult& out) {
@@ -849,6 +934,14 @@ struct DynamicWorld::LandGrid3ds final {
     }
 
   bool rayDownLand(const Tempest::Vec3& from, const Tempest::Vec3& to, const std::vector<std::string>& sectors, DynamicWorld::RayLandResult& out) const {
+    if(cache!=nullptr) {
+      const float f[3]={from.x,from.y,from.z};
+      const float t[3]={to.x,to.y,to.z};
+      PortEngine::CollisionHit hit;
+      if(!cache->rayDown(f,t,false,hit)) return false;
+      hitToResult(hit,out);
+      return true;
+      }
     if(nx<=0 || nz<=0 || entries.empty()) return false;
     int cx=cellCoordX(from.x), cz=cellCoordZ(from.z);
     if(cx<0||cz<0||cx>=nx||cz>=nz) return false;
@@ -1599,9 +1692,37 @@ struct DynamicWorld::BBoxList final {
   DynamicWorld&          wrld;
   };
 
+#ifdef __3DS__
+DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh)
+  : DynamicWorld(owner, worldMesh, nullptr, nullptr) {}
+
+DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh,
+                           std::unique_ptr<PortEngine::WorldCollisionCache> cache,
+                           std::unique_ptr<PortEngine::StaticVobCollision> vob) {
+  collisionCache = std::move(cache);
+  vobCollision = std::move(vob);
+#else
 DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh) {
+#endif
   world.reset(new CollisionWorld());
 
+  btVector3 bbox[2] = {btVector3(0,0,0), btVector3(0,0,0)};
+#ifdef __3DS__
+  if(collisionCache != nullptr) {
+    const float* mn = collisionCache->bbMin();
+    const float* mx = collisionCache->bbMax();
+    bbox[0] = btVector3(mn[0]*0.01f,mn[1]*0.01f,mn[2]*0.01f);
+    bbox[1] = btVector3(mx[0]*0.01f,mx[1]*0.01f,mx[2]*0.01f);
+    void* lgMem=linearAlloc(sizeof(LandGrid3ds));
+    landGrid=(lgMem!=nullptr) ? new(lgMem) LandGrid3ds() : nullptr;
+    if(landGrid!=nullptr) {
+      landGrid->cache=collisionCache.get();
+      landGrid->vobCache=vobCollision.get();
+      landGrid->minX=mn[0]; landGrid->maxX=mx[0];
+      landGrid->minZ=mn[2]; landGrid->maxZ=mx[2];
+      }
+    } else
+#endif
   {
   PackedMesh pkg(worldMesh,PackedMesh::PK_Physic);
   sectors.resize(pkg.subMeshes.size());
@@ -1635,8 +1756,7 @@ DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh) {
 #endif
   }
 
-  btVector3 bbox[2] = {btVector3(0,0,0), btVector3(0,0,0)};
-  if(!landMesh->isEmpty()) {
+  if(landMesh!=nullptr && !landMesh->isEmpty()) {
     Tempest::Matrix4x4 mt;
     mt.identity();
     landShape.reset(new btMultimaterialTriangleMeshShape(landMesh.get(),landMesh->useQuantization(),true));
@@ -1649,7 +1769,7 @@ DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh) {
     bbox[1].setMax(b[1]);
     }
 
-  if(!waterMesh->isEmpty()) {
+  if(waterMesh!=nullptr && !waterMesh->isEmpty()) {
     Tempest::Matrix4x4 mt;
     mt.identity();
     waterShape.reset(new btMultimaterialTriangleMeshShape(waterMesh.get(),waterMesh->useQuantization(),true));
@@ -1676,6 +1796,36 @@ DynamicWorld::DynamicWorld(World* owner, const zenkit::Mesh& worldMesh) {
       owner->addLandHitEffect(ItemMaterial(itm.handle().material), mat, itm.transform(), vol);
       });
     }
+#ifdef __3DS__
+  if(collisionCache!=nullptr) {
+    world->setRigidPostStepCallback([this](CollisionWorld&, btRigidBody& body, uint64_t) {
+      if(landGrid==nullptr || collisionCache==nullptr) return;
+      const btTransform tr = body.getWorldTransform();
+      const btCollisionShape* sh = body.getCollisionShape();
+      if(sh==nullptr) return;
+      btVector3 mn,mx;
+      sh->getAabb(tr,mn,mx);
+      const float cx=tr.getOrigin().x()*100.f, cy=tr.getOrigin().y()*100.f, cz=tr.getOrigin().z()*100.f;
+      const float bottom=mn.y()*100.f;
+      const float top=mx.y()*100.f;
+      const float halfH=std::max(1.f,(top-bottom)*0.5f);
+      const float from[3]={cx,top+40.f,cz};
+      const float to[3]={cx,bottom-100.f,cz};
+      PortEngine::CollisionHit hit;
+      if(!collisionCache->rayDown(from,to,false,hit)) return;
+      if(hit.v[1] <= bottom) return;
+      const float newCenterY=hit.v[1]+halfH;
+      btTransform nt=tr;
+      nt.setOrigin(btVector3(cx*0.01f,newCenterY*0.01f,cz*0.01f));
+      body.setWorldTransform(nt);
+      btVector3 vel=body.getLinearVelocity();
+      if(vel.y()<0.f) vel.setY(0.f);
+      vel.setX(vel.x()*0.85f);
+      vel.setZ(vel.z()*0.85f);
+      body.setLinearVelocity(vel);
+    });
+  }
+#endif
   }
 
 DynamicWorld::~DynamicWorld(){
@@ -1714,6 +1864,16 @@ DynamicWorld::RayLandResult DynamicWorld::landSweep(const Tempest::Vec3& from, f
   }
 
 DynamicWorld::RayLandResult DynamicWorld::sweep(const Tempest::Vec3& from, const Tempest::Vec3& to, float R) const {
+#ifdef __3DS__
+  if(landGrid!=nullptr && landGrid->hasCache()) {
+    // With the landscape/VOB cache there are no Bullet terrain or static
+    // shapes to sweep. Bullet's raySweep finally reports the centre ray hit
+    // after the sphere gate, so use the combined cached ray (terrain, VOB,
+    // movable objects) instead of returning an empty result.
+    (void)R;
+    return ray(from,to);
+    }
+#endif
   struct CallBack:btCollisionWorld::ClosestRayResultCallback {
     using ClosestRayResultCallback::ClosestRayResultCallback;
     zenkit::MaterialGroup matId  = zenkit::MaterialGroup::UNDEFINED;
@@ -1749,7 +1909,7 @@ DynamicWorld::RayLandResult DynamicWorld::sweep(const Tempest::Vec3& from, const
 
 DynamicWorld::RayWaterResult DynamicWorld::waterRay(const Tempest::Vec3& from, float stepHeight) const {
 #ifdef __3DS__
-  if(landGrid!=nullptr && waterBody!=nullptr) {
+  if(landGrid!=nullptr && (waterBody!=nullptr || landGrid->hasCache())) {
     RayWaterResult ret;
     float wy=0.f;
     if(landGrid->waterSurface(from,stepHeight,wy)) {
@@ -1832,6 +1992,13 @@ DynamicWorld::RayWaterResult DynamicWorld::implWaterRay(const Tempest::Vec3& fro
   }
 
 DynamicWorld::RayCamResult DynamicWorld::cameraRay(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
+#ifdef __3DS__
+  if(landGrid!=nullptr && landGrid->hasCache()) {
+    RayCamResult ret;
+    ret.waterCol = landGrid->waterCrossings(from,to);
+    return ret;
+    }
+#endif
   struct CallBack:btCollisionWorld::AllHitsRayResultCallback {
     using AllHitsRayResultCallback::AllHitsRayResultCallback;
 
@@ -1865,6 +2032,18 @@ DynamicWorld::RayCamResult DynamicWorld::cameraRay(const Tempest::Vec3& from, co
   }
 
 DynamicWorld::RayLandResult DynamicWorld::ray(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
+#ifdef __3DS__
+  if(landGrid!=nullptr && landGrid->hasCache()) {
+    OgProf _p(35);
+    // Legacy: no static/movable Bullet bodies exist (PhysicMeshShape::load is
+    // skipped), so the Bullet broadphase over ~2000 NPC ghosts could never
+    // return a hit; the compact world collision cache is the only geometry.
+    RayLandResult land;
+    if(landGrid->raySegment(from,to,land))
+      return land;
+    return RayLandResult();
+  }
+#endif
   struct CallBack:btCollisionWorld::ClosestRayResultCallback {
     using ClosestRayResultCallback::ClosestRayResultCallback;
     zenkit::MaterialGroup matId  = zenkit::MaterialGroup::UNDEFINED;
@@ -2105,6 +2284,18 @@ void DynamicWorld::moveBullet(BulletBody &b, const Tempest::Vec3& dir, uint64_t 
     }
 
   world->rayCast(pos, to, callback);
+#ifdef __3DS__
+  if(landGrid!=nullptr && landGrid->hasCache()) {
+    RayLandResult lr;
+    if(landGrid->raySegment(pos,to,lr) && lr.hasCol &&
+       (!callback.hasHit() || lr.hitFraction < callback.m_closestHitFraction)) {
+      callback.matId = lr.mat;
+      callback.m_closestHitFraction = lr.hitFraction;
+      callback.m_hitPointWorld = CollisionWorld::toMeters(lr.v);
+      callback.m_hitNormalWorld = btVector3(lr.surfaceNormal.x,lr.surfaceNormal.y,lr.surfaceNormal.z);
+      }
+    }
+#endif
 
   bool stopBullet = false;
   if(callback.matId != zenkit::MaterialGroup::NONE) {
@@ -2170,6 +2361,37 @@ void DynamicWorld::tick(uint64_t dt) {
   npcList   ->tickAabbs();
   bulletList->tick(dt);
   world     ->tick(dt);
+  }
+
+void DynamicWorld::setDynamicVobTransform(uint32_t vobId, const Tempest::Matrix4x4& m) {
+#ifdef __3DS__
+  if(vobCollision==nullptr)
+    return;
+  float f[3][4];
+  for(int r=0;r<3;++r) {
+    for(int c=0;c<3;++c) f[r][c]=m.at(c,r);
+    f[r][3]=m.at(3,r);
+    }
+  vobCollision->setDynamicTransform(vobId,f);
+#else
+  (void)vobId; (void)m;
+#endif
+  }
+
+void DynamicWorld::releasePhysicsCaches() {
+#ifdef __3DS__
+  if(collisionCache!=nullptr) collisionCache->releaseLoaded();
+  if(vobCollision!=nullptr)   vobCollision->releaseKinds();
+#endif
+  }
+
+void DynamicWorld::setDynamicVobActive(uint32_t vobId, bool active) {
+#ifdef __3DS__
+  if(vobCollision!=nullptr)
+    vobCollision->setDynamicActive(vobId,active);
+#else
+  (void)vobId; (void)active;
+#endif
   }
 
 void DynamicWorld::deleteObj(BulletBody* obj) {
@@ -2263,10 +2485,19 @@ float DynamicWorld::rayBox(const Tempest::Vec3& orig, const Tempest::Vec3& dir, 
   }
 
 std::string_view DynamicWorld::validateSectorName(std::string_view name) const {
+#ifdef __3DS__
+  if(collisionCache!=nullptr)
+    return collisionCache->validateSectorName(name);
+#endif
+  if(landMesh==nullptr)
+    return {};
   return landMesh->validateSectorName(name);
   }
 
 bool DynamicWorld::hasCollision(const NpcItem& it, CollisionTest& out) {
+#ifdef __3DS__
+  OgProf _p(48);
+#endif
   bool ret = false;
 
   out.normal = Tempest::Vec3();
@@ -2278,7 +2509,10 @@ bool DynamicWorld::hasCollision(const NpcItem& it, CollisionTest& out) {
   Tempest::Vec3 landNorm = {};
   Interactive* landVob = nullptr;
 #ifdef __3DS__
-  npcCol = npcList->hasCollision(it,npcNorm,out.npc,out.npcCol);
+  { OgProf _p(36);
+    npcCol = npcList->hasCollision(it,npcNorm,out.npc,out.npcCol);
+  }
+  { OgProf _p(37);
   if(landGrid!=nullptr && it.obj!=nullptr) {
     const auto* cs = static_cast<const btCapsuleShape*>(it.obj->getCollisionShape());
     const float R = cs->getRadius()*100.f;
@@ -2290,6 +2524,7 @@ bool DynamicWorld::hasCollision(const NpcItem& it, CollisionTest& out) {
       landHit = true;
       }
     }
+  }
   Interactive* worldVob=nullptr;
   if(landGrid==nullptr) {
     worldHit = world->hasCollision(*it.obj,worldNorm,worldVob,true);
@@ -2564,12 +2799,16 @@ void DynamicWorld::Item::setObjMatrix(const Tempest::Matrix4x4 &m) {
   }
 
 void DynamicWorld::Item::setItem(::Item* it) {
+  if(obj==nullptr)
+    return;
   assert(obj->getUserIndex()==DynamicWorld::C_Item);
   obj->setUserPointer(it);
   obj->setUserIndex2(P_Item);
   }
 
 void DynamicWorld::Item::setInteractive(Interactive* it) {
+  if(obj==nullptr)
+    return;
   assert(obj->getUserIndex() == DynamicWorld::C_Object || obj->getUserIndex() == DynamicWorld::C_Movable);
   obj->setUserPointer(it);
   obj->setUserIndex2(P_Interactive);

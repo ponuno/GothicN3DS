@@ -3,11 +3,19 @@
 #include <functional>
 #include <future>
 #include <cctype>
+#include <cstdlib>
+#include <map>
+#ifdef __3DS__
+#include <zenkit/Archive.hh>
+#include <zenkit/world/VobTree.hh>
+#endif
 
 #include <Tempest/Log>
 #include <Tempest/Painter>
+#include <zenkit/vobs/VirtualObject.hh>
 
 #include "graphics/mesh/submesh/packedmesh.h"
+#include "graphics/mesh/protomesh.h"
 #include "graphics/visualfx.h"
 #include "world/objects/globalfx.h"
 #include "world/objects/npc.h"
@@ -22,10 +30,15 @@
 #include "world/focus.h"
 #include "resources.h"
 #include "og_diag.h"
+#include "og_collision.h"
+#include "og_vob_collision.h"
 #include "og_loadstats.h"
 #include "og_terrain.h"
 #include "og_legacy.h"
 #include "sys.h"
+#ifdef __3DS__
+extern "C" uint64_t gOgColHits, gOgColMisses, gOgColCapsuleCalls;
+#endif
 
 const char* materialTag(ItemMaterial src) {
   switch(src) {
@@ -72,7 +85,16 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
   :wname(std::move(file)), game(game), wsound(game,*this), wobj(*this) {
   const double tWorld = g3::sys::timeMs();
   PortEngine::ogDiagMem("world begin");
-  const auto* entry = Resources::vdfsIndex().find(wname);
+  const zenkit::VfsNode* entry = nullptr;
+#ifdef __3DS__
+  {
+    const std::string rawPath = "/_work/" + std::string(wname);
+    entry = Resources::vdfsIndex().resolve(rawPath);
+    if (entry != nullptr) PortEngine::ogDiag("world raw vfs override %s", rawPath.c_str());
+  }
+#endif
+  if (entry == nullptr)
+    entry = Resources::vdfsIndex().find(wname);
 
   if(entry == nullptr) {
     Tempest::Log::e("unable to open Zen-file: \"",wname,"\"");
@@ -82,14 +104,263 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
   try {
     auto          buf = entry->open_read();
     PortEngine::ogDiagMem("world file opened");
+#ifndef __3DS__
+    if (const char* ex = std::getenv("G3DS_OG_EXTRACT_WORLD"); ex != nullptr && *ex != '\0') {
+      if (FILE* f = std::fopen(ex, "wb")) {
+        char tmp[65536];
+        size_t total = 0;
+        buf->seek(0, zenkit::Whence::BEG);
+        for (;;) {
+          const size_t n = buf->read(tmp, sizeof(tmp));
+          if (n == 0) break;
+          std::fwrite(tmp, 1, n, f);
+          total += n;
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "world extracted: %s bytes=%zu\n", ex, total);
+        std::fflush(stderr);
+      }
+      buf->seek(0, zenkit::Whence::BEG);
+    }
+#endif
+#ifdef __3DS__
+    std::unique_ptr<PortEngine::WorldCollisionCache> collisionCache;
+    std::unique_ptr<PortEngine::StaticVobCollision>  vobCollision;
+    {
+      const std::string& cdir = PortEngine::collisionCacheDir();
+      if (!cdir.empty()) {
+        const std::string cpath = PortEngine::collisionCachePathForWorld(cdir.c_str(), wname);
+        auto c = std::make_unique<PortEngine::WorldCollisionCache>();
+        c->setMemoryBudget(8u << 20);
+        std::string cerr;
+        if (c->open(cpath.c_str(), &cerr)) {
+          collisionCache = std::move(c);
+          PortEngine::ogDiag("collision cache opened %s chunks=%u", cpath.c_str(),
+                             collisionCache->chunkCount());
+        } else {
+          PortEngine::ogDiag("collision cache unavailable %s: %s", cpath.c_str(), cerr.c_str());
+        }
+        if (collisionCache && PortEngine::legacyWorldEnabled()) {
+          std::string vpath = cpath;
+          const size_t ext = vpath.rfind('.');
+          if (ext != std::string::npos) vpath.resize(ext);
+          vpath += ".vbs";
+          auto vc = std::make_unique<PortEngine::StaticVobCollision>();
+          vc->setKindCacheBudget(2u << 20);
+          std::string verr;
+          if (vc->open(vpath.c_str(), &verr)) {
+            vobCollision = std::move(vc);
+            PortEngine::ogDiag("vob collision opened %s kinds=%u instances=%u", vpath.c_str(),
+                               unsigned(vobCollision->kindCount()), unsigned(vobCollision->instanceCount()));
+          } else {
+            PortEngine::ogDiag("vob collision unavailable %s: %s", vpath.c_str(), verr.c_str());
+          }
+        }
+      }
+    }
+    const bool streamVobs = collisionCache && PortEngine::legacyWorldEnabled();
+    struct LegacyLoadGuard {
+      bool skipMesh = false;
+      bool streamVobs = false;
+      ~LegacyLoadGuard() {
+        if (skipMesh) PortEngine::setSkipWorldMeshForCollision(false);
+        if (streamVobs) PortEngine::setLegacyVobStreaming(false);
+      }
+    };
+    LegacyLoadGuard skipGuard;
+    if (collisionCache) {
+      PortEngine::setSkipWorldMeshForCollision(true);
+      skipGuard.skipMesh = true;
+    }
+    if (streamVobs) {
+      PortEngine::setLegacyVobStreaming(true);
+      skipGuard.streamVobs = true;
+    }
+#else
+    const bool streamVobs = false;
+#endif
     zenkit::World world;
-    world.load(buf.get(), version().game == 1 ? zenkit::GameVersion::GOTHIC_1
-                                              : zenkit::GameVersion::GOTHIC_2);
+    const zenkit::GameVersion gver = version().game == 1 ? zenkit::GameVersion::GOTHIC_1 : zenkit::GameVersion::GOTHIC_2;
+    world.load(buf.get(), gver);
+#ifndef __3DS__
+    if (const char* outBin = std::getenv("G3DS_OG_CONVERT_WORLD_BINARY"); outBin != nullptr && *outBin != '\0') {
+      auto w = zenkit::Write::to(std::filesystem::path(outBin));
+      if (w) {
+        auto ar = zenkit::WriteArchive::to(w.get(), zenkit::ArchiveFormat::BINARY);
+        zenkit::Mesh savedMesh = std::move(world.world_mesh);
+        world.world_mesh = zenkit::Mesh();
+        ar->write_object("%", &world, gver);
+        ar->write_header();
+        world.world_mesh = std::move(savedMesh);
+        std::fprintf(stderr, "world binary saved: %s\n", outBin);
+        std::fflush(stderr);
+      }
+    }
+    if (std::getenv("G3DS_OG_DIAG") != nullptr) {
+      size_t vobCount = 0, maxDepth = 0;
+      std::map<int, size_t> byType;
+      size_t showVisual = 0, cdDynamic = 0, staticVob = 0, childrenTotal = 0;
+      auto walk = [&](const auto& self, const zenkit::VirtualObject& v, size_t d) -> void {
+        ++vobCount;
+        ++byType[int(v.type)];
+        if (v.show_visual) ++showVisual;
+        if (v.cd_dynamic) ++cdDynamic;
+        if (v.vob_static) ++staticVob;
+        childrenTotal += v.children.size();
+        if (d > maxDepth) maxDepth = d;
+        for (const auto& c : v.children) if (c) self(self, *c, d + 1);
+      };
+      for (const auto& r : world.world_vobs) if (r) walk(walk, *r, 1);
+      std::fprintf(stderr, "vobtree: roots=%u vobs=%zu maxDepth=%zu showVisual=%zu cdDyn=%zu vobStatic=%zu children=%zu sizeofObj=%zu\n",
+                   unsigned(world.world_vobs.size()), vobCount, maxDepth, showVisual, cdDynamic, staticVob, childrenTotal,
+                   sizeof(zenkit::VirtualObject));
+      for (auto& kv : byType) std::fprintf(stderr, "  vobtype %3d: %zu\n", kv.first, kv.second);
+      std::vector<std::pair<size_t, int>> roots;
+      for (const auto& r : world.world_vobs) {
+        size_t n = 0;
+        auto cnt = [&](const auto& self, const zenkit::VirtualObject& v) -> void {
+          ++n;
+          for (const auto& c : v.children) if (c) self(self, *c);
+        };
+        if (r) cnt(cnt, *r);
+        roots.emplace_back(n, r ? int(r->type) : -1);
+      }
+      std::sort(roots.begin(), roots.end(), [](auto a, auto b){ return a.first > b.first; });
+      for (size_t i = 0; i < roots.size() && i < 12; ++i)
+        std::fprintf(stderr, "  vobroot %2zu: type=%d count=%zu\n", i, roots[i].second, roots[i].first);
+    }
+    if (std::getenv("G3DS_OG_VOB_UNIQUE") != nullptr) {
+      std::map<std::string, size_t> kinds;
+      size_t cand = 0;
+      auto walk = [&](const auto& self, const zenkit::VirtualObject& v) -> void {
+        const bool passable = v.type == zenkit::VirtualObjectType::zCMover || v.type == zenkit::VirtualObjectType::oCMobDoor;
+        if (v.cd_dynamic && !passable && v.show_visual && v.visual && !v.visual->name.empty() &&
+            v.type != zenkit::VirtualObjectType::zCVobLevelCompo && v.type != zenkit::VirtualObjectType::oCItem &&
+            v.type != zenkit::VirtualObjectType::oCNpc) {
+          std::string name = v.visual->name;
+          for (char& c : name) c = char(std::toupper(static_cast<unsigned char>(c)));
+          kinds[name]++;
+          ++cand;
+        }
+        for (const auto& c : v.children) if (c) self(self, *c);
+      };
+      for (const auto& r : world.world_vobs) if (r) walk(walk, *r);
+      size_t uniqueVisTris = 0, placedVisTris = 0, loadedKinds = 0;
+      std::vector<std::pair<size_t, std::string>> top;
+      for (auto& kv : kinds) {
+        std::string name = kv.first;
+        std::string loadName = name;
+        if (loadName.size() >= 4 && loadName.substr(loadName.size() - 4) == ".ASC") loadName = loadName.substr(0, loadName.size() - 4) + ".MDL";
+        const ProtoMesh* pm = Resources::loadMesh(loadName);
+        size_t tris = 0;
+        if (pm != nullptr) {
+          for (const auto& a : pm->attach)
+            for (const auto& s : a.sub) tris += s.iboLength / 3;
+          ++loadedKinds;
+        }
+        uniqueVisTris += tris;
+        placedVisTris += tris * kv.second;
+        top.emplace_back(tris * kv.second, kv.first);
+      }
+      std::sort(top.begin(), top.end(), [](auto& a, auto& b){ return a.first > b.first; });
+      std::fprintf(stderr, "vob unique: candidates=%zu kinds=%zu loaded=%zu uniqueVisualTris=%zu placedVisualTris=%zu\n",
+                   cand, kinds.size(), loadedKinds, uniqueVisTris, placedVisTris);
+      for (size_t i = 0; i < top.size() && i < 20; ++i)
+        std::fprintf(stderr, "  vobvis %-48s placedTris=%zu copies=%zu\n", top[i].second.c_str(), top[i].first,
+                     kinds[top[i].second]);
+      for (auto& kv : kinds) if (kv.second >= 5) {
+        const ProtoMesh* pm = Resources::loadMesh(kv.first);
+        (void)pm;
+      }
+    }
+    if (const char* outPath = std::getenv("G3DS_OG_BAKE_COLLISION"); outPath != nullptr && *outPath != '\0') {
+      PortEngine::CollisionBakeStats st;
+      std::string err;
+      float cellCm = 750.0f;
+      if (const char* cellEnv = std::getenv("G3DS_OG_COLLISION_CELL_CM"); cellEnv != nullptr && *cellEnv != '\0')
+        cellCm = std::strtof(cellEnv, nullptr);
+      const bool ok = PortEngine::bakeWorldCollision(world.world_mesh, "", outPath, &st, &err, cellCm);
+      std::fprintf(stderr,
+                   "collision bake: ok=%d chunks=%u parts=%u tris=%u water=%u verts=%u mats=%u coarsened=%u "
+                   "maxErr=%.3f bytes=%llu%s%s\n",
+                   ok ? 1 : 0, st.chunks, st.parts, st.triangles, st.waterTriangles, st.vertices, st.materials,
+                   st.coarsenedChunks, st.maxPosError, (unsigned long long)st.bytes,
+                   ok ? "" : " error=", ok ? "" : err.c_str());
+      std::fflush(stderr);
+      if (ok && std::getenv("G3DS_OG_VERIFY_COLLISION") != nullptr) {
+        std::string verr;
+        const bool vok = PortEngine::verifyWorldCollision(world.world_mesh, outPath, &verr);
+        std::fprintf(stderr, "collision verify: ok=%d%s%s\n", vok ? 1 : 0, vok ? "" : " error=", vok ? "" : verr.c_str());
+        std::fflush(stderr);
+      }
+    }
+    if (const char* outPath = std::getenv("G3DS_OG_BAKE_LEGACY_COLLISION"); outPath != nullptr && *outPath != '\0') {
+      const char* legacyPak = std::getenv("G3DS_OG_LEGACY_PAK");
+      PortEngine::CollisionBakeStats st;
+      std::string err;
+      const bool ok = PortEngine::bakeLegacyWorldCollision(legacyPak, wname.c_str(), &world.world_mesh, outPath, &st, &err, 500.0f);
+      std::fprintf(stderr,
+                   "legacy collision bake: ok=%d chunks=%u parts=%u tris=%u water=%u verts=%u mats=%u coarsened=%u "
+                   "maxErr=%.3f bytes=%llu%s%s\n",
+                   ok ? 1 : 0, st.chunks, st.parts, st.triangles, st.waterTriangles, st.vertices, st.materials,
+                   st.coarsenedChunks, st.maxPosError, (unsigned long long)st.bytes,
+                   ok ? "" : " error=", ok ? "" : err.c_str());
+      std::fflush(stderr);
+    }
+    if (const char* vobOut = std::getenv("G3DS_OG_BAKE_VOB_COLLISION"); vobOut != nullptr && *vobOut != '\0') {
+      PortEngine::VobCollisionBakeStats st;
+      std::string err;
+      const bool ok = PortEngine::bakeStaticVobCollision(world.world_vobs, vobOut, &st, &err);
+      std::fprintf(stderr,
+                   "vob collision bake result: ok=%d kinds=%u instances=%u tris=%u verts=%u bytes=%llu%s%s\n",
+                   ok ? 1 : 0, st.kinds, st.instances, st.triangles, st.vertices, (unsigned long long)st.bytes,
+                   ok ? "" : " error=", ok ? "" : err.c_str());
+      std::fflush(stderr);
+    }
+    if (const char* wpOut = std::getenv("G3DS_OG_BAKE_WAYPOINTS"); wpOut != nullptr && *wpOut != '\0') {
+      const char* colPath = std::getenv("G3DS_OG_COLLISION_CACHE");
+      std::vector<PortEngine::WaypointGroundQuery> freePos, startPos;
+      auto collect = [&](const auto& self, const zenkit::VirtualObject& v) -> void {
+        if (v.type == zenkit::VirtualObjectType::zCVobSpot)
+          freePos.push_back({v.position.x, v.position.y, v.position.z});
+        else if (v.type == zenkit::VirtualObjectType::zCVobStartpoint)
+          startPos.push_back({v.position.x, v.position.y, v.position.z});
+        for (const auto& c : v.children) if (c) self(self, *c);
+      };
+      for (const auto& r : world.world_vobs) if (r) collect(collect, *r);
+      std::string werr;
+      uint32_t wcount = 0;
+      const bool wok = colPath != nullptr && world.way_net &&
+                       PortEngine::bakeWaypointGround(*world.way_net, freePos, startPos, colPath, wpOut, &wcount, &werr);
+      std::fprintf(stderr, "waypoint ground: ok=%d count=%u%s%s\n", wok ? 1 : 0, wcount,
+                   wok ? "" : " error=", wok ? "" : werr.c_str());
+      std::fflush(stderr);
+    }
+#endif
     PortEngine::ogDiag("world parsed verts=%u idx=%u mats=%u vobs=%u ms=%.0f",
                        unsigned(world.world_mesh.vertices.size()),
                        unsigned(world.world_mesh.polygons.vertex_indices.size()),
                        unsigned(world.world_mesh.materials.size()),
                        unsigned(world.world_vobs.size()), g3::sys::timeMs() - tWorld);
+    {
+      const auto& bt = world.world_bsp_tree;
+      size_t sectorIndices = 0;
+      for (const auto& s : bt.sectors) sectorIndices += s.node_indices.size() + s.portal_polygon_indices.size();
+      PortEngine::ogDiag("world sizes bsp nodes=%u(%uB) polyIdx=%u leafPolys=%u leafNodes=%u lights=%u sectors=%u/%u portals=%u",
+                         unsigned(bt.nodes.size()), unsigned(bt.nodes.size()*sizeof(zenkit::BspNode)),
+                         unsigned(bt.polygon_indices.size()), unsigned(bt.leaf_polygons.size()),
+                         unsigned(bt.leaf_node_indices.size()), unsigned(bt.light_points.size()),
+                         unsigned(bt.sectors.size()), unsigned(sectorIndices),
+                         unsigned(bt.portal_polygon_indices.size()));
+      PortEngine::ogDiag("world sizes mesh verts=%u features=%u geometry=%u vIdx=%u matIdx=%u featIdx=%u lmIdx=%u flags=%u",
+                         unsigned(world.world_mesh.vertices.size()), unsigned(world.world_mesh.features.size()),
+                         unsigned(world.world_mesh.geometry.size()),
+                         unsigned(world.world_mesh.polygons.vertex_indices.size()),
+                         unsigned(world.world_mesh.polygons.material_indices.size()),
+                         unsigned(world.world_mesh.polygons.feature_indices.size()),
+                         unsigned(world.world_mesh.polygons.lightmap_indices.size()),
+                         unsigned(world.world_mesh.polygons.flags.size()));
+    }
     PortEngine::ogDiagMem("world zen loaded");
 
     loadProgress(20);
@@ -104,6 +375,13 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     const bool useLegacyWorld = PortEngine::legacyWorldEnabled();
     float legacyMn[3] = {0, 0, 0}, legacyMx[3] = {0, 0, 0};
     if (useLegacyWorld) {
+#ifdef __3DS__
+      if (collisionCache) {
+        const float* bmn = collisionCache->bbMin();
+        const float* bmx = collisionCache->bbMax();
+        for (int a = 0; a < 3; ++a) legacyMn[a] = bmn[a], legacyMx[a] = bmx[a];
+      } else
+#endif
       if (!worldMesh.vertices.empty()) {
         for (int a = 0; a < 3; ++a) legacyMn[a] = 1e30f, legacyMx[a] = -1e30f;
         for (const auto& v : worldMesh.vertices) {
@@ -138,7 +416,12 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     // ZenKit mesh before converting the VOB tree to keep the peak below the
     // console heap.
     const double tDyn = g3::sys::timeMs();
-    wdynamic.reset(new DynamicWorld(this,worldMesh));
+#ifdef __3DS__
+    if (collisionCache)
+      wdynamic.reset(new DynamicWorld(this,worldMesh,std::move(collisionCache),std::move(vobCollision)));
+    else
+#endif
+      wdynamic.reset(new DynamicWorld(this,worldMesh));
     PortEngine::ogDiag("world dynamic ms=%.0f", g3::sys::timeMs() - tDyn);
     PortEngine::ogDiagMem("world dynamic built");
     world.world_mesh = zenkit::Mesh();
@@ -208,15 +491,50 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     globFx.reset(new GlobalEffects(*this));
     wmatrix.reset(new WayMatrix(*this, *world.way_net));
     world.way_net.reset();
-    buf.reset();
     PortEngine::ogDiagMem("world before vobs");
     const double tVobs = g3::sys::timeMs();
-    for(auto& vob:world.world_vobs)
-      wobj.addRoot(vob,startup);
-    PortEngine::ogDiag("world vobs roots=%u ms=%.0f", unsigned(world.world_vobs.size()), g3::sys::timeMs() - tVobs);
+#ifdef __3DS__
+    if (streamVobs) {
+      const uint32_t vobOffset = PortEngine::legacyVobTreeOffset();
+      if (vobOffset == 0) throw std::runtime_error("missing VobTree stream offset");
+      buf->seek(0, zenkit::Whence::BEG);
+      auto ar = zenkit::ReadArchive::from(buf.get());
+      buf->seek(static_cast<ssize_t>(vobOffset), zenkit::Whence::BEG);
+      const int rootCount = ar->read_int();
+      ar.reset();
+      for (int i = 0; i < rootCount; ++i) {
+        const size_t rootPos = buf->tell();
+        // A fresh archive per root drops ZenKit's object cache (which keeps
+        // every parsed VObject alive) as soon as the root is converted.
+        buf->seek(0, zenkit::Whence::BEG);
+        auto rootAr = zenkit::ReadArchive::from(buf.get());
+        buf->seek(static_cast<ssize_t>(rootPos), zenkit::Whence::BEG);
+        auto root = zenkit::parse_vob_tree(*rootAr, gver);
+        if (root) {
+          wobj.addRoot(root, startup);
+          root.reset();
+        }
+        rootAr.reset();
+        if ((i % 4) == 3 || i + 1 == rootCount) {
+          PortEngine::ogDiag("world vob stream %d/%d", i + 1, rootCount);
+          PortEngine::ogDiagMem("vob stream");
+        }
+      }
+      PortEngine::ogDiag("world vobs streamed roots=%d ms=%.0f", rootCount, g3::sys::timeMs() - tVobs);
+      PortEngine::ogDiagMem("world vobs streamed");
+      buf.reset();
+    } else
+#endif
+    {
+      for(auto& vob:world.world_vobs)
+        wobj.addRoot(vob,startup);
+      PortEngine::ogDiag("world vobs roots=%u ms=%.0f", unsigned(world.world_vobs.size()), g3::sys::timeMs() - tVobs);
+    }
     // Vob trees copy everything they keep; release the raw ZenKit tree before
     // the way-network index is built so the tight 3DS heap has room.
     std::vector<std::shared_ptr<zenkit::VirtualObject>>().swap(world.world_vobs);
+    if (!streamVobs)
+      buf.reset();
     PortEngine::ogDiagMem("world after vobs");
     PortEngine::ogLoadStatsDump("world after vobs");
 
@@ -508,11 +826,51 @@ void World::tick(uint64_t dt) {
   static bool doTicks=true;
   if(!doTicks)
     return;
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+  static uint32_t dbgTick = 0;
+  const uint64_t t0 = g3::sys::timeMs();
+  wobj.tick(dt,dt);
+  const uint64_t t1 = g3::sys::timeMs();
+  wdynamic->tick(dt);
+  const uint64_t t2 = g3::sys::timeMs();
+  const auto* cc = wdynamic->collisionCachePtr();
+  if (dbgTick < 16 || (t2 - t0) > 500) {
+    if (cc != nullptr)
+      PortEngine::ogDiag("runtime.col tick=%u reads=%llu bytes=%llu evict=%llu hit=%llu miss=%llu msgS=%llu msgW=%llu msgM=%llu skip=%llu cached=%llu",
+                         unsigned(dbgTick), (unsigned long long)cc->readCalls(),
+                         (unsigned long long)cc->readBytes(), (unsigned long long)cc->evictionCount(),
+                         (unsigned long long)cc->cacheHits(), (unsigned long long)cc->cacheMisses(),
+                         (unsigned long long)cc->missSolidOnly(), (unsigned long long)cc->missWaterOnly(),
+                         (unsigned long long)cc->missMixed(), (unsigned long long)cc->layerSkipped(),
+                         (unsigned long long)cc->cachedBytes());
+    else
+      PortEngine::ogDiag("runtime.col tick=%u cache=none", unsigned(dbgTick));
+    const auto* vc = wdynamic->vobCollisionPtr();
+    if (vc != nullptr)
+      PortEngine::ogDiag("runtime.vob tick=%u reads=%llu bytes=%llu evict=%llu hit=%llu miss=%llu cached=%llu",
+                         unsigned(dbgTick), (unsigned long long)vc->kindReads(),
+                         (unsigned long long)vc->kindBytesRead(), (unsigned long long)vc->kindEvictions(),
+                         (unsigned long long)vc->kindHits(), (unsigned long long)vc->kindMisses(),
+                         (unsigned long long)vc->cachedKindBytes());
+  }
+  if(auto pl = player())
+    wsound.tick(*pl);
+  globFx->tick(dt);
+  const uint64_t t3 = g3::sys::timeMs();
+  if (dbgTick < 16 || (t3 - t0) > 500)
+    PortEngine::ogDiag("runtime.world tick=%u obj=%llu dyn=%llu fx=%llu colHit=%llu colMiss=%llu cap=%llu",
+                       unsigned(dbgTick), (unsigned long long)(t1 - t0),
+                       (unsigned long long)(t2 - t1), (unsigned long long)(t3 - t2),
+                       (unsigned long long)gOgColHits, (unsigned long long)gOgColMisses,
+                       (unsigned long long)gOgColCapsuleCalls);
+  ++dbgTick;
+#else
   wobj.tick(dt,dt);
   wdynamic->tick(dt);
   if(auto pl = player())
     wsound.tick(*pl);
   globFx->tick(dt);
+#endif
   }
 
 uint64_t World::tickCount() const {

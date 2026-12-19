@@ -18,12 +18,91 @@
 #include <cstdlib>
 #include <cstring>
 namespace {
+// Large save entries (the world item list is >1 MiB) cannot be grown as one
+// contiguous vector in the fragmented 3DS heap. Keep write entries in small
+// chunks and stream them into miniz through its read callback.
+constexpr size_t kEntryChunk = 32u * 1024u;
+struct EntryChunks {
+	std::vector<std::vector<uint8_t>> chunks;
+	size_t size = 0;
+	void clear() { chunks.clear(); size = 0; }
+};
+EntryChunks gEntryChunks;
+// Minimal stored-ZIP writer for the console. miniz's central directory and
+// read buffers need contiguous multi-megabyte allocations, which the
+// fragmented 3DS linear heap cannot provide late in a session.
+struct ZipOut {
+	uint32_t offset = 0, cdOffset = 0, entries = 0;
+	size_t cdSize = 0;
+	std::vector<std::vector<uint8_t>> cdChunks;
+	void clear() {
+		offset = cdOffset = cdSize = entries = 0;
+		cdChunks.clear();
+	}
+};
+ZipOut gZipOut;
+Tempest::ODevice* gZipOutDev = nullptr;
+void appendChunk(std::vector<std::vector<uint8_t>>& chunks, size_t& total, const void* data, size_t n) {
+	const uint8_t* src = static_cast<const uint8_t*>(data);
+	while (n != 0) {
+		if (chunks.empty() || chunks.back().size() == kEntryChunk)
+			chunks.emplace_back().reserve(kEntryChunk);
+		auto& c = chunks.back();
+		const size_t take = std::min(n, kEntryChunk - c.size());
+		c.insert(c.end(), src, src + take);
+		src += take; n -= take; total += take;
+	}
+}
+void put16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
+void put32(uint8_t* p, uint32_t v) { p[0]=uint8_t(v); p[1]=uint8_t(v>>8); p[2]=uint8_t(v>>16); p[3]=uint8_t(v>>24); }
+bool zipWrite(const void* data, size_t n) {
+	if (gZipOutDev == nullptr || gZipOut.offset + uint64_t(n) > 0x7FFFFFFFull) return false;
+	if (gZipOutDev->write(data, n) != n) return false;
+	gZipOut.offset += uint32_t(n);
+	return true;
+}
+void appendZipCentral(const char* name, uint32_t crc, uint32_t size, uint32_t localOffset) {
+	const size_t nlen = std::strlen(name);
+	uint8_t h[46] = {};
+	put32(h + 0, 0x02014b50u);
+	put16(h + 4, 20);
+	put16(h + 6, 20);
+	put16(h + 8, 0);
+	put16(h + 10, 0);
+	put16(h + 12, 0);
+	put16(h + 14, 0);
+	put32(h + 16, crc);
+	put32(h + 20, size);
+	put32(h + 24, size);
+	put16(h + 28, uint16_t(nlen));
+	put32(h + 42, localOffset);
+	appendChunk(gZipOut.cdChunks, gZipOut.cdSize, h, sizeof(h));
+	appendChunk(gZipOut.cdChunks, gZipOut.cdSize, name, nlen);
+}
+bool zipWriteDirectory(const char* name) {
+	const size_t nlen = std::strlen(name);
+	uint8_t h[30] = {};
+	put32(h + 0, 0x04034b50u);
+	put16(h + 4, 20);
+	put16(h + 26, uint16_t(nlen));
+	const uint32_t localOffset = gZipOut.offset;
+	if (!zipWrite(h, sizeof(h)) || !zipWrite(name, nlen)) return false;
+	appendZipCentral(name, 0, 0, localOffset);
+	++gZipOut.entries;
+	return true;
+}
 struct alignas(16) Mz3dsHdr { uint64_t magic; size_t size; uint64_t linear; };
 constexpr uint64_t kMz3dsMagic = 0x4D5A334453484452ull;
+alignas(16) uint8_t gZipIoBuf[MZ_ZIP_MAX_IO_BUF_SIZE];
+bool gZipIoBufInUse = false;
 void* mz3dsAlloc(void*, size_t items, size_t size) {
 	if (size != 0 && items > (size_t(-1) / size)) return nullptr;
 	const size_t bytes = items * size;
 	if (bytes > 0x7FFFF000u) return nullptr;
+	if (bytes == sizeof(gZipIoBuf) && !gZipIoBufInUse) {
+		gZipIoBufInUse = true;
+		return gZipIoBuf;
+	}
 	const size_t total = bytes + sizeof(Mz3dsHdr);
 	void* base = std::malloc(total);
 	uint64_t lin = 0;
@@ -41,6 +120,7 @@ void* mz3dsAlloc(void*, size_t items, size_t size) {
 }
 void mz3dsFree(void*, void* ptr) {
 	if (ptr == nullptr) return;
+	if (ptr == gZipIoBuf) { gZipIoBufInUse = false; return; }
 	auto* base = static_cast<uint8_t*>(ptr) - sizeof(Mz3dsHdr);
 	auto* h = reinterpret_cast<Mz3dsHdr*>(base);
 	if (h->magic != kMz3dsMagic) { std::free(ptr); return; }
@@ -117,25 +197,22 @@ Serialize::Serialize() {}
 //static uint64_t time0 = 0;
 
 Serialize::Serialize(Tempest::ODevice& fout) : fout(&fout) {
-  //time0 = Tempest::Application::tickCount();
 #ifdef __3DS__
-  entryBuf .reserve(64*1024);
+  gEntryChunks.clear();
+  gZipOut.clear();
+  gZipOutDev = &fout;
+  curOffset = 0;
+  return;
 #else
+  //time0 = Tempest::Application::tickCount();
   entryBuf .reserve(1*1024*1024);
-#endif
   entryName.reserve(256);
-
   impl.m_pWrite           = Serialize::writeFunc;
   impl.m_pIO_opaque       = this;
   impl.m_zip_type         = MZ_ZIP_TYPE_USER;
-#ifdef __3DS__
-  impl.m_pAlloc           = mz3dsAlloc;
-  impl.m_pFree            = mz3dsFree;
-  impl.m_pRealloc         = mz3dsRealloc;
-  impl.m_pAlloc_opaque    = nullptr;
-#endif
   if(!mz_zip_writer_init_v2(&impl, 0, 0))
     throw std::runtime_error("unable to create game archive");
+#endif
   }
 
 Serialize::Serialize(Tempest::IDevice& fin) : fin(&fin) {
@@ -164,6 +241,34 @@ Serialize::~Serialize() noexcept(false) {
     mz_zip_reader_end(&impl);
   if(fout==nullptr)
     return;
+#ifdef __3DS__
+  try {
+    closeEntry();
+    const uint32_t cdOffset = gZipOut.offset;
+    for (const auto& c : gZipOut.cdChunks)
+      if (!zipWrite(c.data(), c.size()))
+        throw std::runtime_error("unable to finalize game archive");
+    uint8_t eocd[22] = {};
+    put32(eocd + 0, 0x06054b50u);
+    put16(eocd + 8, uint16_t(gZipOut.entries));
+    put16(eocd + 10, uint16_t(gZipOut.entries));
+    put32(eocd + 12, uint32_t(gZipOut.cdSize));
+    put32(eocd + 16, cdOffset);
+    if (!zipWrite(eocd, sizeof(eocd)) || !fout->flush())
+      throw std::runtime_error("unable to finalize game archive");
+    gEntryChunks.clear();
+    gZipOut.clear();
+    gZipOutDev = nullptr;
+    }
+  catch(...) {
+    gEntryChunks.clear();
+    gZipOut.clear();
+    gZipOutDev = nullptr;
+    if(std::uncaught_exceptions()==0)
+      throw;
+    }
+  return;
+#else
   try {
     closeEntry();
     if(!mz_zip_writer_finalize_archive(&impl) || !fout->flush())
@@ -176,6 +281,7 @@ Serialize::~Serialize() noexcept(false) {
     return;
     }
   mz_zip_writer_end(&impl);
+#endif
   }
 
 std::string_view Serialize::worldName() const {
@@ -187,28 +293,47 @@ std::string_view Serialize::worldName() const {
 void Serialize::closeEntry() {
   if(fout==nullptr)
     return;
+#ifdef __3DS__
+  if(gEntryChunks.size==0) {
+    entryName.clear();
+    return;
+    }
+  const uint32_t size = uint32_t(gEntryChunks.size);
+  uint32_t crc = MZ_CRC32_INIT;
+  for (const auto& c : gEntryChunks.chunks)
+    crc = mz_crc32(crc, c.data(), c.size());
+  const size_t nlen = entryName.size();
+  if (nlen > 0xFFFFu) throw std::runtime_error("invalid save entry name");
+  const uint32_t localOffset = gZipOut.offset;
+  uint8_t h[30] = {};
+  put32(h + 0, 0x04034b50u);
+  put16(h + 4, 20);
+  put16(h + 26, uint16_t(nlen));
+  put32(h + 14, crc);
+  put32(h + 18, size);
+  put32(h + 22, size);
+  bool ok = zipWrite(h, sizeof(h)) && zipWrite(entryName.c_str(), nlen);
+  for (const auto& c : gEntryChunks.chunks)
+    if (ok) ok = zipWrite(c.data(), c.size());
+  if (ok) appendZipCentral(entryName.c_str(), crc, size, localOffset);
+  if (ok) ++gZipOut.entries;
+  gEntryChunks.clear();
+  entryName.clear();
+  if(!ok)
+    throw std::runtime_error("unable to write entry in game archive");
+  return;
+#endif
+#ifndef __3DS__
   if(entryBuf.empty())
     return;
 
-#ifdef __3DS__
-  // The 3DS heap is too tight for miniz's compressor state and the extra
-  // compressed copy; stored entries keep the save path compact in RAM.
-  mz_uint level  = MZ_NO_COMPRESSION;
-#else
   mz_uint level  = entryBuf.size()>256 ? MZ_BEST_SPEED : MZ_NO_COMPRESSION;
-#endif
   mz_bool status = mz_zip_writer_add_mem(&impl, entryName.c_str(), entryBuf.data(), entryBuf.size(), level);
   entryBuf .clear();
   entryName.clear();
-#ifdef __3DS__
-  if(entryBuf.capacity() > 128*1024) {
-    std::vector<uint8_t> small;
-    small.reserve(64*1024);
-    entryBuf.swap(small);
-  }
-#endif
   if(!status)
     throw std::runtime_error("unable to write entry in game archive");
+#endif
   }
 
 bool Serialize::implSetEntry(std::string_view fname) {
@@ -234,9 +359,14 @@ bool Serialize::implSetEntry(std::string_view fname) {
         entryName[i+1] = '\0';
         const auto it = outFileList.insert(entryName.c_str());
         if(it.second) {
+#ifdef __3DS__
+          if(!zipWriteDirectory(entryName.c_str()))
+            throw std::runtime_error("unable to allocate entry in game archive");
+#else
           mz_bool status = mz_zip_writer_add_mem(&impl, entryName.c_str(), NULL, 0, MZ_NO_COMPRESSION);
           if(!status)
             throw std::runtime_error("unable to allocate entry in game archive");
+#endif
           }
         entryName[i+1] = prev;
         }
@@ -286,6 +416,22 @@ uint32_t Serialize::implDirectorySize(std::string_view e) {
 void Serialize::writeBytes(const void* buf, size_t sz) {
   if(sz==0)
     return;
+#ifdef __3DS__
+  if(fout!=nullptr) {
+    const uint8_t* src = static_cast<const uint8_t*>(buf);
+    while(sz!=0) {
+      if(gEntryChunks.chunks.empty() || gEntryChunks.chunks.back().size()==kEntryChunk)
+        gEntryChunks.chunks.emplace_back().reserve(kEntryChunk);
+      auto& c = gEntryChunks.chunks.back();
+      const size_t take = std::min(sz, kEntryChunk - c.size());
+      c.insert(c.end(), src, src + take);
+      src += take;
+      sz  -= take;
+      gEntryChunks.size += take;
+      }
+    return;
+    }
+#endif
   size_t at = entryBuf.size();
   entryBuf.resize(entryBuf.size()+sz);
   std::memcpy(&entryBuf[at],buf,sz);
@@ -397,7 +543,13 @@ void Serialize::implWrite(const Tempest::Pixmap& p) {
 
 void Serialize::implWrite(const Tempest::Pixmap& p, const char* ext) {
   std::vector<uint8_t> tmp;
+#ifdef __3DS__
+  // The save preview is empty/tiny in the port, and 4 MiB cannot be
+  // allocated contiguously at frame time.
+  tmp.reserve(64*1024);
+#else
   tmp.reserve(4*1024*1024);
+#endif
   Tempest::MemWriter w{tmp};
   p.save(w, ext);
   writeBytes(tmp.data(),tmp.size());

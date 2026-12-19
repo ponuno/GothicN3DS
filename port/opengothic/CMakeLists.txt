@@ -120,6 +120,8 @@ add_library(g3og_port OBJECT
     src/baked_model.cpp
     src/og_runtime.cpp
     src/og_world.cpp
+    src/og_collision.cpp
+    src/og_vob_collision.cpp
     src/og_loadstats.cpp
     src/og_terrain.cpp
     src/og_ui.cpp

@@ -7,12 +7,27 @@
 #include <algorithm>
 #include <unordered_set>
 
+#ifdef __3DS__
+#include "og_legacy.h"
+#include "og_diag.h"
+#endif
+
 namespace zenkit {
 	[[maybe_unused]] static constexpr auto MESH_VERSION_G1 = 9;
 	static constexpr auto MESH_VERSION_G2 = 265;
 
 #ifdef __3DS__
 	static const std::vector<std::uint32_t>* g3dsLeafPolygons = nullptr;
+	static const std::vector<std::uint8_t>*  g3dsLeafPolygonMask = nullptr;
+
+	static bool g3dsIsLeafPolygon(std::uint32_t index) {
+		if (g3dsLeafPolygonMask != nullptr)
+			return (index >> 3) < g3dsLeafPolygonMask->size() &&
+			       ((*g3dsLeafPolygonMask)[index >> 3] & std::uint8_t(1u << (index & 7))) != 0;
+		if (g3dsLeafPolygons != nullptr)
+			return std::binary_search(g3dsLeafPolygons->begin(), g3dsLeafPolygons->end(), index);
+		return false;
+	}
 #endif
 
 	enum class MeshChunkType : std::uint16_t {
@@ -37,6 +52,7 @@ namespace zenkit {
 	void Mesh::load(Read* r, std::vector<std::uint32_t> const& leaf_polygons, bool force_wide_indices) {
 #ifdef __3DS__
 		g3dsLeafPolygons = &leaf_polygons;
+		g3dsLeafPolygonMask = nullptr;
 		this->load(r, force_wide_indices);
 		g3dsLeafPolygons = nullptr;
 #else
@@ -44,6 +60,15 @@ namespace zenkit {
 		this->triangulate(leaf_polygons);
 #endif
 	}
+
+#ifdef __3DS__
+	void Mesh::load(Read* r, std::vector<std::uint8_t> const& leaf_polygon_mask, bool force_wide_indices) {
+		g3dsLeafPolygonMask = &leaf_polygon_mask;
+		g3dsLeafPolygons = nullptr;
+		this->load(r, force_wide_indices);
+		g3dsLeafPolygonMask = nullptr;
+	}
+#endif
 
 	void Mesh::load(Read* r, bool force_wide_indices) {
 		std::uint16_t version {};
@@ -77,6 +102,7 @@ namespace zenkit {
 			    }
 			    case MeshChunkType::VERTICES:
 				    this->vertices.resize(c->read_uint());
+				    PortEngine::ogDiag("mesh vertices n=%u", unsigned(this->vertices.size()));
 
 				    for (auto& vertex : this->vertices) {
 					    vertex = c->read_vec3();
@@ -84,6 +110,13 @@ namespace zenkit {
 
 				    break;
 			    case MeshChunkType::FEATURES:
+#ifdef __3DS__
+				    // The Legacy renderer draws the landscape from legacy.pak;
+				    // OpenGothic only needs the collision mesh here. Skipping the
+				    // feature array avoids a multi-megabyte allocation.
+				    if (PortEngine::legacyWorldEnabled())
+					    break;
+#endif
 				    this->features.resize(c->read_uint());
 
 				    for (auto& feature : this->features) {
@@ -95,71 +128,99 @@ namespace zenkit {
 				    break;
 			    case MeshChunkType::POLYGONS: {
 #ifdef __3DS__
-				    if (g3dsLeafPolygons != nullptr) {
-					    auto poly_count = c->read_uint();
-					    const auto& leaves = *g3dsLeafPolygons;
-					    auto& poly = this->polygons;
-					    if (poly.vertex_indices.capacity() == 0) {
-						    const size_t est = this->vertices.size() > 0 ? this->vertices.size() * 6 : 65536;
-						    poly.vertex_indices.reserve(est);
-						    poly.feature_indices.reserve(est);
-						    poly.material_indices.reserve(est / 3 + 64);
-						    poly.lightmap_indices.reserve(est / 3 + 64);
-						    poly.flags.reserve(est / 3 + 64);
-					    }
+				    if (g3dsLeafPolygons != nullptr || g3dsLeafPolygonMask != nullptr) {
+					    const bool legacy = PortEngine::legacyWorldEnabled();
+					    const bool has_wide_indices = (version == MESH_VERSION_G2) || force_wide_indices;
+					    const size_t chunkStart = c->tell();
+					    PortEngine::ogDiag("mesh polygons begin pos=%u", unsigned(chunkStart));
 					    std::vector<std::uint32_t> tv, tf;
-					    for (std::uint32_t i = 0; i < poly_count; ++i) {
-						    const std::uint16_t material = c->read_ushort();
-						    const std::int16_t lightmap = c->read_short();
-						    (void)c->read_float();
-						    (void)c->read_vec3();
-						    PolygonFlagSet pflags;
-						    if (version == MESH_VERSION_G2) {
-							    std::uint8_t flags = c->read_ubyte();
-							    pflags.is_portal = (flags & 0b00000011) >> 0;
-							    pflags.is_occluder = (flags & 0b00000100) >> 2;
-							    pflags.is_sector = (flags & 0b00001000) >> 3;
-							    pflags.should_relight = (flags & 0b00010000) >> 4;
-							    pflags.is_outdoor = (flags & 0b00100000) >> 5;
-							    pflags.is_ghost_occluder = (flags & 0b01000000) >> 6;
-							    pflags.is_dynamically_lit = (flags & 0b10000000) >> 7;
-							    pflags.sector_index = c->read_short();
-						    } else {
-							    std::uint8_t flags1 = c->read_ubyte();
-							    std::uint8_t flags2 = c->read_ubyte();
-							    pflags.is_portal = (flags1 & 0b00000011) >> 0;
-							    pflags.is_occluder = (flags1 & 0b00000100) >> 2;
-							    pflags.is_sector = (flags1 & 0b00001000) >> 3;
-							    pflags.is_lod = (flags1 & 0b00010000) >> 4;
-							    pflags.is_outdoor = (flags1 & 0b00100000) >> 5;
-							    pflags.is_ghost_occluder = (flags1 & 0b01000000) >> 6;
-							    pflags.normal_axis = ((flags1 & 0b10000000) >> 7) | (flags2 & 0b00000001);
-							    pflags.sector_index = c->read_short();
+					    auto readPolygons = [&](auto&& emit) {
+						    const auto poly_count = c->read_uint();
+						    for (std::uint32_t i = 0; i < poly_count; ++i) {
+							    const std::uint16_t material = c->read_ushort();
+							    const std::int16_t lightmap = c->read_short();
+							    (void)c->read_float();
+							    (void)c->read_vec3();
+							    PolygonFlagSet pflags;
+							    if (version == MESH_VERSION_G2) {
+								    std::uint8_t flags = c->read_ubyte();
+								    pflags.is_portal = (flags & 0b00000011) >> 0;
+								    pflags.is_occluder = (flags & 0b00000100) >> 2;
+								    pflags.is_sector = (flags & 0b00001000) >> 3;
+								    pflags.should_relight = (flags & 0b00010000) >> 4;
+								    pflags.is_outdoor = (flags & 0b00100000) >> 5;
+								    pflags.is_ghost_occluder = (flags & 0b01000000) >> 6;
+								    pflags.is_dynamically_lit = (flags & 0b10000000) >> 7;
+								    pflags.sector_index = c->read_short();
+							    } else {
+								    std::uint8_t flags1 = c->read_ubyte();
+								    std::uint8_t flags2 = c->read_ubyte();
+								    pflags.is_portal = (flags1 & 0b00000011) >> 0;
+								    pflags.is_occluder = (flags1 & 0b00000100) >> 2;
+								    pflags.is_sector = (flags1 & 0b00001000) >> 3;
+								    pflags.is_lod = (flags1 & 0b00010000) >> 4;
+								    pflags.is_outdoor = (flags1 & 0b00100000) >> 5;
+								    pflags.is_ghost_occluder = (flags1 & 0b01000000) >> 6;
+								    pflags.normal_axis = ((flags1 & 0b10000000) >> 7) | (flags2 & 0b00000001);
+								    pflags.sector_index = c->read_short();
+							    }
+							    const auto vertex_count = c->read_ubyte();
+							    tv.resize(vertex_count);
+							    tf.resize(vertex_count);
+							    for (int32_t j = 0; j < vertex_count; ++j) {
+								    tv[std::size_t(j)] = has_wide_indices ? c->read_uint() : c->read_ushort();
+								    tf[std::size_t(j)] = c->read_uint();
+							    }
+							    if (vertex_count < 3 || pflags.is_portal || pflags.is_ghost_occluder || pflags.is_outdoor)
+								    continue;
+							    if (!g3dsIsLeafPolygon(i))
+								    continue;
+							    for (std::uint32_t b = 2; b < vertex_count; ++b)
+								    emit(tv[0], tv[1], tv[b], tf[0], tf[1], tf[b], material, lightmap, pflags);
 						    }
-						    const auto vertex_count = c->read_ubyte();
-						    const bool has_wide_indices = (version == MESH_VERSION_G2) || force_wide_indices;
-						    tv.resize(vertex_count);
-						    tf.resize(vertex_count);
-						    for (int32_t j = 0; j < vertex_count; ++j) {
-							    tv[std::size_t(j)] = has_wide_indices ? c->read_uint() : c->read_ushort();
-							    tf[std::size_t(j)] = c->read_uint();
-						    }
-						    if (vertex_count < 3 || pflags.is_portal || pflags.is_ghost_occluder || pflags.is_outdoor)
-							    continue;
-						    if (!std::binary_search(leaves.begin(), leaves.end(), i))
-							    continue;
-						    for (std::uint32_t b = 2; b < vertex_count; ++b) {
-							    poly.vertex_indices.push_back(tv[0]);
-							    poly.vertex_indices.push_back(tv[1]);
-							    poly.vertex_indices.push_back(tv[b]);
-							    poly.feature_indices.push_back(tf[0]);
-							    poly.feature_indices.push_back(tf[1]);
-							    poly.feature_indices.push_back(tf[b]);
-							    poly.material_indices.push_back(material);
+					    };
+					    // ZenKit's original reserve(poly_count * 3) is too small
+					    // for quads and other fans, so the vector doubles a
+					    // second time (30.5 MB) while the old buffer is still
+					    // alive. Count the exact triangle total first.
+					    size_t triCount = 0;
+					    readPolygons([&](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+					                     std::uint32_t, std::uint32_t, std::uint16_t, std::int16_t,
+					                     const PolygonFlagSet&) { ++triCount; });
+					    const size_t chunkEnd = c->tell();
+					    PortEngine::ogDiag("mesh polygons pass1 tri=%u end=%u", unsigned(triCount), unsigned(chunkEnd));
+					    auto& poly = this->polygons;
+					    poly.vertex_indices.clear();
+					    poly.vertex_indices.reserve(triCount * 3);
+					    poly.material_indices.clear();
+					    poly.material_indices.reserve(triCount);
+					    if (!legacy) {
+						    poly.feature_indices.clear();
+						    poly.feature_indices.reserve(triCount * 3);
+						    poly.lightmap_indices.clear();
+						    poly.lightmap_indices.reserve(triCount);
+						    poly.flags.clear();
+						    poly.flags.reserve(triCount);
+					    }
+					    c->seek(static_cast<ssize_t>(chunkStart), Whence::BEG);
+					    readPolygons([&](std::uint32_t v0, std::uint32_t v1, std::uint32_t v2,
+					                     std::uint32_t f0, std::uint32_t f1, std::uint32_t f2,
+					                     std::uint16_t material, std::int16_t lightmap,
+					                     const PolygonFlagSet& pflags) {
+						    poly.vertex_indices.push_back(v0);
+						    poly.vertex_indices.push_back(v1);
+						    poly.vertex_indices.push_back(v2);
+						    poly.material_indices.push_back(material);
+						    if (!legacy) {
+							    poly.feature_indices.push_back(f0);
+							    poly.feature_indices.push_back(f1);
+							    poly.feature_indices.push_back(f2);
 							    poly.lightmap_indices.push_back(lightmap);
 							    poly.flags.push_back(pflags);
 						    }
-					    }
+					    });
+					    c->seek(static_cast<ssize_t>(chunkEnd), Whence::BEG);
+					    PortEngine::ogDiag("mesh polygons pass2 idx=%u mats=%u", unsigned(poly.vertex_indices.size()), unsigned(poly.material_indices.size()));
 					    break;
 				    }
 #endif
@@ -220,6 +281,10 @@ namespace zenkit {
 				    break;
 			    }
 			    case MeshChunkType::LIGHTMAPS_SHARED: {
+#ifdef __3DS__
+				    if (PortEngine::legacyWorldEnabled())
+					    break;
+#endif
 				    auto texture_count = c->read_uint();
 
 				    std::vector<std::shared_ptr<Texture>> lightmap_textures {};
@@ -244,6 +309,10 @@ namespace zenkit {
 				    break;
 			    }
 			    case MeshChunkType::LIGHTMAPS: {
+#ifdef __3DS__
+				    if (PortEngine::legacyWorldEnabled())
+					    break;
+#endif
 				    auto lightmap_count = c->read_uint();
 
 				    for (std::uint32_t i = 0; i < lightmap_count; ++i) {

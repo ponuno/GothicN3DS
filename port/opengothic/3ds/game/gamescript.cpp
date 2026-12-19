@@ -18,9 +18,18 @@
 #include "utils/fileutil.h"
 #include "commandline.h"
 #include "gothic.h"
+#include "og_diag.h"
 #include "og_loadstats.h"
+#ifdef __3DS__
+#include "sys.h"
+#endif
 
 using namespace Tempest;
+
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+static uint64_t gOgInvokeMs = 0;
+static uint32_t gOgInvokeCount = 0;
+#endif
 
 static const std::shared_ptr<zenkit::INpc> noNpcRef;
 size_t gOgZsDead=0, gOgZsUnconscious=0, gOgZsTalk=0, gOgZsAttack=0, gOgZsMmAttack=0;
@@ -710,6 +719,7 @@ void GameScript::initDialogs() {
   }
 
 void GameScript::loadDialogOU() {
+  speech.outputUnits = DialogIndex{};
   // Based on https://github.com/auronen/Gothic-2-localization mod,
   // at least in G2 .BIN should have a priority
   const std::string prefix = std::string(Gothic::inst().defaultOutputUnits());
@@ -722,6 +732,8 @@ void GameScript::loadDialogOU() {
     if(Resources::hasFile(OU)) {
       std::unique_ptr<zenkit::Read> read;
       auto zen = Resources::openReader(OU, read);
+      if(speech.outputUnits.load(read,zen))
+        return;
       dialogs = std::move(*zen->read_object<zenkit::CutsceneLibrary>(version));
       return;
       }
@@ -730,6 +742,8 @@ void GameScript::loadDialogOU() {
     if(segment!=std::string::npos && Resources::hasFile(OU.substr(segment+1))) {
       std::unique_ptr<zenkit::Read> read;
       auto zen = Resources::openReader(OU.substr(segment+1), read);
+      if(speech.outputUnits.load(read,zen))
+        return;
       dialogs = std::move(*zen->read_object<zenkit::CutsceneLibrary>(version));
       return;
       }
@@ -788,8 +802,10 @@ void GameScript::initializeInstanceNpc(const std::shared_ptr<zenkit::INpc>& npc,
       ++st.npcRoutine.count;
       }
     }
-  if((st.npcInit.count % 512)==0)
+  if((st.npcInit.count % 512)==0) {
     PortEngine::ogLoadStatsDump("npc");
+    PortEngine::ogDiagMem("npc");
+    }
   }
 
 void GameScript::initializeInstanceItem(const std::shared_ptr<zenkit::IItem>& item, size_t instance) {
@@ -856,7 +872,7 @@ void GameScript::loadVar(Serialize &fin) {
         int v = 0;
         for(unsigned j = 0; j < size; ++j) {
           fin.read(v);
-          if (s != nullptr && !s->is_member() && !s->is_const()) {
+          if (s != nullptr && !s->is_member() && !s->is_const() && !s->is_generated()) {
             s->set_int(v, uint16_t(j));
             }
           }
@@ -873,7 +889,7 @@ void GameScript::loadVar(Serialize &fin) {
         float v = 0;
         for (unsigned j = 0; j < size; ++j) {
           fin.read(v);
-          if (s != nullptr && !s->is_member() && !s->is_const()) {
+          if (s != nullptr && !s->is_member() && !s->is_const() && !s->is_generated()) {
             s->set_float(v, uint16_t(j));
             }
           }
@@ -890,7 +906,7 @@ void GameScript::loadVar(Serialize &fin) {
         std::string v;
         for (unsigned j = 0; j < size; ++j) {
           fin.read(v);
-          if (s != nullptr && !s->is_member() && !s->is_const()) {
+          if (s != nullptr && !s->is_member() && !s->is_const() && !s->is_generated()) {
             s->set_string(v, uint16_t(j));
             }
           }
@@ -965,6 +981,10 @@ const QuestLog& GameScript::questLog() const {
 
 void GameScript::saveSym(Serialize &fout, zenkit::DaedalusSymbol& i) {
   auto& w = world();
+  if(i.is_generated()) {
+    fout.write(uint32_t(zenkit::DaedalusDataType::VOID));
+    return;
+    }
   switch(i.type()) {
     case zenkit::DaedalusDataType::INT:
       if(i.count()>0 && !i.is_member() && !i.is_const()){
@@ -1036,6 +1056,9 @@ void GameScript::saveSym(Serialize &fout, zenkit::DaedalusSymbol& i) {
   }
 
 void GameScript::fixNpcPosition(Npc& npc, float angle0, float distBias) {
+#ifdef __3DS__
+  OgProf _p(46);
+#endif
   auto& dyn  = *world().physic();
   auto  pos0 = npc.position();
 
@@ -1353,6 +1376,13 @@ void GameScript::invokeState(const std::shared_ptr<zenkit::INpc>& hnpc, const st
 int GameScript::invokeState(Npc* npc, Npc* oth, Npc* vic, ScriptFn fn) {
   if(!fn.isValid())
     return 0;
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+  const uint64_t prof0 = g3::sys::timeMs();
+  struct ProfAdd final {
+    uint64_t t0;
+    ~ProfAdd() { gOgInvokeMs += g3::sys::timeMs() - t0; ++gOgInvokeCount; }
+  } profGuard {prof0};
+#endif
   if(oth==nullptr){
     // oth=npc; //FIXME: PC_Levelinspektor?
     }
@@ -1738,12 +1768,26 @@ bool GameScript::searchScheme(std::string_view sc, std::string_view listName) {
 
 zenkit::DaedalusVm GameScript::createVm(Gothic& gothic) {
   auto lang   = gothic.settingsGetI("GAME", "language");
+  PortEngine::ogDiagMem("createVm before load");
   auto script = gothic.loadScript(gothic.defaultGameDatFile(), ScriptLang(lang));
+  PortEngine::ogDiagMem("createVm script loaded");
+  const auto& syms = script.symbols();
+  size_t nameBytes = 0, longNames = 0;
+  for (const auto& sym : syms) {
+    const size_t sz = sym.name().size();
+    nameBytes += sz;
+    if (sz >= 16) ++longNames;
+  }
+  PortEngine::ogDiag("script symbols=%u name=%u long=%u symSize=%u text=%u",
+                     unsigned(syms.size()), unsigned(nameBytes), unsigned(longNames),
+                     unsigned(sizeof(zenkit::DaedalusSymbol)), unsigned(script.size()));
   auto exef   = zenkit::DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS;
   if(DirectMemory::isRequired(script)) {
     exef |= zenkit::DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER;
     }
-  return zenkit::DaedalusVm(std::move(script), exef);
+  zenkit::DaedalusVm vm(std::move(script), exef);
+  PortEngine::ogDiagMem("createVm vm built");
+  return vm;
   }
 
 bool GameScript::hasSymbolName(std::string_view name) {
@@ -1755,6 +1799,18 @@ uint64_t GameScript::tickCount() const {
   }
 
 void GameScript::tick(uint64_t dt) {
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+  if (gOgInvokeCount != 0) {
+    static uint32_t dbgTick = 0;
+    PortEngine::ogDiag("runtime.invoke tick=%u count=%u ms=%llu",
+                       unsigned(dbgTick), unsigned(gOgInvokeCount), (unsigned long long)gOgInvokeMs);
+    ++dbgTick;
+    gOgInvokeCount = 0;
+    gOgInvokeMs = 0;
+  }
+  if (gOgExtCount != 0 || gOgExtMs > 0.0)
+    ogExtProfDumpReset();
+#endif
   speech.tick(tickCount());
   if(dma!=nullptr)
     dma->tick(dt);

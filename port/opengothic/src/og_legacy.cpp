@@ -1,3 +1,4 @@
+#include <cerrno>
 #include "og_legacy.h"
 
 #include "og_diag.h"
@@ -37,6 +38,8 @@ namespace PortEngine {
 namespace {
 
 bool gLegacyWorldEnabled = false;
+bool gLegacyVobStreaming = false;
+uint32_t gLegacyVobTreeOffset = 0;
 
 std::string legacyWorldStem(std::string_view raw) {
 	std::string s(raw);
@@ -58,6 +61,10 @@ u32 legacyFreeLinear() { return u32(linearSpaceFree()); }
 
 bool legacyWorldEnabled() { return gLegacyWorldEnabled; }
 void setLegacyWorldEnabled(bool on) { gLegacyWorldEnabled = on; }
+bool legacyVobStreaming() { return gLegacyVobStreaming; }
+void setLegacyVobStreaming(bool on) { gLegacyVobStreaming = on; }
+void setLegacyVobTreeOffset(uint32_t offset) { gLegacyVobTreeOffset = offset; }
+uint32_t legacyVobTreeOffset() { return gLegacyVobTreeOffset; }
 
 g3::Mat4 legacyViewFromOpenGothic(const float view[16]) {
 	g3::Mat4 r {};
@@ -293,14 +300,18 @@ struct LegacyScene::Impl {
 		c.visibility = s.visibility != 0;
 		c.farDistance = s.farCm();
 		c.farFillNear = s.farFill != 0;
-		c.maxLoadsPerFrame = console ? 1u : 4u;
-		c.maxTextureLoadsPerFrame = console ? 4u : 16u;
-		c.readAheadChunks = console ? 2u : 0u;
-		c.maxInFlight = console ? 2u : 1u;
-		c.background = console;
-		c.worker = console;
-		c.memoryBudget = console ? (10u << 20) : (64u << 20);
-		c.memoryReserve = console ? (7u << 20) : 0u;
+		// Console: the background loader thread would open a second copy of
+		// the archive and compete for the non-thread-safe console heap; run
+		// the loader on the main thread instead and pull a few chunks per
+		// frame.
+		c.maxLoadsPerFrame = console ? 4u : 4u;
+		c.maxTextureLoadsPerFrame = console ? 8u : 16u;
+		c.readAheadChunks = 0u;
+		c.maxInFlight = 1u;
+		c.background = false;
+		c.worker = false;
+		c.memoryBudget = console ? (6u << 20) : (64u << 20);
+		c.memoryReserve = console ? (2u << 20) : 0u;
 #ifdef __3DS__
 		c.freeMemory = console ? legacyFreeLinear : nullptr;
 #else
@@ -334,7 +345,22 @@ bool LegacyScene::probe(const char* pakPath, std::string_view worldName) {
 bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3::Settings& settings, bool console) {
 	close();
 	if (pakPath == nullptr || *pakPath == '\0') return false;
+#ifdef __3DS__
+	{
+		errno = 0;
+		FILE* dbg = std::fopen(pakPath, "rb");
+		const int e0 = errno;
+		if (dbg != nullptr) std::fclose(dbg);
+		ogDiag("legacy preopen fopen=%d errno=%d lin=%u", dbg != nullptr ? 1 : 0, e0, unsigned(linearSpaceFree()));
+	}
+#endif
 	if (!impl_->pak.open(pakPath)) {
+#ifdef __3DS__
+		const int e1 = errno;
+		void* pm = std::malloc(800000);
+		ogDiag("legacy: pak open failed errno=%d lin=%u malloc=%d", e1, unsigned(linearSpaceFree()), pm != nullptr ? 1 : 0);
+		if (pm != nullptr) std::free(pm);
+#endif
 		ogDiag("legacy: cannot open pak %s", pakPath);
 		return false;
 	}
@@ -355,10 +381,10 @@ bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3
 	// config that already has the desired background/budget settings.
 	{
 		g3::StreamConfig& c = impl_->world.config();
-		c.background = console;
-		c.worker = console;
-		c.memoryBudget = console ? (10u << 20) : (64u << 20);
-		c.memoryReserve = console ? (7u << 20) : 0u;
+		c.background = false;
+		c.worker = false;
+		c.memoryBudget = console ? (6u << 20) : (64u << 20);
+		c.memoryReserve = console ? (2u << 20) : 0u;
 #ifdef __3DS__
 		c.freeMemory = console ? legacyFreeLinear : nullptr;
 #endif
@@ -405,6 +431,13 @@ void LegacyScene::applySettings(const g3::Settings& settings) {
 void LegacyScene::preload(float eyeX, float eyeY, float eyeZ) {
 	if (!impl_ || !impl_->active) return;
 	impl_->world.preload(g3::Vec3 {eyeX, eyeY, eyeZ});
+#ifdef __3DS__
+	const g3::WorldStats& st = impl_->world.stats();
+	ogDiag("legacy preload cam=%.0f/%.0f/%.0f loaded=%u pend=%u res=%u bud=%u fail=%u allocRej=%u budRej=%u lin=%u",
+	       double(eyeX), double(eyeY), double(eyeZ), unsigned(st.chunksLoaded), unsigned(st.chunksPending),
+	       unsigned(st.residentBytes), unsigned(st.budgetBytes), unsigned(st.loadFailures),
+	       unsigned(st.allocRejects), unsigned(st.budgetRejects), unsigned(linearSpaceFree()));
+#endif
 }
 
 void LegacyScene::update(const float eye[3], const g3::Settings& settings, uint32_t timeMs) {
@@ -413,6 +446,18 @@ void LegacyScene::update(const float eye[3], const g3::Settings& settings, uint3
 	const g3::Vec3 cam {eye[0], eye[1], eye[2]};
 	impl_->world.update(cam);
 	impl_->world.config().waterGlint = settings.waterGlint();
+#ifdef __3DS__
+	static uint32_t dbgUpd = 0;
+	if (dbgUpd < 12) {
+		const g3::WorldStats& st = impl_->world.stats();
+		ogDiag("legacy update %u cam=%.0f/%.0f/%.0f loaded=%u pend=%u inflight=%u res=%u bud=%u fail=%u allocRej=%u budRej=%u evict=%u lin=%u",
+		       unsigned(dbgUpd), double(eye[0]), double(eye[1]), double(eye[2]), unsigned(st.chunksLoaded),
+		       unsigned(st.chunksPending), unsigned(st.chunksInFlight), unsigned(st.residentBytes),
+		       unsigned(st.budgetBytes), unsigned(st.loadFailures), unsigned(st.allocRejects),
+		       unsigned(st.budgetRejects), unsigned(st.evictions), unsigned(linearSpaceFree()));
+		++dbgUpd;
+	}
+#endif
 }
 
 void LegacyScene::drawSky(float cameraX, float cameraY, float cameraZ, float radius, float hour, uint32_t timeMs) {

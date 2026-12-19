@@ -21,16 +21,19 @@
 #include "resources.h"
 #include "game/playercontrol.h"
 #include "game/gametime.h"
+#include "game/inventory.h"
 #include "ui/dialogmenu.h"
 #include "ui/inventorymenu.h"
 #include "utils/keycodec.h"
 #include "world/focus.h"
 #include "world/objects/interactive.h"
+#include "world/objects/item.h"
 #include "world/objects/npc.h"
 #include "world/world.h"
 #include "g3ds/math.h"
 #include "sys.h"
 #include "og_diag.h"
+#include "og_collision.h"
 
 #include "utils/fileutil.h"
 #include <Tempest/CommandBuffer>
@@ -61,6 +64,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <new>
+#include <atomic>
 #include <unistd.h>
 // newlib has no pthread_setname_np; OpenGothic's Workers only uses it for
 // debugger-visible thread names. The declaration is in compat/og_3ds_compat.h.
@@ -69,17 +73,34 @@ extern "C" char* fake_heap_start;
 extern "C" char* fake_heap_end;
 
 static s64 gOgLogT0 = 0;
+static FILE* gOgLogFile = nullptr;
+static char  gOgLogBuf[4096];
+static size_t gOgLogPending = 0;
 static void ogLog3ds(const char* fmt, ...) {
-	FILE* f = std::fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
-	if (f == nullptr) return;
-	if (gOgLogT0 == 0) gOgLogT0 = osGetTime();
-	std::fprintf(f, "[%lld] ", (long long)(osGetTime() - gOgLogT0));
+	if (gOgLogFile == nullptr) {
+		gOgLogFile = std::fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
+		if (gOgLogFile == nullptr) return;
+		std::setvbuf(gOgLogFile, gOgLogBuf, _IOFBF, sizeof(gOgLogBuf));
+	}
+	char line[1024];
 	va_list ap;
 	va_start(ap, fmt);
-	std::vfprintf(f, fmt, ap);
+	std::vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
-	std::fputc('\n', f);
-	std::fclose(f);
+	if (gOgLogT0 == 0) gOgLogT0 = osGetTime();
+	std::fprintf(gOgLogFile, "[%lld] %s\n", (long long)(osGetTime() - gOgLogT0), line);
+	gOgLogPending += std::strlen(line) + 16;
+	const bool hot = std::strstr(line, "start") != nullptr ||
+	                 std::strstr(line, "run:") != nullptr ||
+	                 std::strstr(line, "mem ") != nullptr ||
+	                 std::strstr(line, "exception") != nullptr ||
+	                 std::strstr(line, "failed") != nullptr ||
+	                 std::strstr(line, "runtime.") != nullptr ||
+	                 std::strstr(line, "legacy") != nullptr;
+	if (hot || gOgLogPending >= 4096) {
+		std::fflush(gOgLogFile);
+		gOgLogPending = 0;
+	}
 }
 #define OG_LOG(...) ogLog3ds(__VA_ARGS__)
 #else
@@ -99,8 +120,203 @@ void  __real_free(void*);
 std::size_t __real_malloc_usable_size(void*);
 }
 namespace {
+std::atomic<uint32_t> gLinFbCount {0};
+std::atomic<uint32_t> gLinFbBytes {0};
+std::atomic<uint32_t> gLinFbLive  {0};
+std::atomic<uint32_t> gLinFbMax   {0};
+std::atomic<uint32_t> gLinFbSmall {0};
+std::atomic<uint32_t> gLinFbMid   {0};
+std::atomic<uint32_t> gLinFbLarge {0};
+struct FbSite {
+	void*    pc    = nullptr;
+	uint32_t count = 0;
+	uint32_t bytes = 0;
+	uint32_t max   = 0;
+	uint32_t live  = 0;
+};
+FbSite   gFbSites[64];
+uint32_t gFbSiteCount = 0;
+
+uint32_t noteLinFallback(void* pc, std::size_t sz) {
+	gLinFbCount.fetch_add(1, std::memory_order_relaxed);
+	gLinFbBytes.fetch_add(uint32_t(sz), std::memory_order_relaxed);
+	gLinFbLive.fetch_add(uint32_t(sz), std::memory_order_relaxed);
+	uint32_t prev = gLinFbMax.load(std::memory_order_relaxed);
+	while (uint32_t(sz) > prev && !gLinFbMax.compare_exchange_weak(prev, uint32_t(sz), std::memory_order_relaxed)) {}
+	if (sz < 1024) gLinFbSmall.fetch_add(1, std::memory_order_relaxed);
+	else if (sz < 8192) gLinFbMid.fetch_add(1, std::memory_order_relaxed);
+	else gLinFbLarge.fetch_add(1, std::memory_order_relaxed);
+
+	uint32_t idx = 0;
+	for (; idx < gFbSiteCount; ++idx)
+		if (gFbSites[idx].pc == pc) break;
+	if (idx == gFbSiteCount) {
+		if (gFbSiteCount >= 64) return 0xFFFFFFFFu;
+		gFbSites[idx].pc = pc;
+		++gFbSiteCount;
+	}
+	gFbSites[idx].count++;
+	gFbSites[idx].bytes += uint32_t(sz);
+	gFbSites[idx].live  += uint32_t(sz);
+	if (sz > gFbSites[idx].max) gFbSites[idx].max = uint32_t(sz);
+	return idx;
+}
+void releaseLinSite(uint32_t idx, std::size_t sz) {
+	gLinFbLive.fetch_sub(uint32_t(sz), std::memory_order_relaxed);
+	if (idx < gFbSiteCount && idx < 64) {
+		const uint32_t v = gFbSites[idx].live;
+		gFbSites[idx].live = v > sz ? v - uint32_t(sz) : 0;
+	}
+}
+void dumpFbSites() {
+	bool shown[64] = {};
+	for (uint32_t n = 0; n < 24; ++n) {
+		int32_t best = -1;
+		for (uint32_t i = 0; i < gFbSiteCount; ++i)
+			if (!shown[i] && gFbSites[i].live != 0 && (best < 0 || gFbSites[i].live > gFbSites[best].live))
+				best = int32_t(i);
+		if (best < 0) break;
+		shown[best] = true;
+		const FbSite& s = gFbSites[best];
+		ogLog3ds("fbsite %08x live=%u count=%u bytes=%u max=%u", unsigned(reinterpret_cast<uintptr_t>(s.pc)),
+		         unsigned(s.live), unsigned(s.count), unsigned(s.bytes), unsigned(s.max));
+	}
+}
+
+// Tiny static pool for allocations up to 512 bytes when the fragmented main
+// heap cannot serve them. It also lets libctru's linearAlloc allocate its
+// bookkeeping through wrapped malloc even when the main heap is exhausted.
+constexpr std::size_t kTinyMax       = 512;
+constexpr std::size_t kTinyPoolBytes = 192u * 1024u;
+alignas(16) std::uint8_t gTinyPool[kTinyPoolBytes];
+struct alignas(16) TinyHdr {
+	uint32_t size;
+	uint32_t cls;
+	TinyHdr* nextFree;
+	uint32_t pad;
+};
+static_assert(sizeof(TinyHdr) == 16);
+constexpr uint32_t kTinyBlock[5] = {32, 64, 128, 256, 512};
+TinyHdr* gTinyFree[5] = {};
+std::size_t gTinyUsed = 0;
+std::atomic_flag gTinyLock = ATOMIC_FLAG_INIT;
+
+struct TinyGuard {
+	TinyGuard() {
+		while (gTinyLock.test_and_set(std::memory_order_acquire)) {}
+	}
+	~TinyGuard() { gTinyLock.clear(std::memory_order_release); }
+};
+inline bool isTinyPtr(const void* p) {
+	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+	const uintptr_t lo = reinterpret_cast<uintptr_t>(gTinyPool);
+	return a >= lo && a < lo + kTinyPoolBytes;
+}
+void* tinyAlloc(std::size_t sz) {
+	if (sz == 0 || sz > kTinyMax) return nullptr;
+	uint32_t cls = 0;
+	while (cls < 5 && kTinyBlock[cls] < sz + sizeof(TinyHdr)) ++cls;
+	if (cls >= 5) return nullptr;
+	TinyGuard guard;
+	TinyHdr* h = gTinyFree[cls];
+	if (h != nullptr) {
+		gTinyFree[cls] = h->nextFree;
+	} else {
+		if (gTinyUsed + kTinyBlock[cls] > kTinyPoolBytes) return nullptr;
+		h = reinterpret_cast<TinyHdr*>(gTinyPool + gTinyUsed);
+		gTinyUsed += kTinyBlock[cls];
+	}
+	h->size = uint32_t(sz);
+	h->cls  = cls;
+	h->nextFree = nullptr;
+	return h + 1;
+}
+void tinyFree(void* p) {
+	TinyGuard guard;
+	TinyHdr* h = static_cast<TinyHdr*>(p) - 1;
+	const uint32_t cls = h->cls;
+	if (cls < 5) {
+		h->nextFree = gTinyFree[cls];
+		gTinyFree[cls] = h;
+	}
+}
+std::size_t tinySize(void* p) {
+	return (static_cast<TinyHdr*>(p) - 1)->size;
+}
+
+// libctru's linearAlloc takes a 20-byte rbtree node from malloc for every
+// allocation it makes. Once the main heap is fragmented and the tiny pool is
+// full, that malloc must not recurse back into linearAlloc (it used to fail
+// and make every linearAlloc return null with megabytes free). Keep a static
+// reserve for these small bookkeeping allocations.
+constexpr std::size_t kBookBlock   = 64;
+constexpr std::size_t kBookPayload = kBookBlock - sizeof(TinyHdr);
+constexpr std::size_t kBookCount   = 4096;
+constexpr std::size_t kBookReserve = 640; // used only for libctru linearAlloc nodes
+constexpr std::size_t kBookNormal  = kBookCount - kBookReserve;
+alignas(16) std::uint8_t gBookPool[kBookBlock * kBookCount];
+TinyHdr* gBookFree = nullptr;
+TinyHdr* gBookFreeReserve = nullptr;
+std::size_t gBookUsed = 0;
+std::size_t gBookUsedReserve = 0;
+thread_local std::size_t gLinBusyDepth = 0;
+std::atomic_flag gBookLock = ATOMIC_FLAG_INIT;
+struct BookGuard {
+	BookGuard() { while (gBookLock.test_and_set(std::memory_order_acquire)) {} }
+	~BookGuard() { gBookLock.clear(std::memory_order_release); }
+};
+inline bool isBookPtr(const void* p) {
+	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+	const uintptr_t lo = reinterpret_cast<uintptr_t>(gBookPool);
+	return a >= lo && a < lo + sizeof(gBookPool);
+}
+void* bookAlloc(std::size_t sz, bool reserve = false) {
+	if (sz == 0 || sz > kBookPayload) return nullptr;
+	BookGuard guard;
+	if (reserve) {
+		TinyHdr* h = gBookFreeReserve;
+		if (h != nullptr) {
+			gBookFreeReserve = h->nextFree;
+		} else {
+			if (gBookUsedReserve + kBookBlock > kBookReserve * kBookBlock) return nullptr;
+			h = reinterpret_cast<TinyHdr*>(gBookPool + kBookNormal * kBookBlock + gBookUsedReserve);
+			gBookUsedReserve += kBookBlock;
+		}
+		h->size = uint32_t(sz);
+		h->cls  = 1;
+		h->nextFree = nullptr;
+		return h + 1;
+	}
+	TinyHdr* h = gBookFree;
+	if (h != nullptr) {
+		gBookFree = h->nextFree;
+	} else {
+		if (gBookUsed + kBookBlock > kBookNormal * kBookBlock) return nullptr;
+		h = reinterpret_cast<TinyHdr*>(gBookPool + gBookUsed);
+		gBookUsed += kBookBlock;
+	}
+	h->size = uint32_t(sz);
+	h->cls  = 0;
+	h->nextFree = nullptr;
+	return h + 1;
+}
+void bookFree(void* p) {
+	BookGuard guard;
+	TinyHdr* h = static_cast<TinyHdr*>(p) - 1;
+	if (h->cls == 1) {
+		h->nextFree = gBookFreeReserve;
+		gBookFreeReserve = h;
+	} else {
+		h->nextFree = gBookFree;
+		gBookFree = h;
+	}
+}
+std::size_t bookSize(void* p) {
+	return (static_cast<TinyHdr*>(p) - 1)->size;
+}
+
 constexpr uint64_t kLinAllocMagic = 0x4C494E414C4C4F43ull;
-struct alignas(16) LinAllocHdr { uint64_t magic; uint32_t size; uint32_t pad; };
+struct alignas(16) LinAllocHdr { uint64_t magic; uint32_t size; uint32_t site; };
 inline bool isLinearPtr(const void* p) {
 	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
 	const uintptr_t lo = reinterpret_cast<uintptr_t>(__ctru_linear_heap);
@@ -108,14 +324,20 @@ inline bool isLinearPtr(const void* p) {
 }
 inline uint8_t* linAllocRaw(std::size_t sz) {
 	if (sz > 0x7FFFF000u) return nullptr;
+	// libctru allocates linear pool bookkeeping through wrapped malloc.
+	// If that allocation fails, let linearAlloc roll back instead of recursing.
+	static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+	if (busy.test_and_set()) return nullptr;
 	// Keep some linear space for GPU mesh/texture uploads.
-	if (linearSpaceFree() < sz + sizeof(LinAllocHdr) + 256u * 1024u) return nullptr;
-	void* base = linearAlloc(sz + sizeof(LinAllocHdr));
+	void* base = nullptr;
+	if (linearSpaceFree() >= sz + sizeof(LinAllocHdr) + 256u * 1024u)
+		base = linearAlloc(sz + sizeof(LinAllocHdr));
+	busy.clear();
 	if (!base) return nullptr;
 	auto* h = static_cast<LinAllocHdr*>(base);
 	h->magic = kLinAllocMagic;
 	h->size  = uint32_t(sz);
-	h->pad   = 0;
+	h->site  = 0xFFFFFFFFu;
 	return static_cast<uint8_t*>(base) + sizeof(LinAllocHdr);
 }
 inline uint8_t* linBaseOf(void* p) {
@@ -126,6 +348,17 @@ inline bool isOurLinearPtr(void* p) {
 	auto* h = reinterpret_cast<LinAllocHdr*>(linBaseOf(p));
 	return h->magic == kLinAllocMagic;
 }
+void* portAlloc(std::size_t sz, void* pc) {
+	if (sz == 0) sz = 1;
+	void* p = __real_malloc(sz);
+	if (!p) p = tinyAlloc(sz);
+	if (!p && sz <= kBookPayload) p = bookAlloc(sz, gLinBusyDepth != 0);
+	if (!p) {
+		p = linAllocRaw(sz);
+		if (p) reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->site = noteLinFallback(pc, sz);
+	}
+	return p;
+}
 }
 
 // The console caps the ordinary heap at 96 MiB (OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN).
@@ -133,10 +366,7 @@ inline bool isOurLinearPtr(void* p) {
 // Route failed malloc-family calls there too, not just operator new: SignalStorage,
 // Pixmap and Mem32 allocate with malloc/realloc directly and throw std::bad_alloc.
 extern "C" void* __wrap_malloc(std::size_t sz) {
-	if (sz == 0) sz = 1;
-	void* p = __real_malloc(sz);
-	if (!p) p = linAllocRaw(sz);
-	return p;
+	return portAlloc(sz, __builtin_return_address(0));
 }
 extern "C" void* __wrap_calloc(std::size_t n, std::size_t sz) {
 	if (n != 0 && sz > std::size_t(-1) / n) return nullptr;
@@ -144,21 +374,48 @@ extern "C" void* __wrap_calloc(std::size_t n, std::size_t sz) {
 	const std::size_t cn = n ? n : 1, cs = sz ? sz : 1;
 	void* p = __real_calloc(cn, cs);
 	if (!p) {
-		p = linAllocRaw(total ? total : 1);
-		if (p) std::memset(p, 0, total ? total : 1);
+		const std::size_t need = total ? total : 1;
+		if (need <= kTinyMax) {
+			p = tinyAlloc(need);
+			if (p) std::memset(p, 0, need);
+		}
+		if (!p && need <= kBookPayload) {
+			p = bookAlloc(need, gLinBusyDepth != 0);
+			if (p) std::memset(p, 0, need);
+		}
+		if (!p) {
+			p = linAllocRaw(need);
+			if (p) {
+				std::memset(p, 0, need);
+				reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->site =
+				    noteLinFallback(__builtin_return_address(0), total);
+			}
+		}
 	}
 	return p;
 }
 extern "C" void __wrap_free(void* p) {
 	if (!p) return;
-	if (isOurLinearPtr(p)) { linearFree(linBaseOf(p)); return; }
+	if (isOurLinearPtr(p)) {
+		auto* h = reinterpret_cast<LinAllocHdr*>(linBaseOf(p));
+		const uint32_t site = h->site;
+		const std::size_t sz = h->size;
+		h->magic = 0;
+		releaseLinSite(site, sz);
+		linearFree(h);
+		return;
+	}
+	if (isBookPtr(p)) { bookFree(p); return; }
+	if (isTinyPtr(p)) { tinyFree(p); return; }
 	__real_free(p);
 }
 extern "C" void* __wrap_realloc(void* p, std::size_t sz) {
 	if (!p) return __wrap_malloc(sz);
 	if (sz == 0) { __wrap_free(p); return nullptr; }
-	if (isOurLinearPtr(p)) {
-		const std::size_t old = reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size;
+	if (isOurLinearPtr(p) || isTinyPtr(p) || isBookPtr(p)) {
+		const std::size_t old = isOurLinearPtr(p)
+		    ? reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size
+		    : (isBookPtr(p) ? bookSize(p) : tinySize(p));
 		void* np = __wrap_malloc(sz);
 		if (!np) return nullptr;
 		std::memcpy(np, p, old < sz ? old : sz);
@@ -168,20 +425,36 @@ extern "C" void* __wrap_realloc(void* p, std::size_t sz) {
 	void* np = __real_realloc(p, sz);
 	if (np) return np;
 	const std::size_t old = __real_malloc_usable_size(p);
-	void* lp = linAllocRaw(sz);
-	if (!lp) return nullptr;
-	if (old) std::memcpy(lp, p, old < sz ? old : sz);
+	np = __wrap_malloc(sz);
+	if (!np) return nullptr;
+	if (old) std::memcpy(np, p, old < sz ? old : sz);
 	__real_free(p);
-	return lp;
+	return np;
 }
 extern "C" std::size_t __wrap_malloc_usable_size(void* p) {
 	if (!p) return 0;
 	if (isOurLinearPtr(p)) return reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size;
+	if (isBookPtr(p)) return bookSize(p);
+	if (isTinyPtr(p)) return tinySize(p);
 	return __real_malloc_usable_size(p);
 }
+extern "C" void* __real_linearAlloc(std::size_t);
+extern "C" void* __wrap_linearAlloc(std::size_t sz) {
+	struct BusyGuard {
+		BusyGuard() { ++gLinBusyDepth; }
+		~BusyGuard() { --gLinBusyDepth; }
+	} guard;
+	return __real_linearAlloc(sz);
+}
 void* operator new(std::size_t sz) {
-	void* p = std::malloc(sz ? sz : 1);
-	if (!p) throw std::bad_alloc();
+	void* p = portAlloc(sz ? sz : 1, __builtin_return_address(0));
+	if (!p) {
+		ogLog3ds("alloc: new fail size=%u lin=%u book=%u/%u reserve=%u/%u",
+		         unsigned(sz), unsigned(linearSpaceFree()), unsigned(gBookUsed),
+		         unsigned(kBookNormal * kBookBlock), unsigned(gBookUsedReserve),
+		         unsigned(kBookReserve * kBookBlock));
+		throw std::bad_alloc();
+	}
 	return p;
 }
 void* operator new[](std::size_t sz) { return operator new(sz); }
@@ -192,6 +465,14 @@ void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 #endif
 
 namespace PortEngine {
+
+namespace {
+float wrapDeg(float a) {
+	while (a > 180.0f) a -= 360.0f;
+	while (a < -180.0f) a += 360.0f;
+	return a;
+}
+}
 
 void ogDiag(const char* fmt, ...) {
 	char buf[512];
@@ -210,9 +491,34 @@ void ogDiagMem(const char* tag) {
 #ifdef __3DS__
 	const struct mallinfo mi = mallinfo();
 	const char* brk = static_cast<const char*>(sbrk(0));
-	ogDiag("mem %-24s arena=%u used=%u free=%u heap=%u brk=%u", tag, unsigned(mi.arena),
-	       unsigned(mi.uordblks), unsigned(mi.fordblks),
-	       unsigned(fake_heap_end - fake_heap_start), unsigned(brk - fake_heap_start));
+	uint32_t tinyFree = 0;
+	for (auto* h : gTinyFree) for (; h != nullptr; h = h->nextFree) ++tinyFree;
+	uint32_t bookFree = 0;
+	for (auto* h = gBookFree; h != nullptr; h = h->nextFree) ++bookFree;
+	ogDiag("mem %-24s arena=%u used=%u free=%u heap=%u brk=%u lin=%u/%u ord=%u fb=%u/%u/%u/%u/%u/%u live=%u tiny=%u/%u/%u bk=%u/%u/%u",
+	       tag, unsigned(mi.arena), unsigned(mi.uordblks), unsigned(mi.fordblks),
+	       unsigned(fake_heap_end - fake_heap_start), unsigned(brk - fake_heap_start),
+	       unsigned(linearSpaceFree()), unsigned(__ctru_linear_heap_size), unsigned(mi.ordblks),
+	       unsigned(gLinFbCount.load(std::memory_order_relaxed)),
+	       unsigned(gLinFbBytes.load(std::memory_order_relaxed)),
+	       unsigned(gLinFbMax.load(std::memory_order_relaxed)),
+	       unsigned(gLinFbSmall.load(std::memory_order_relaxed)),
+	       unsigned(gLinFbMid.load(std::memory_order_relaxed)),
+	       unsigned(gLinFbLarge.load(std::memory_order_relaxed)),
+	       unsigned(gLinFbLive.load(std::memory_order_relaxed)),
+	       unsigned(gTinyUsed), unsigned(tinyFree), unsigned(kTinyPoolBytes),
+	       unsigned(gBookUsed), unsigned(bookFree), unsigned(sizeof(gBookPool)));
+	if (std::strcmp(tag, "npc") == 0 ||
+	    std::strcmp(tag, "session after initScripts") == 0 ||
+	    std::strcmp(tag, "session done") == 0)
+		dumpFbSites();
+	if (std::strcmp(tag, "main frame") == 0) {
+		static int mainFrameDumps = 0;
+		if (mainFrameDumps < 3) {
+			++mainFrameDumps;
+			dumpFbSites();
+		}
+	}
 #else
 	(void)tag;
 #endif
@@ -246,6 +552,7 @@ struct OpenGothicRuntime::Impl {
 	OpenGothicPresenter presenter;
 	std::unique_ptr<LegacyScene> legacy;
 	std::string legacyPak;
+	std::string collisionDir;
 	bool legacyWanted = true;
 	g3::Settings settings;
 	g3::Menu menu;
@@ -260,9 +567,202 @@ struct OpenGothicRuntime::Impl {
 	unsigned fpsFrames = 0;
 	bool active = false;
 	uint32_t prevButtons = 0;
+	// Legacy-style control state (see tick): synthetic key presses for the
+	// D-pad combos, analog axes held as OpenGothic actions and the ZR target lock.
+	bool synthAction = false, synthLeft = false, synthRight = false, synthForward = false, synthBack = false;
+	bool bowMageChord = false, parryChord = false, parrySynthAction = false;
+	bool analogFwd = false, analogBack = false, analogStrafeL = false, analogStrafeR = false;
+	Npc* lockedTarget = nullptr;
+	const World* lockWorld = nullptr;
+	bool targetFlickArmed = true;
+	bool pendingFocusToggle = false;
+	float lookIdle = 10.0f;
 	std::string cachedWorld;
 	uint32_t cachedNpcs = 0;
 	bool cachedHero = false;
+
+	void clearControlState() {
+		synthAction = synthLeft = synthRight = synthForward = synthBack = false;
+		bowMageChord = parryChord = parrySynthAction = false;
+		analogFwd = analogBack = analogStrafeL = analogStrafeR = false;
+		lockedTarget = nullptr;
+		lockWorld = nullptr;
+		targetFlickArmed = true;
+		pendingFocusToggle = false;
+		lookIdle = 10.0f;
+	}
+
+	void cycleWeapon(Gothic& g) {
+		if (!playerControl) return;
+		Npc* pl = g.player();
+		if (pl == nullptr) return;
+		struct Choice { int kind; int slot; };
+		Choice list[10];
+		int n = 0;
+		if (pl->currentMeleeWeapon() != nullptr) list[n++] = {0, 0};
+		if (pl->currentRangedWeapon() != nullptr) list[n++] = {1, 0};
+		for (int i = 0; i < 8; ++i)
+			if (pl->inventory().currentSpell(uint8_t(i)) != nullptr) list[n++] = {2, i};
+		const WeaponState ws = pl->weaponState();
+		if (n == 0) {
+			// Legacy: no arms - empty hands alone take out the fists.
+			if (ws == WeaponState::NoWeapon) {
+				playerControl->onKeyPressed(KeyCodec::WeaponMele, Tempest::KeyEvent::K_NoKey, KeyCodec::Mapping::Primary);
+				playerControl->onKeyReleased(KeyCodec::WeaponMele, KeyCodec::Mapping::Primary);
+			}
+			return;
+		}
+		int cur = -1;
+		if (ws == WeaponState::W1H || ws == WeaponState::W2H) {
+			for (int k = 0; k < n; ++k) if (list[k].kind == 0) { cur = k; break; }
+		} else if (ws == WeaponState::Bow || ws == WeaponState::CBow) {
+			for (int k = 0; k < n; ++k) if (list[k].kind == 1) { cur = k; break; }
+		} else if (ws == WeaponState::Mage) {
+			const uint8_t s = pl->inventory().currentSpellSlot();
+			if (s >= 3 && s <= 10)
+				for (int k = 0; k < n; ++k)
+					if (list[k].kind == 2 && list[k].slot == int(s) - 3) { cur = k; break; }
+		}
+		const int next = cur < 0 ? 0 : (n > 1 ? (cur + 1) % n : -1);
+		if (next < 0) return;
+		const Choice& c = list[next];
+		KeyCodec::Action act = KeyCodec::WeaponMele;
+		if (c.kind == 1) act = KeyCodec::WeaponBow;
+		else if (c.kind == 2) act = KeyCodec::Action(int(KeyCodec::WeaponMage3) + c.slot);
+		// OpenGothic treats WeaponMele while the fists are up as "put away".
+		// Close the fists first so the melee weapon is actually drawn.
+		if (c.kind == 0 && ws == WeaponState::Fist) pl->closeWeapon(true);
+		playerControl->onKeyPressed(act, Tempest::KeyEvent::K_NoKey, KeyCodec::Mapping::Primary);
+		playerControl->onKeyReleased(act, KeyCodec::Mapping::Primary);
+	}
+
+	void stepSpell(Gothic& g, int dir) {
+		if (!playerControl) return;
+		Npc* pl = g.player();
+		if (pl == nullptr) return;
+		uint8_t slots[8];
+		int n = 0;
+		for (uint8_t i = 0; i < 8; ++i)
+			if (pl->inventory().currentSpell(i) != nullptr) slots[n++] = i;
+		if (n == 0) return;
+		const uint8_t s = pl->inventory().currentSpellSlot();
+		int cur = -1;
+		if (s >= 3 && s <= 10)
+			for (int k = 0; k < n; ++k) if (slots[k] == uint8_t(s) - 3) cur = k;
+		int next = cur < 0 ? (dir > 0 ? 0 : n - 1) : cur + (dir > 0 ? 1 : -1);
+		if (next < 0) next += n;
+		if (next >= n) next -= n;
+		if (next == cur) return;
+		const KeyCodec::Action act = KeyCodec::Action(int(KeyCodec::WeaponMage3) + slots[next]);
+		playerControl->onKeyPressed(act, Tempest::KeyEvent::K_NoKey, KeyCodec::Mapping::Primary);
+		playerControl->onKeyReleased(act, KeyCodec::Mapping::Primary);
+	}
+
+	Npc* pickTarget(World* w, Npc* pl, Npc* except = nullptr) {
+		if (!w || !pl) return nullptr;
+		const Tempest::Vec3 p0 = pl->position();
+		const float facing = pl->rotation();
+		constexpr float kMaxDist = 1500.0f;
+		for (int pass = 0; pass < 2; ++pass) {
+			const bool wantEnemy = (pass == 0);
+			Npc* best = nullptr;
+			float bestScore = 1e9f;
+			const uint32_t count = w->npcCount();
+			for (uint32_t i = 0; i < count; ++i) {
+				Npc* n = w->npcById(i);
+				if (n == nullptr || n == pl || n == except || n->isPlayer() || n->isDown()) continue;
+				if (pl->isEnemy(*n) != wantEnemy) continue;
+				const Tempest::Vec3 d = n->position() - p0;
+				if (std::fabs(d.y) > 300.0f) continue;
+				const float dist2 = d.x * d.x + d.z * d.z;
+				if (dist2 > kMaxDist * kMaxDist) continue;
+				const float angle = std::atan2(d.z, d.x) * 57.2957795f;
+				const float da = std::fabs(wrapDeg(angle - facing));
+				if (da > 60.0f) continue;
+				const float score = da + std::sqrt(dist2) * 0.02f;
+				if (score < bestScore) { bestScore = score; best = n; }
+			}
+			if (best != nullptr) return best;
+		}
+		return nullptr;
+	}
+
+	void switchTarget(World* w, Camera* cam, Npc* pl, int dir) {
+		if (!w || !lockedTarget || !cam || !pl) return;
+		// Pick the nearest target on the requested side of the screen, as
+		// Legacy's pickTarget does for a C-stick flick.
+		Tempest::Matrix4x4 vp = cam->viewProj();
+		Tempest::Vec3 basePos = lockedTarget->centerPosition();
+		vp.project(basePos);
+		const Tempest::Vec3 p0 = pl->position();
+		Npc* best = nullptr;
+		float bestScore = 1e9f;
+		const uint32_t count = w->npcCount();
+		for (uint32_t i = 0; i < count; ++i) {
+			Npc* n = w->npcById(i);
+			if (n == nullptr || n == pl || n == lockedTarget || n->isPlayer() || n->isDown()) continue;
+			const Tempest::Vec3 d = n->position() - p0;
+			const float dist2 = d.x * d.x + d.y * d.y + d.z * d.z;
+			if (dist2 > 2500.0f * 2500.0f) continue;
+			Tempest::Vec3 sp = n->centerPosition();
+			vp.project(sp);
+			if (sp.z <= 0.0f || std::fabs(sp.x) > 1.0f || std::fabs(sp.y) > 1.0f) continue;
+			const float side = sp.x - basePos.x;
+			if (dir > 0 ? side <= 0.0f : side >= 0.0f) continue;
+			const float score = std::fabs(side) + std::sqrt(dist2) * 0.00001f;
+			if (score < bestScore) { bestScore = score; best = n; }
+		}
+		if (best != nullptr) lockedTarget = best;
+	}
+
+	void toggleTargetLock(Gothic& g) {
+		Npc* pl = g.player();
+		World* w = g.world();
+		if (pl == nullptr || w == nullptr) { lockedTarget = nullptr; return; }
+		if (lockedTarget != nullptr) { lockedTarget = nullptr; return; }
+		if (pl->weaponState() == WeaponState::NoWeapon || pl->isDown()) return;
+		Npc* target = pickTarget(w, pl);
+		if (target == nullptr) {
+			Focus f = playerControl ? playerControl->focus() : Focus{};
+			if (f.npc != nullptr && f.npc != pl && !f.npc->isDown()) {
+				const Tempest::Vec3 d = f.npc->position() - pl->position();
+				if (d.x * d.x + d.y * d.y + d.z * d.z <= 2500.0f * 2500.0f) target = f.npc;
+			}
+		}
+		if (target != nullptr) {
+			lockedTarget = target;
+			targetFlickArmed = true;
+			pl->setTarget(lockedTarget);
+		}
+	}
+
+	void updateTargetLock(Gothic& g, const OpenGothicInput& in, uint64_t dt) {
+		Npc* pl = g.player();
+		World* w = g.world();
+		if (pl == nullptr || w == nullptr || pl->isDown()) { lockedTarget = nullptr; return; }
+		if (lockWorld != w) { lockWorld = w; lockedTarget = nullptr; targetFlickArmed = true; }
+		if (lockedTarget != nullptr) {
+			bool valid = !lockedTarget->isDown() && pl->weaponState() != WeaponState::NoWeapon;
+			if (valid) {
+				const Tempest::Vec3 d = lockedTarget->position() - pl->position();
+				valid = d.x * d.x + d.y * d.y + d.z * d.z <= 2500.0f * 2500.0f;
+			}
+			if (!valid) lockedTarget = nullptr;
+		}
+		if (lockedTarget == nullptr) return;
+		if (targetFlickArmed && std::fabs(in.lookX) > 0.7f) {
+			switchTarget(w, g.camera(), pl, in.lookX > 0.0f ? 1 : -1);
+			targetFlickArmed = false;
+		} else if (std::fabs(in.lookX) < 0.3f) {
+			targetFlickArmed = true;
+		}
+		if (lockedTarget != nullptr) {
+			pl->setTarget(lockedTarget);
+			const Tempest::Vec3 d = lockedTarget->position() - pl->position();
+			if (!pl->isAttackAnim())
+				pl->rotateTo(d.x, d.z, 360.0f, AnimationSolver::TurnType::Std, dt);
+		}
+	}
 #ifdef __3DS__
 	std::vector<uint8_t> npcAnimVisible;
 	std::vector<Interactive*> animatedInteractives;
@@ -302,9 +802,20 @@ struct OpenGothicRuntime::Impl {
 			const Tempest::Vec3 pos = npc->position();
 			const float dx = pos.x - eye.x, dy = pos.y - eye.y, dz = pos.z - eye.z;
 			const float d2 = dx * dx + dy * dy + dz * dz;
-			const bool near = hero || (d2 <= npcLim2 && sphereVisible(pos, 250.0f));
+			const bool inRange = hero || (d2 <= npcLim2);
 			const bool was = npcAnimVisible[i] != 0;
-			npcAnimVisible[i] = near ? 1 : 0;
+			if (!inRange) {
+				// Legacy draws distant characters from the baked world/legacy
+				// models; drop their per-bone sampling buffers until they come
+				// back into range.
+				if (was) {
+					npcAnimVisible[i] = 0;
+					npc->releaseLegacyPoseSamples();
+				}
+				continue;
+			}
+			const bool near = hero || sphereVisible(pos, 250.0f);
+			npcAnimVisible[i] = 1; // keeps samples while in range but outside the view
 			if (!near) continue;
 			npc->updateAnimation(dt, !was);
 		}
@@ -404,9 +915,22 @@ struct OpenGothicRuntime::Impl {
 		std::error_code ec;
 		std::filesystem::create_directories(saveDir, ec);
 		const std::string tmp = path + ".tmp";
-		// Release renderer caches before serializing: the 3DS heap is very tight
-		// and a save needs transient memory; caches rebuild on the next frame.
+		// Release renderer caches and the Legacy preload before serializing:
+		// the 3DS heap is very tight and a save needs transient memory; both
+		// rebuild on the next frame.
 		presenter.reset();
+#ifdef __3DS__
+		const bool hadLegacy = (legacy != nullptr);
+		const std::string legacyWorld = cachedWorld;
+		if (legacy != nullptr) {
+			legacy->close();
+			legacy.reset();
+			setLegacyPresenter(false);
+		}
+		if (sess->world() != nullptr && sess->world()->physic() != nullptr)
+			sess->world()->physic()->releasePhysicsCaches();
+#endif
+		bool saved = false;
 		try {
 			{
 				Tempest::WFile f(tmp);
@@ -420,17 +944,23 @@ struct OpenGothicRuntime::Impl {
 			std::filesystem::rename(tmp, path, ec);
 			if (ec) {
 				OG_LOG("save: rename failed %s: %s", path.c_str(), ec.message().c_str());
-				return false;
-			}
+				}
+			else {
+				saved = true;
+				}
 		} catch (const std::exception& e) {
 			OG_LOG("save failed %s: %s", slot.data(), e.what());
 			std::filesystem::remove(tmp, ec);
-			return false;
 		} catch (...) {
 			OG_LOG("save failed %s: unknown", slot.data());
 			std::filesystem::remove(tmp, ec);
-			return false;
 		}
+#ifdef __3DS__
+		if (hadLegacy)
+			openLegacyForWorld(legacyWorld);
+#endif
+		if (!saved)
+			return false;
 		OG_LOG("save ok %s (%s)", slot.data(), path.c_str());
 		return true;
 	}
@@ -505,6 +1035,7 @@ struct OpenGothicRuntime::Impl {
 		if (inventory) inventory->onWorldChanged();
 		if (dialogs) dialogs->onWorldChanged();
 		if (playerControl) playerControl->clearInput();
+		clearControlState();
 		refreshWorldInfo();
 		menu.open(g3::Menu::PAGE_MAIN);
 		menu.close();
@@ -544,6 +1075,7 @@ struct OpenGothicRuntime::Impl {
 		keyCodec.reset();
 		prevButtons = 0;
 		actionSwallowed = false;
+		clearControlState();
 		// GameSession lives inside Gothic (Gothic::setGame): release it while
 		// Gothic::instance is still valid (session/world destructors use it).
 		music.reset();
@@ -607,6 +1139,7 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	impl_->portUi.reset();
 	impl_->actionSwallowed = false;
 	impl_->prevButtons = 0;
+	impl_->clearControlState();
 	impl_->active = false;
 	impl_->cachedWorld.clear();
 	impl_->cachedNpcs = 0;
@@ -623,6 +1156,16 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	if (!impl_->settingsPath.empty()) impl_->settings.load(impl_->settingsPath.c_str());
 	impl_->settings.sanitize();
 	if (impl_->legacy) impl_->legacy->applySettings(impl_->settings);
+	impl_->collisionDir.clear();
+	if (cfg.collisionDir != nullptr && *cfg.collisionDir) {
+		impl_->collisionDir = cfg.collisionDir;
+	} else if (cfg.legacyPakPath != nullptr && *cfg.legacyPakPath) {
+		std::string p = cfg.legacyPakPath;
+		const size_t sep = p.find_last_of("/\\");
+		impl_->collisionDir = (sep == std::string::npos ? std::string(".") : p.substr(0, sep)) + "/collision";
+	}
+	PortEngine::setCollisionCacheDir(impl_->collisionDir.c_str());
+	if (!impl_->collisionDir.empty()) OG_LOG("start: collision dir %s", impl_->collisionDir.c_str());
 	g3::setLanguage(impl_->settings.language);
 	OG_LOG("start: pak=%s vfsRoot=%s world=%s %ux%u",
 	       cfg.pakPath ? cfg.pakPath : "(null)", cfg.vfsRoot ? cfg.vfsRoot : "(null)",
@@ -758,6 +1301,13 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		impl_->portUi->init(uiPak);
 		impl_->portUi->bindGothic(*impl_->gothic);
 		impl_->gothic->setupGlobalScripts();
+#ifdef __3DS__
+		if (!impl_->collisionDir.empty()) {
+			std::error_code cec;
+			if (std::filesystem::is_directory(impl_->collisionDir, cec) && !cec)
+				Resources::mountWork(std::filesystem::path(impl_->collisionDir));
+		}
+#endif
 		OG_LOG("start: global scripts ok");
 		impl_->music = std::make_unique<GameMusic>();
 		OG_LOG("start: music ok");
@@ -997,7 +1547,8 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	if (dt > 50) dt = 50;
 	const float dtF = float(dt) / 1000.0f;
 
-	auto mapButton = [](uint32_t bit, KeyCodec::Action& action) -> bool {		switch (bit) {
+	auto mapButton = [](uint32_t bit, KeyCodec::Action& action) -> bool {
+		switch (bit) {
 			case OGButton_Forward: action = KeyCodec::Forward; return true;
 			case OGButton_Back: action = KeyCodec::Back; return true;
 			case OGButton_Left: action = KeyCodec::Left; return true;
@@ -1021,14 +1572,32 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	bool uiCapture = false;
 	if (impl_->portUi) impl_->portUi->preTick(g, uint32_t(dt), dtF, input.panel, uiCapture);
 
+	const bool consoleScheme = impl_->settings.scheme == g3::CONTROLS_CONSOLE;
+	const bool g1Controls = g.version().game == 1 || Gothic::settingsGetI("GAME", "USEGOTHIC1CONTROLS") != 0;
+	const uint32_t cur = input.buttons;
+	const uint32_t changed = cur ^ impl_->prevButtons;
+
 	if (!g.isPause() && impl_->playerControl) {
-		const uint32_t cur = input.buttons;
-		const uint32_t changed = cur ^ impl_->prevButtons;
+		auto pressKey = [&](KeyCodec::Action a, KeyCodec::Mapping m = KeyCodec::Mapping::Primary) {
+			impl_->playerControl->onKeyPressed(a, Tempest::KeyEvent::K_NoKey, m);
+		};
+		auto releaseKey = [&](KeyCodec::Action a, KeyCodec::Mapping m = KeyCodec::Mapping::Primary) {
+			impl_->playerControl->onKeyReleased(a, m);
+		};
+		auto pressBit = [&](uint32_t b) { return (changed & cur & b) != 0; };
+		auto setHeld = [&](KeyCodec::Action a, KeyCodec::Mapping m, bool& held, bool want) {
+			if (want == held) return;
+			held = want;
+			if (want) pressKey(a, m);
+			else releaseKey(a, m);
+		};
+
+		bool actionPress = false, actionHeld = false;
 		if (!uiCapture) {
 			// Custom focus actions (containers/chests, locked doors, dead bodies)
 			// are handled by the Legacy UI instead of upstream InventoryMenu.
-			bool actionPress = (changed & cur & OGButton_Action) != 0;
-			bool actionHeld = (cur & OGButton_Action) != 0;
+			actionPress = (changed & cur & OGButton_Action) != 0;
+			actionHeld = (cur & OGButton_Action) != 0;
 			bool swallowThisAction = false;
 			if (actionHeld && impl_->portUi) {
 				const Focus prevFocus = impl_->playerControl->focus();
@@ -1058,44 +1627,235 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 					if (bit == OGButton_Action) {
 						if (cur & bit) {
 							if (swallowThisAction || impl_->actionSwallowed) continue;
-							impl_->playerControl->onKeyPressed(KeyCodec::ActionGeneric, Tempest::KeyEvent::K_NoKey,
-							                                   KeyCodec::Mapping::Primary);
+							pressKey(KeyCodec::ActionGeneric);
 						} else {
 							if (impl_->actionSwallowed) {
 								impl_->actionSwallowed = false;
 								continue;
 							}
-							impl_->playerControl->onKeyReleased(KeyCodec::ActionGeneric, KeyCodec::Mapping::Primary);
+							releaseKey(KeyCodec::ActionGeneric);
 						}
 						continue;
 					}
+					if (bit == OGButton_Cycle || bit == OGButton_Focus ||
+					    bit == OGButton_DpadUp || bit == OGButton_DpadDown ||
+					    bit == OGButton_DpadLeft || bit == OGButton_DpadRight)
+						continue;
+					if (bit == OGButton_Parade && g1Controls) continue;
 					KeyCodec::Action action = KeyCodec::Idle;
 					if (!mapButton(bit, action)) continue;
-					if (cur & bit)
-						impl_->playerControl->onKeyPressed(action, Tempest::KeyEvent::K_NoKey,
-						                                   KeyCodec::Mapping::Primary);
-					else
-						impl_->playerControl->onKeyReleased(action, KeyCodec::Mapping::Primary);
+					if (cur & bit) pressKey(action);
+					else releaseKey(action);
 				}
+			}
+
+			// Releasing A ends the held Forward chord used by bows/crossbows
+			// and the magic stance.
+			if ((changed & ~cur & OGButton_Action) && impl_->bowMageChord) {
+				releaseKey(KeyCodec::Forward, KeyCodec::Mapping::Secondary);
+				impl_->bowMageChord = false;
+			}
+
+			Npc* pl = g.player();
+			const WeaponState ws = pl != nullptr ? pl->weaponState() : WeaponState::NoWeapon;
+
+			if (pressBit(OGButton_Cycle)) impl_->cycleWeapon(g);
+			if (pressBit(OGButton_Focus)) impl_->pendingFocusToggle = true;
+			if (pressBit(OGButton_DpadDown) && ws == WeaponState::NoWeapon) {
+				pressKey(KeyCodec::Sneak);
+				releaseKey(KeyCodec::Sneak);
+			}
+			if (!actionHeld && ws == WeaponState::Mage) {
+				if (pressBit(OGButton_DpadLeft)) impl_->stepSpell(g, -1);
+				if (pressBit(OGButton_DpadRight)) impl_->stepSpell(g, 1);
 			}
 		} else {
 			// Legacy UI owns the buttons: latch held keys and stand still.
 			impl_->actionSwallowed = false;
+			impl_->synthAction = impl_->synthLeft = impl_->synthRight = impl_->synthForward = impl_->synthBack = false;
+			impl_->bowMageChord = impl_->parryChord = impl_->parrySynthAction = false;
+			impl_->analogFwd = impl_->analogBack = impl_->analogStrafeL = impl_->analogStrafeR = false;
+			impl_->pendingFocusToggle = false;
 			impl_->playerControl->clearInput();
 		}
 		impl_->prevButtons = cur;
 
 		g.tick(dt);
 		impl_->playerControl->tickFocus();
-
-		if (!uiCapture && (input.lookX != 0.0f || input.lookY != 0.0f)) {
-			constexpr float lookSpeed = 180.0f;
-			const float lx = input.lookX * lookSpeed * dtF;
-			const float ly = input.lookY * lookSpeed * dtF;
-			if (Camera* cam = g.camera()) cam->onRotateMouse({ly, -lx});
-			impl_->playerControl->onRotateMouse(-lx, -ly);
+		if (!uiCapture && impl_->pendingFocusToggle) {
+			impl_->pendingFocusToggle = false;
+			impl_->toggleTargetLock(g);
 		}
+		if (!uiCapture) impl_->updateTargetLock(g, input, dt);
+
+		Camera* cam = g.camera();
+		if (!uiCapture) {
+			Npc* pl = g.player();
+			if (pl != nullptr) {
+				const g3::Settings& st = impl_->settings;
+				const float inv = st.invertY ? -1.0f : 1.0f;
+				float fwd = 0.0f, turnDeg = 0.0f;
+				bool strafeL = false, strafeR = false;
+				if (!consoleScheme) {
+					if (input.moveY > 0.35f) fwd = 1.0f;
+					else if (input.moveY < -0.35f) fwd = -1.0f;
+					if (impl_->lockedTarget != nullptr) {
+						if (std::fabs(input.moveX) > 0.5f && std::fabs(input.moveX) > std::fabs(input.moveY)) {
+							fwd = 0.0f;
+							strafeR = input.moveX > 0.0f;
+							strafeL = input.moveX < 0.0f;
+						}
+					} else {
+						// Legacy classic: 95 deg/s from the left stick, 180 deg/s from the C-stick.
+						turnDeg = -(input.moveX * 95.0f + input.lookX * 180.0f) * dtF;
+					}
+					if (cam != nullptr && input.lookY != 0.0f) {
+						const float tilt = inv * input.lookY;
+						cam->onRotateMouse({-tilt * 60.0f * dtF, 0.0f});
+					}
+				} else {
+					// Legacy console scheme: the C-stick orbits and tilts the camera,
+					// the Circle Pad steers the character where it points on screen.
+					const float speedDeg = (0.7f + 0.35f * float(st.cameraSpeed)) * 57.2957795f;
+					const float tilt = inv * input.lookY;
+					if (cam != nullptr && (input.lookX != 0.0f || input.lookY != 0.0f)) {
+						cam->onRotateMouse({-tilt * 60.0f * dtF * (0.5f + 0.1f * float(st.cameraSpeed)),
+						                    -input.lookX * speedDeg * dtF});
+					}
+					impl_->lookIdle = (std::fabs(input.lookX) > 0.1f || std::fabs(input.lookY) > 0.1f) ? 0.0f : impl_->lookIdle + dtF;
+					const float m = std::sqrt(input.moveX * input.moveX + input.moveY * input.moveY);
+					if (m > 0.2f && cam != nullptr && impl_->lockedTarget == nullptr) {
+						const float camYaw = cam->spin().y;
+						const float desired = wrapDeg(camYaw - std::atan2(input.moveX, input.moveY) * 57.2957795f);
+						const float diff = wrapDeg(desired - pl->rotation());
+						const float maxStep = 7.0f * 57.2957795f * dtF;
+						const float step = std::max(-maxStep, std::min(maxStep, diff));
+						impl_->playerControl->onRotateMouse(step, 0.0f);
+						if (std::fabs(diff) < 1.2f * 57.2957795f) fwd = std::min(m, 1.0f);
+					} else if (m > 0.2f && impl_->lockedTarget == nullptr) {
+						fwd = std::min(m, 1.0f);
+					}
+				}
+				if (!consoleScheme && impl_->lockedTarget == nullptr && turnDeg != 0.0f)
+					impl_->playerControl->onRotateMouse(turnDeg, 0.0f);
+				if (!impl_->bowMageChord && !impl_->parryChord) {
+					setHeld(KeyCodec::Forward, KeyCodec::Mapping::Primary, impl_->analogFwd, fwd > 0.0f);
+					setHeld(KeyCodec::Back,    KeyCodec::Mapping::Primary, impl_->analogBack, fwd < 0.0f);
+					setHeld(KeyCodec::Left,  KeyCodec::Mapping::Secondary, impl_->analogStrafeL, strafeL);
+					setHeld(KeyCodec::Right, KeyCodec::Mapping::Secondary, impl_->analogStrafeR, strafeR);
+				}
+			}
+		}
+
+		if (!uiCapture) {
+			auto dropAnalog = [&]() {
+				if (impl_->analogFwd) { releaseKey(KeyCodec::Forward, KeyCodec::Mapping::Primary); impl_->analogFwd = false; }
+				if (impl_->analogBack) { releaseKey(KeyCodec::Back, KeyCodec::Mapping::Primary); impl_->analogBack = false; }
+				if (impl_->analogStrafeL) { releaseKey(KeyCodec::Left, KeyCodec::Mapping::Secondary); impl_->analogStrafeL = false; }
+				if (impl_->analogStrafeR) { releaseKey(KeyCodec::Right, KeyCodec::Mapping::Secondary); impl_->analogStrafeR = false; }
+			};
+			auto ensureForward = [&]() {
+				if (impl_->analogFwd) pressKey(KeyCodec::Forward, KeyCodec::Mapping::Primary);
+				else { pressKey(KeyCodec::Forward, KeyCodec::Mapping::Secondary); impl_->synthForward = true; }
+			};
+			auto ensureBack = [&]() {
+				if (impl_->analogBack) pressKey(KeyCodec::Back, KeyCodec::Mapping::Primary);
+				else { pressKey(KeyCodec::Back, KeyCodec::Mapping::Secondary); impl_->synthBack = true; }
+			};
+			auto ensureLeft = [&]() {
+				if (impl_->analogStrafeL) pressKey(KeyCodec::Left, KeyCodec::Mapping::Secondary);
+				else if (cur & OGButton_Left) pressKey(KeyCodec::Left, KeyCodec::Mapping::Primary);
+				else { pressKey(KeyCodec::Left, KeyCodec::Mapping::Secondary); impl_->synthLeft = true; }
+			};
+			auto ensureRight = [&]() {
+				if (impl_->analogStrafeR) pressKey(KeyCodec::Right, KeyCodec::Mapping::Secondary);
+				else if (cur & OGButton_Right) pressKey(KeyCodec::Right, KeyCodec::Mapping::Primary);
+				else { pressKey(KeyCodec::Right, KeyCodec::Mapping::Secondary); impl_->synthRight = true; }
+			};
+
+			Npc* plNow = g.player();
+			const WeaponState wsNow = plNow != nullptr ? plNow->weaponState() : WeaponState::NoWeapon;
+			const bool melee = wsNow == WeaponState::Fist || wsNow == WeaponState::W1H || wsNow == WeaponState::W2H;
+			const bool yHeld = (cur & OGButton_Parade) != 0;
+			const bool yPress = (changed & cur & OGButton_Parade) != 0;
+			const bool dpadLeftPress = pressBit(OGButton_DpadLeft);
+			const bool dpadRightPress = pressBit(OGButton_DpadRight);
+			const bool dpadUpPress = pressBit(OGButton_DpadUp);
+			const bool dpadDownPress = pressBit(OGButton_DpadDown);
+
+			// Y held: guard (Gothic 1 controls need Action + Back; retrigger
+			// while held so a held button keeps parrying as in Legacy).
+			if (g1Controls) {
+				if (yPress && melee && !impl_->actionSwallowed) {
+					dropAnalog();
+					if (!actionHeld) {
+						pressKey(KeyCodec::ActionGeneric);
+						impl_->parrySynthAction = true;
+					}
+					pressKey(KeyCodec::Back, KeyCodec::Mapping::Secondary);
+					impl_->parryChord = true;
+				}
+				if (impl_->parryChord) {
+					if (yHeld && melee) {
+						if (plNow != nullptr && plNow->bodyStateMasked() != BS_PARADE)
+							pressKey(KeyCodec::Back, KeyCodec::Mapping::Secondary);
+					} else {
+						releaseKey(KeyCodec::Back, KeyCodec::Mapping::Secondary);
+						impl_->parryChord = false;
+						if (impl_->parrySynthAction) {
+							if (!actionHeld) releaseKey(KeyCodec::ActionGeneric);
+							impl_->parrySynthAction = false;
+						}
+					}
+				}
+			}
+
+			if (!impl_->actionSwallowed) {
+				// Gothic 1 controls resolve melee blows from Action + a
+				// direction. A press swings ahead by default, or to the side
+				// when the D-Pad is already held; a standing bow/magic press
+				// keeps the Forward chord until A is released.
+				if (actionPress && melee) {
+					const bool leftDown = (cur & OGButton_DpadLeft) != 0;
+					const bool rightDown = (cur & OGButton_DpadRight) != 0;
+					if (wsNow != WeaponState::Fist && leftDown && !rightDown) ensureLeft();
+					else if (wsNow != WeaponState::Fist && rightDown && !leftDown) ensureRight();
+					else { dropAnalog(); ensureForward(); }
+				} else if (actionPress && (wsNow == WeaponState::Bow || wsNow == WeaponState::CBow ||
+				                           wsNow == WeaponState::Mage)) {
+					dropAnalog();
+					pressKey(KeyCodec::Forward, KeyCodec::Mapping::Secondary);
+					impl_->bowMageChord = true;
+				}
+				if (!actionPress) {
+					if (dpadLeftPress || dpadRightPress) {
+						const bool left = dpadLeftPress && !dpadRightPress;
+						if (melee) {
+							if (!actionHeld) {
+								pressKey(KeyCodec::ActionGeneric);
+								impl_->synthAction = true;
+							}
+							if (wsNow == WeaponState::Fist) ensureForward();
+							else if (left) ensureLeft(); else ensureRight();
+						}
+					}
+					if (dpadUpPress && actionHeld && melee) ensureForward();
+				}
+				if (dpadDownPress && wsNow != WeaponState::NoWeapon && !impl_->bowMageChord && !impl_->parryChord) {
+					if (!actionHeld) {
+						dropAnalog();
+						ensureBack();
+					}
+				}
+			}
+		}
+
 		impl_->playerControl->tickMove(dt);
+		if (impl_->synthLeft) { releaseKey(KeyCodec::Left, KeyCodec::Mapping::Secondary); impl_->synthLeft = false; }
+		if (impl_->synthRight) { releaseKey(KeyCodec::Right, KeyCodec::Mapping::Secondary); impl_->synthRight = false; }
+		if (impl_->synthForward) { releaseKey(KeyCodec::Forward, KeyCodec::Mapping::Secondary); impl_->synthForward = false; }
+		if (impl_->synthBack) { releaseKey(KeyCodec::Back, KeyCodec::Mapping::Secondary); impl_->synthBack = false; }
+		if (impl_->synthAction) { releaseKey(KeyCodec::ActionGeneric); impl_->synthAction = false; }
 		g.tickGlobalSounds();
 #ifdef __3DS__
 		impl_->updateAnimations3ds(g, dt);

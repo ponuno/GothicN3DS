@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __3DS__
+#include <3ds.h>
+#include "og_diag.h"
+#endif
 
 namespace g3 {
 
@@ -339,6 +343,14 @@ LoadStatus World::finishChunk(LoadResult& r) {
 	l.clusters = static_cast<Cluster*>(malloc(size_t(clusterCount) * sizeof(Cluster)));
 	l.mesh = l.batches && l.clusters ? gfx::meshCreate(verts, h.vertexCount, indices, h.indexCount) : nullptr;
 	if (!l.mesh) {
+#ifdef __3DS__
+		static int dbg = 0;
+		if (dbg++ < 8)
+			PortEngine::ogDiag("runtime.legacy finish fail idx=%u batches=%d clusters=%d mesh=%d v=%u i=%u b=%u lin=%u",
+			                   unsigned(index), l.batches != nullptr ? 1 : 0, l.clusters != nullptr ? 1 : 0,
+			                   l.mesh != nullptr ? 1 : 0, unsigned(h.vertexCount), unsigned(h.indexCount),
+			                   unsigned(h.batchCount), unsigned(linearSpaceFree()));
+#endif
 		free(l.batches);
 		free(l.clusters);
 		r.discard();
@@ -383,15 +395,19 @@ LoadStatus World::finishChunk(LoadResult& r) {
 	l.posScale = h.posScale;
 	l.uvScale = h.uvScale;
 	l.bytes = h.vertexCount * u32(sizeof(WorldVertex)) + h.indexCount * u32(sizeof(u16));
+#ifndef G3DS_OPENGOTHIC_RUNTIME
 	l.collider = r.collider; // ownership moves to the chunk
 	l.water = r.water;
 	r.collider = ChunkCollider {};
 	r.water = ChunkCollider {};
+#endif
 	l.slot = _stats.chunksLoaded;
 	_resident[l.slot] = index;
 	_loaded[index] = l;
 	_stats.residentBytes += l.bytes;
+#ifndef G3DS_OPENGOTHIC_RUNTIME
 	_stats.collisionBytes += l.collider.bytes() + l.water.bytes();
+#endif
 	++_stats.chunksLoaded;
 	if (chunkTier(index)) {
 		++_stats.loadedDetail;
@@ -654,9 +670,11 @@ void World::unloadChunk(u32 index) {
 	gfx::meshDestroy(l.mesh);
 	free(l.batches);
 	free(l.clusters);
+#ifndef G3DS_OPENGOTHIC_RUNTIME
 	_stats.collisionBytes -= l.collider.bytes() + l.water.bytes();
 	l.collider.release();
 	l.water.release();
+#endif
 	_stats.residentBytes -= l.bytes;
 	if (chunkTier(index)) {
 		--_stats.loadedDetail;
@@ -1368,6 +1386,16 @@ void World::updateImmediate(u32 pending, Vec3 camera) {
 			// The budget said yes, the allocator said no (the memory is in pieces, or something else took it). Free
 			// the farthest chunk there is and try again next frame.
 			++_stats.allocRejects;
+#ifdef __3DS__
+			{
+				static int dbg = 0;
+				if (dbg++ < 8)
+					PortEngine::ogDiag("runtime.legacy imm fail idx=%u chunkSize=%u bmin=%.0f/%.0f/%.0f res=%u bud=%u lin=%u",
+					                   unsigned(index), unsigned(_chunks[index].size),
+					                   double(_chunks[index].bbMin[0]), double(_chunks[index].bbMin[1]), double(_chunks[index].bbMin[2]),
+					                   unsigned(_stats.residentBytes), unsigned(budget()), unsigned(linearSpaceFree()));
+			}
+#endif
 			if (_ahead) _ahead->relieve(400);
 			const int victim = pickVictim(camera, _orderKey[n]);
 			if (victim >= 0) {
@@ -1388,10 +1416,11 @@ void World::updateImmediate(u32 pending, Vec3 camera) {
 
 	// Textures that did not fit when their chunk arrived.
 	if (_texturesWaiting) {
-		for (u32 i = 0; i < _hdr.textureCount; ++i) {
+		u32 loaded = 0;
+		for (u32 i = 0; i < _hdr.textureCount && loaded < _cfg.maxTextureLoadsPerFrame; ++i) {
 			if (!_tex[i].waiting) continue;
 			loadTextureNow(i);
-			break;
+			++loaded;
 		}
 	}
 }
@@ -1539,6 +1568,14 @@ void World::preload(Vec3 camera) {
 	_stats.texturesWaiting = _texturesWaiting;
 }
 
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+// The OpenGothic runtime answers collision through its own World and
+// WorldCollisionCache; the Legacy renderer's g3::World has no colliders.
+bool World::rayDown(Vec3, float, float&, Vec3&, u8*, u8*) const { return false; }
+bool World::waterBelow(Vec3, float, float&, float*) const { return false; }
+bool World::pushSphere(Vec3&, float) const { return false; }
+bool World::boxFree(const float[3], const float[3]) const { return true; }
+#else
 bool World::rayDown(Vec3 from, float maxDrop, float& hitY, Vec3& normal, u8* light, u8* group) const {
 	bool found = false;
 	float best = from.y - maxDrop;
@@ -1622,6 +1659,7 @@ bool World::boxFree(const float mn[3], const float mx[3]) const {
 	}
 	return !_dynamic || !_dynamic->boxTouches(mn, mx);
 }
+#endif
 
 bool World::lineFree(Vec3 a, Vec3 b, float radius) const {
 	const float mn[3] = {min(a.x, b.x) - radius, min(a.y, b.y) - radius, min(a.z, b.z) - radius};
@@ -1639,6 +1677,10 @@ bool World::lineFree(Vec3 a, Vec3 b, float radius) const {
 	return true;
 }
 
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+bool World::sightFree(Vec3, Vec3) const { return true; }
+bool World::sightBlocked(Vec3, Vec3) const { return false; }
+#else
 bool World::sightFree(Vec3 a, Vec3 b) const {
 	const float mn[3] = {min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)};
 	const float mx[3] = {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)};
@@ -1667,6 +1709,7 @@ bool World::sightBlocked(Vec3 a, Vec3 b) const {
 	}
 	return _dynamic && _dynamic->segmentHits(a, b);
 }
+#endif
 
 u32 World::plantBoxes(Vec3 around, float radius, float minHeight, PlantBox* out, u32 max) const {
 	const u16 want = hasWind() ? u16(MATF_WIND) : u16(MATF_ALPHA_TEST);

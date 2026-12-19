@@ -6,6 +6,12 @@
 
 #include <utility>
 #ifdef __3DS__
+#include <Tempest/Log>
+#include "og_diag.h"
+#ifdef G3DS_OG_PROFILE
+extern "C" double gOgExtMs = 0.0;
+extern "C" uint32_t gOgExtCount = 0;
+#endif
 namespace {
 struct BlCacheEntry {
 	const void*     owner = nullptr;
@@ -18,9 +24,43 @@ struct ExtCacheEntry {
 	const void*                             owner = nullptr;
 	zenkit::DaedalusSymbol*                 sym   = nullptr;
 	std::function<void(zenkit::DaedalusVm&)>* fn   = nullptr;
+#ifdef G3DS_OG_PROFILE
+	double                                  ms    = 0.0;
+	std::uint32_t                           count = 0;
+#endif
 };
 ExtCacheEntry gExtCache[kBlCacheSize];
 }
+#ifdef G3DS_OG_PROFILE
+extern "C" void ogExtProfDumpReset() {
+	if (gOgExtCount == 0 && gOgExtMs <= 0.0) return;
+	PortEngine::ogDiag("runtime.ext tick count=%u ms=%.1f",
+	                   unsigned(gOgExtCount), gOgExtMs);
+	for (int rank = 0; rank < 8; ++rank) {
+		int best = -1;
+		for (int i = 0; i < int(kBlCacheSize); ++i) {
+			if (gExtCache[i].sym == nullptr || gExtCache[i].ms <= 0.0) continue;
+			if (best < 0 || gExtCache[i].ms > gExtCache[best].ms) best = i;
+		}
+		if (best < 0) break;
+		char name[32];
+		const auto sv = gExtCache[best].sym->name();
+		const size_t n = sv.size() < sizeof(name) - 1 ? sv.size() : sizeof(name) - 1;
+		for (size_t i = 0; i < n; ++i) name[i] = sv.data()[i];
+		name[n] = 0;
+		PortEngine::ogDiag("runtime.exttop %d ms=%.1f n=%u %s",
+		                   rank, gExtCache[best].ms, unsigned(gExtCache[best].count), name);
+		gExtCache[best].ms = 0.0;
+		gExtCache[best].count = 0;
+	}
+	for (int i = 0; i < int(kBlCacheSize); ++i) {
+		gExtCache[i].ms = 0.0;
+		gExtCache[i].count = 0;
+	}
+	gOgExtMs = 0.0;
+	gOgExtCount = 0;
+}
+#endif
 #endif
 
 namespace zenkit {
@@ -313,7 +353,21 @@ namespace zenkit {
 				}
 
 				push_call(sym);
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+				const double extT0 = g3::sys::timeMs();
+#endif
 				(*fn)(*this);
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+				{
+					const double dtExt = g3::sys::timeMs() - extT0;
+					gOgExtMs += dtExt;
+					++gOgExtCount;
+					if (gExtCache[eidx].owner == this && gExtCache[eidx].sym == sym) {
+						gExtCache[eidx].ms += dtExt;
+						++gExtCache[eidx].count;
+					}
+				}
+#endif
 				pop_call();
 
 				// The stack is left intact.
@@ -1022,6 +1076,25 @@ namespace zenkit {
 	}
 
 	void DaedalusVm::print_stack_trace() const {
+#ifdef __3DS__
+		// ZenKit's default logger callback is not installed in this port, so
+		// mirror the call stack into the port's log to make script errors
+		// diagnosable in the field. The detailed stack/global dump below is
+		// skipped on 3DS: it allocates per stack slot and is not useful in the
+		// console log.
+		Tempest::Log::e("runtime.stack: pc=", _m_pc, " frames=", static_cast<unsigned>(_m_call_stack.size()));
+		{
+			uint32_t shown = 0;
+			uint32_t pc = _m_pc;
+			for (auto it = _m_call_stack.rbegin(); it != _m_call_stack.rend() && shown < 32; ++it, ++shown) {
+				const char* fn = (it->function != nullptr) ? it->function->name().c_str() : "?";
+				Tempest::Log::e("runtime.stack: in ", fn, " at ", pc);
+				pc = it->program_counter;
+			}
+		}
+		return;
+#endif
+
 		auto last_pc = _m_pc;
 		auto tmp_stack_ptr = _m_stack_ptr;
 

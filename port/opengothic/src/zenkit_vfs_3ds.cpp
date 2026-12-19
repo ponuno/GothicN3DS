@@ -7,6 +7,7 @@
 #include "zenkit/Error.hh"
 #include "zenkit/Stream.hh"
 #include "og_vfs_3ds.h"
+#include "og_range_read.h"
 
 #ifdef _ZK_WITH_ZIPPED_VDF
 #define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
@@ -131,11 +132,11 @@ namespace zenkit {
 		return it->second.get();
 	}
 
-	class HostFileRead final : public Read {
+	class HostFileRead final : public Read, public PortEngine::RangeReadable {
 	public:
 		HostFileRead(std::string const& path, std::uint64_t offset, std::uint64_t size, bool toEnd,
 		             bool pooled = false)
-		    : _m_base(offset) {
+		    : _m_base(offset), _m_path(path) {
 			if (pooled) {
 				_m_pool = acquirePooledFile(path, PortEngine::gVfsTinyPrefetch);
 				if (!_m_pool || !_m_pool->file) return;
@@ -171,6 +172,13 @@ namespace zenkit {
 
 		~HostFileRead() noexcept override {
 			if (_m_file != nullptr) std::fclose(_m_file);
+		}
+
+		std::unique_ptr<Read> openRange(std::uint64_t offset, std::uint64_t size) const override {
+			if (!_m_ok || _m_path.empty()) return nullptr;
+			auto sub = std::make_unique<HostFileRead>(_m_path, _m_base + offset, size, false, false);
+			if (!sub->ok()) return nullptr;
+			return sub;
 		}
 
 		bool ok() const noexcept { return _m_ok; }
@@ -297,6 +305,7 @@ namespace zenkit {
 		std::size_t _m_cacheLen = 0;
 		std::uint64_t _m_filePos = 0;
 		bool _m_filePosValid = false;
+		std::string _m_path;
 		std::vector<char> _m_stdio;
 		std::unique_ptr<unsigned char[]> _m_cache;
 		std::size_t _m_cacheCap = 0;

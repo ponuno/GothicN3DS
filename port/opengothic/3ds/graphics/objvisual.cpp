@@ -7,6 +7,7 @@
 #include "graphics/mesh/pose.h"
 #include "graphics/mesh/skeleton.h"
 #include "utils/fileext.h"
+#include "og_legacy.h"
 
 ObjVisual::ObjVisual() {
   }
@@ -103,6 +104,9 @@ void ObjVisual::setVisual(const zenkit::VirtualObject& vob, World& world, bool s
 
   const bool       enableCollision = vob.cd_dynamic;    // collide with player
   std::string_view visName         = vob.visual->name;  // *.PFX; *.TGA; *.3DS; *.MDS; *.ASC; *.MMS
+#ifdef __3DS__
+  const bool       legacyVisual    = PortEngine::legacyWorldEnabled();
+#endif
 
   if(visName.empty())
     return;
@@ -113,17 +117,32 @@ void ObjVisual::setVisual(const zenkit::VirtualObject& vob, World& world, bool s
   switch (vob.visual->type) {
     case zenkit::VisualType::MESH:
     case zenkit::VisualType::MULTI_RESOLUTION_MESH: {
+#ifdef __3DS__
+      auto view = legacyVisual ? Resources::loadLegacyMesh(visName,
+                                                             Tempest::Vec3(vob.bbox.min.x,vob.bbox.min.y,vob.bbox.min.z),
+                                                             Tempest::Vec3(vob.bbox.max.x,vob.bbox.max.y,vob.bbox.max.z))
+                               : Resources::loadMesh(visName);
+#else
       auto view = Resources::loadMesh(visName);
+#endif
       if(!view)
         return;
       setType(M_Mesh);
       mesh().proto = view;
       if(vob.show_visual) {
+#ifdef __3DS__
+        if(!legacyVisual)
+#endif
+        {
         mesh().view = world.addStaticView(view,staticDraw);
         mesh().view.setWind(vob.anim_mode,vob.anim_strength);
         }
+      }
 
       const bool windy = (vob.anim_mode!=zenkit::AnimationType::NONE && vob.anim_strength>0);
+#ifdef __3DS__
+      if(!legacyVisual)
+#endif
       if(vob.show_visual && enableCollision && !windy) {
         mesh().physic = PhysicMesh(*view,*world.physic(),false);
         }
@@ -135,7 +154,13 @@ void ObjVisual::setVisual(const zenkit::VirtualObject& vob, World& world, bool s
       auto visual = std::string(visName);
       FileExt::exchangeExt(visual,"ASC","MDL");
 
+#ifdef __3DS__
+      const ProtoMesh* view = legacyVisual ? Resources::loadLegacyModel(visual) : nullptr;
+      if(view==nullptr)
+        view = Resources::loadMesh(visual);
+#else
       auto view = Resources::loadMesh(visual);
+#endif
       if(!view)
         return;
       setType(M_Mdl);
@@ -144,15 +169,25 @@ void ObjVisual::setVisual(const zenkit::VirtualObject& vob, World& world, bool s
       mdl().view.setVisual(view->skeleton.get());
 
       if(vob.show_visual) {
+#ifdef __3DS__
+        if(!legacyVisual)
+#endif
+        {
         if((view->skeleton==nullptr || view->skeleton->animation()==nullptr) && enableCollision)
           mdl().view.setVisualBody(world,world.addStaticView(view,true)); else
           mdl().view.setVisualBody(world,world.addView(view));
         }
+      }
 
       if(vob.show_visual && enableCollision) {
+#ifdef __3DS__
+        if(!legacyVisual)
+#endif
+        {
         mdl().physic = PhysicMesh(*view,*world.physic(),true);
         mdl().physic.setSkeleton(view->skeleton.get());
         }
+      }
       break;
       }
     case zenkit::VisualType::DECAL: {

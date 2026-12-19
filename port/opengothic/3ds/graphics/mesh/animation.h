@@ -4,6 +4,7 @@
 #include <zenkit/ModelAnimation.hh>
 
 #include <Tempest/Vec>
+#include <array>
 #include <memory>
 
 class Npc;
@@ -62,7 +63,8 @@ class Animation final {
       void                                        ensureSamples();
       ~AnimData();
 
-      std::vector<zenkit::AnimationSample>        samples;
+      zenkit::AnimationSample                     sample(size_t index) const;
+      size_t                                      sampleCount=0;
       std::vector<uint32_t>                       nodeIndex;
       std::vector<Tempest::Vec3>                  tr;
       bool                                        hasMoveTr=false;
@@ -89,6 +91,12 @@ class Animation final {
       void                                        setupEvents(float fpsRate);
 
       private:
+        // Keep MAN samples in their original 12-byte encoding. Pages avoid
+        // large contiguous allocations on the shared 3DS heap.
+        using PackedSample = std::array<uint16_t,6>;
+        static constexpr size_t pageSize = 512;
+        std::vector<std::unique_ptr<PackedSample[]>> pages;
+        static void trimSamples(size_t incoming);
         void unlinkSamples();
         AnimData* newer = nullptr;
         AnimData* older = nullptr;

@@ -368,8 +368,13 @@ private:
 		bool hasBlended;
 		bool hasLod;    // has batches of BATCH_LOD_FAR_ONLY
 		bool sunHeld;   // holds its sun mask (acquireTexture)
+#ifndef G3DS_OPENGOTHIC_RUNTIME
+		// The standalone runtime answers its physics queries from these.
+		// OpenGothic has its own collision world, so the Legacy renderer's
+		// g3::World never needs them: omit the fields to save ~1.1 MiB.
 		ChunkCollider collider;
 		ChunkCollider water;
+#endif
 	};
 	// The colour a material is drawn in until its texture has arrived (WorldMaterial::average): one small solid texture
 	// per colour (RGB444), made when first wanted.

@@ -56,6 +56,8 @@ void MeshObjects::Mesh::setSkeleton(const Skeleton *sk) {
   }
 
 void MeshObjects::Mesh::setPose(const Tempest::Matrix4x4& obj, const Pose &p) {
+  if(anim==nullptr && subCount==0)
+    return;
   if(anim!=nullptr) {
     // A replacement skin may address more bones than the current pose owns.
     const size_t count = anim->size()/sizeof(Tempest::Matrix4x4);

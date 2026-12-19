@@ -5,6 +5,10 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef __3DS__
+#include <3ds.h>
+#include "og_diag.h"
+#endif
 
 namespace g3 {
 
@@ -23,11 +27,17 @@ void StreamLoader::process(Pak& pak, const LoadJob& job, const WorldMaterial* ma
 	out.index = job.index;
 	out.status = LOAD_BAD_DATA;
 	const PakEntry& e = job.entry;
+	out.size = e.size;
 
 	if (job.kind == LOAD_TEXTURE) {
 		if (e.type != ASSET_TEXTURE || e.size < sizeof(TexHeader)) return;
 		u8* blob = static_cast<u8*>(malloc(e.size));
 		if (!blob) {
+#ifdef __3DS__
+			static int dbg = 0;
+			if (dbg++ < 8)
+				PortEngine::ogDiag("runtime.legacy blob malloc fail tex=%u size=%u lin=%u", unsigned(job.index), unsigned(e.size), unsigned(linearSpaceFree()));
+#endif
 			out.status = LOAD_NO_MEMORY;
 			return;
 		}
@@ -51,6 +61,11 @@ void StreamLoader::process(Pak& pak, const LoadJob& job, const WorldMaterial* ma
 	if (e.type != ASSET_CHUNK || e.size != ci.size || e.size < sizeof(ChunkHeader)) return;
 	u8* blob = static_cast<u8*>(malloc(e.size));
 	if (!blob) {
+#ifdef __3DS__
+		static int dbg = 0;
+		if (dbg++ < 8)
+			PortEngine::ogDiag("runtime.legacy blob malloc fail chunk=%u size=%u lin=%u", unsigned(job.index), unsigned(e.size), unsigned(linearSpaceFree()));
+#endif
 		out.status = LOAD_NO_MEMORY;
 		return;
 	}
@@ -76,6 +91,7 @@ void StreamLoader::process(Pak& pak, const LoadJob& job, const WorldMaterial* ma
 		return;
 	}
 	// From here on the data is good; what can still fail is memory.
+#ifndef G3DS_OPENGOTHIC_RUNTIME
 	if (!job.noCollision) {
 		if (!out.collider.build(h, batches, verts, indices, materials, MATF_NO_COLLISION, 0) ||
 		    !out.water.build(h, batches, verts, indices, materials, MATF_WATER, MATF_WATER)) {
@@ -86,6 +102,7 @@ void StreamLoader::process(Pak& pak, const LoadJob& job, const WorldMaterial* ma
 			return;
 		}
 	}
+#endif
 	out.blob = blob;
 	out.size = e.size;
 	out.status = LOAD_OK;

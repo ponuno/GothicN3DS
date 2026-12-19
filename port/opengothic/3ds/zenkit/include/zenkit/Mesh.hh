@@ -133,6 +133,9 @@ namespace zenkit {
 	public:
 		ZKAPI void load(Read* r, bool force_wide_indices);
 		ZKAPI void load(Read* r, std::vector<std::uint32_t> const& leaf_polygons, bool force_wide_indices);
+#ifdef __3DS__
+		ZKAPI void load(Read* r, std::vector<std::uint8_t> const& leaf_polygon_mask, bool force_wide_indices);
+#endif
 		ZKAPI void save(Write* w, GameVersion version) const;
 
 	private:

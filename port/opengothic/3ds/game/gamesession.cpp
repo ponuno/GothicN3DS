@@ -68,25 +68,33 @@ void GameSession::HeroStorage::putToWorld(World& owner, std::string_view wayPoin
 
 
 GameSession::GameSession(std::string file) {
+  PortEngine::ogDiagMem("session begin");
   cam.reset(new Camera());
 
   Gothic::inst().setLoadingProgress(0);
   setupSettings();
   setTime(gtime(8,0));
 
+  PortEngine::ogDiagMem("session before vm");
   vm.reset(new GameScript(*this));
+  PortEngine::ogDiagMem("session after vm");
   initPerceptions();
+  PortEngine::ogDiagMem("session after perc");
 
   setWorld(std::unique_ptr<World>(new World(*this,std::move(file),true,[&](int v){
     Gothic::inst().setLoadingProgress(int(v*0.55));
     })));
+  PortEngine::ogDiagMem("session after world");
 
   vm->initDialogs();
+  PortEngine::ogDiagMem("session after dialogs");
   Gothic::inst().setLoadingProgress(70);
 
   const bool testMode = false;
-  if(!testMode)
+  if(!testMode) {
     initScripts(true);
+    PortEngine::ogDiagMem("session after initScripts");
+    }
 
   std::string_view hero = testMode ? "PC_ROCKEFELLER" : Gothic::inst().defaultPlayer();
   //std::string_view hero = "PC_ROCKEFELLER";
@@ -108,10 +116,13 @@ GameSession::GameSession(std::string file) {
   //std::string_view hero = "Swampshark";
   if(!Gothic::inst().isBenchmarkMode())
     wrld->createPlayer(hero);
+  PortEngine::ogDiagMem("session after player");
   wrld->postInit();
 
   wrld->triggerOnStart(true);
+  PortEngine::ogDiagMem("session after startup");
   cam->reset(wrld->player());
+  PortEngine::ogDiagMem("session done");
   Gothic::inst().setLoadingProgress(96);
   ticks = 1;
   // wrld->setDayTime(8,0);
@@ -313,8 +324,23 @@ void GameSession::tick(uint64_t dt) {
   wrldTimePart = add%divTime;
   wrldTime.addMilis(add/divTime);
 
+#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
+  {
+    static uint32_t dbgTick = 0;
+    const uint64_t t0 = g3::sys::timeMs();
+    vm->tick(dt);
+    const uint64_t t1 = g3::sys::timeMs();
+    wrld->tick(dt);
+    const uint64_t t2 = g3::sys::timeMs();
+    if (dbgTick < 16 || (t1 - t0) > 500 || (t2 - t1) > 500)
+      PortEngine::ogDiag("runtime.session tick=%u vm=%llu world=%llu",
+                         unsigned(dbgTick), (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1));
+    ++dbgTick;
+  }
+#else
   vm->tick(dt);
   wrld->tick(dt);
+#endif
   // std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
   if(exitSessionFlg) {
@@ -494,20 +520,28 @@ void GameSession::initScripts(bool firstTime) {
   auto name  = (dot==std::string::npos ? wname : wname.substr(0,dot));
 
   if(firstTime) {
-    if(vm->hasSymbolName("startup_global"))
+    if(vm->hasSymbolName("startup_global")) {
       vm->getVm().call_function("startup_global");
+      PortEngine::ogDiagMem("script startup_global");
+      }
 
     string_frm startup("startup_", name);
-    if(vm->hasSymbolName(startup))
+    if(vm->hasSymbolName(startup)) {
       vm->getVm().call_function(startup);
+      PortEngine::ogDiagMem("script startup_world");
+      }
     }
 
-  if(vm->hasSymbolName("init_global"))
+  if(vm->hasSymbolName("init_global")) {
     vm->getVm().call_function("init_global");
+    PortEngine::ogDiagMem("script init_global");
+    }
 
   string_frm init("init_",name);
-  if(vm->hasSymbolName(init))
+  if(vm->hasSymbolName(init)) {
     vm->getVm().call_function(init);
+    PortEngine::ogDiagMem("script init_world");
+    }
 
   wrld->resetPositionToTA();
   }

@@ -397,6 +397,11 @@ void CollisionWorld::tick(uint64_t dt) {
       }
     }
 
+  if(rigidPostStep) {
+    for(auto i:rigid)
+      if(i!=nullptr)
+        rigidPostStep(*this,*i,dt);
+    }
   for(auto i:rigid)
     if(auto ptr = reinterpret_cast<::Item*>(i->getUserPointer())) {
       auto t = i->getWorldTransform();

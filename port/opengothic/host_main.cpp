@@ -222,6 +222,7 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	cfg.settingsPath = settingsPath;
 	cfg.uiPakPath = vfsSource;
 	cfg.legacyPakPath = (vfsSource != nullptr && *vfsSource) ? vfsSource : nullptr;
+	if (const char* cdir = std::getenv("G3DS_OG_COLLISION_DIR"); cdir != nullptr && *cdir) cfg.collisionDir = cdir;
 	cfg.width = 400;
 	cfg.height = 240;
 	cfg.argc = int(args.size());

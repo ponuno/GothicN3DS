@@ -27,6 +27,11 @@ class DbgPainter;
 
 class CollisionWorld;
 
+namespace PortEngine {
+class WorldCollisionCache;
+class StaticVobCollision;
+}
+
 class DynamicWorld final {
   private:
     struct HumShape;
@@ -45,6 +50,10 @@ class DynamicWorld final {
     static constexpr float spellSpeed  = 1; // centimeters per milliseconds
 
     DynamicWorld(World *world, const zenkit::Mesh& mesh);
+#ifdef __3DS__
+    DynamicWorld(World *world, const zenkit::Mesh& mesh, std::unique_ptr<PortEngine::WorldCollisionCache> cache,
+                 std::unique_ptr<PortEngine::StaticVobCollision> vob = nullptr);
+#endif
     DynamicWorld(const DynamicWorld&)=delete;
     ~DynamicWorld();
 
@@ -280,6 +289,9 @@ class DynamicWorld final {
     BBoxBody       bboxObj(BBoxCallback* cb, const Tempest::Vec3& pos, float R);
 
     void           tick(uint64_t dt);
+    void           setDynamicVobTransform(uint32_t vobId, const Tempest::Matrix4x4& m);
+    void           setDynamicVobActive(uint32_t vobId, bool active);
+    void           releasePhysicsCaches();
 
     void           deleteObj(BulletBody* obj);
 
@@ -294,6 +306,10 @@ class DynamicWorld final {
                           const float padd = 0.f);
 
     std::string_view validateSectorName(std::string_view name) const;
+#ifdef __3DS__
+    const PortEngine::WorldCollisionCache* collisionCachePtr() const { return collisionCache.get(); }
+    const PortEngine::StaticVobCollision*  vobCollisionPtr() const { return vobCollision.get(); }
+#endif
 
   private:
     enum ItemType : uint8_t {
@@ -330,6 +346,8 @@ class DynamicWorld final {
     std::unique_ptr<BBoxList>          bboxList;
 #ifdef __3DS__
     LandGrid3ds*                       landGrid = nullptr;
+    std::unique_ptr<PortEngine::WorldCollisionCache> collisionCache;
+    std::unique_ptr<PortEngine::StaticVobCollision>  vobCollision;
 #endif
 
     static const float                 worldHeight;

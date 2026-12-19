@@ -33,6 +33,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(G3DS_OPENGOTHIC_RUNTIME)
+#include "og_diag.h"
+#endif
+
 #define DISPLAY_TRANSFER_FLAGS                                                                       \
 	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |                 \
 	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |   \
@@ -1131,7 +1135,14 @@ static void initBufInfo(C3D_BufInfo* info) {
 
 Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indices, u32 indexCount) {
 	Mesh* m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
-	if (!m) return nullptr;
+	if (!m) {
+#if defined(G3DS_OPENGOTHIC_RUNTIME)
+		static int dbg = 0;
+		if (dbg++ < 12)
+			PortEngine::ogDiag("gfx.meshCreate fail calloc v=%u i=%u lin=%u", unsigned(vertexCount), unsigned(indexCount), unsigned(linearSpaceFree()));
+#endif
+		return nullptr;
+	}
 	const u32 vbytes = vertexCount * u32(sizeof(WorldVertex));
 	const u32 ibytes = indexCount * u32(sizeof(u16));
 	m->vertices = static_cast<WorldVertex*>(linearAlloc(vbytes));
@@ -1143,6 +1154,11 @@ Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indice
 		if (!m->indices) m->indices = static_cast<u16*>(linearAlloc(ibytes));
 	}
 	if (!m->vertices || !m->indices) {
+#if defined(G3DS_OPENGOTHIC_RUNTIME)
+		static int dbg = 0;
+		if (dbg++ < 12)
+			PortEngine::ogDiag("gfx.meshCreate fail v=%d(%u) i=%d(%u) lin=%u", m->vertices != nullptr, unsigned(vbytes), m->indices != nullptr, unsigned(ibytes), unsigned(linearSpaceFree()));
+#endif
 		if (m->vertices) linearFree(m->vertices);
 		if (m->indices) linearFree(m->indices);
 		free(m);

@@ -480,19 +480,15 @@ static void waitForStart() {
 }
 
 #ifdef G3DS_OPENGOTHIC_RUNTIME
+namespace PortEngine { void ogDiag(const char* fmt, ...); }
 static void ogLog3dsMain(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static s64 gMainLogT0 = 0;
 static void ogLog3dsMain(const char* fmt, ...) {
-	FILE* f = fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
-	if (!f) return;
-	if (gMainLogT0 == 0) gMainLogT0 = osGetTime();
-	fprintf(f, "[m %lld] ", (long long)(osGetTime() - gMainLogT0));
+	char buf[512];
 	va_list ap;
 	va_start(ap, fmt);
-	vfprintf(f, fmt, ap);
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	fputc('\n', f);
-	fclose(f);
+	PortEngine::ogDiag("%s", buf);
 }
 
 // OpenGothic-driven console entry: unmodified Gothic/Resources/GameSession
@@ -696,27 +692,24 @@ static int runOpenGothic3ds() {
 				panelYHeld = -1.0f;
 			}
 		}
-		// C-Stick looks/turns; Circle Pad walks forward/back and turns the hero.
+		// Legacy 3DS controls: C-Stick turns/looks, Circle Pad walks and
+		// turns the hero (Classic) or steers him on screen (Console).
 		in.lookX = cpadX;
 		in.lookY = cpadY;
 		in.moveX = padX;
 		in.moveY = padY;
-		if (padY > 0.35f) in.buttons |= PortEngine::OGButton_Forward;
-		else if (padY < -0.35f) in.buttons |= PortEngine::OGButton_Back;
-		if (padX > 0.35f) in.buttons |= PortEngine::OGButton_RotateR;
-		else if (padX < -0.35f) in.buttons |= PortEngine::OGButton_RotateL;
 		if (held & KEY_A) in.buttons |= PortEngine::OGButton_Action;
 		if (held & KEY_B) in.buttons |= PortEngine::OGButton_Jump;
 		if (held & KEY_X) in.buttons |= PortEngine::OGButton_Weapon;
 		if (held & KEY_Y) in.buttons |= PortEngine::OGButton_Parade;
 		if (held & KEY_L) in.buttons |= PortEngine::OGButton_Left;
 		if (held & KEY_R) in.buttons |= PortEngine::OGButton_Right;
-		if (held & KEY_ZL) in.buttons |= PortEngine::OGButton_Walk;
-		if (held & KEY_ZR) in.buttons |= PortEngine::OGButton_Sneak;
-		if (held & KEY_DUP) in.buttons |= PortEngine::OGButton_FirstPerson;
-		if (held & KEY_DDOWN) in.buttons |= PortEngine::OGButton_LookBack;
-		if (held & KEY_DLEFT) in.buttons |= PortEngine::OGButton_ActionLeft;
-		if (held & KEY_DRIGHT) in.buttons |= PortEngine::OGButton_ActionRight;
+		if (held & KEY_ZL) in.buttons |= PortEngine::OGButton_Cycle;
+		if (held & KEY_ZR) in.buttons |= PortEngine::OGButton_Focus;
+		if (held & KEY_DUP) in.buttons |= PortEngine::OGButton_DpadUp;
+		if (held & KEY_DDOWN) in.buttons |= PortEngine::OGButton_DpadDown;
+		if (held & KEY_DLEFT) in.buttons |= PortEngine::OGButton_DpadLeft;
+		if (held & KEY_DRIGHT) in.buttons |= PortEngine::OGButton_DpadRight;
 
 		const uint64_t tickT0 = g3::sys::timeMs();
 		runtime.tick(uint32_t(dt > 50 ? 50 : dt), in);

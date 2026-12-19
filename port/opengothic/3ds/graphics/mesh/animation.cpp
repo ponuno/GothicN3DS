@@ -313,13 +313,46 @@ void Animation::AnimData::unlinkSamples() {
   if(newer) newer->older = older; else newest = older;
   if(older) older->newer = newer; else oldest = newer;
   newer = older = nullptr;
-  residentBytes -= samples.capacity()*sizeof(zenkit::AnimationSample);
+  residentBytes -= sampleCount*sizeof(PackedSample);
+  }
+
+void Animation::AnimData::trimSamples(size_t incoming) {
+  while(oldest!=nullptr && residentBytes+incoming>768u*1024u) {
+    auto* victim = oldest;
+    victim->unlinkSamples();
+    victim->pages.clear();
+    victim->sampleCount = 0;
+    }
+  }
+
+zenkit::AnimationSample Animation::AnimData::sample(size_t index) const {
+  const auto& p = pages[index/pageSize][index%pageSize];
+  zenkit::AnimationSample ret{};
+  auto& q = ret.rotation;
+  const float scale = (1.f/65535.f)*2.1f;
+  q.x = (float(p[0])-32767.f)*scale;
+  q.y = (float(p[1])-32767.f)*scale;
+  q.z = (float(p[2])-32767.f)*scale;
+  const float len = q.x*q.x + q.y*q.y + q.z*q.z;
+  if(len>1.f) {
+    const float inv = 1.f/std::sqrt(len);
+    q.x *= inv;
+    q.y *= inv;
+    q.z *= inv;
+    q.w = 0.f;
+    } else {
+    q.w = std::sqrt(1.f-len);
+    }
+  ret.position.x = float(p[3])*posScale+posMin;
+  ret.position.y = float(p[4])*posScale+posMin;
+  ret.position.z = float(p[5])*posScale+posMin;
+  return ret;
   }
 
 void Animation::AnimData::ensureSamples() {
   if(newest==this)
     return;
-  if(samples.empty()) {
+  if(sampleCount==0) {
     if(motionLoaded && nodeIndex.empty())
       return;
     const double t0 = PortEngine::ogTimeMs();
@@ -330,22 +363,55 @@ void Animation::AnimData::ensureSamples() {
       return;
       }
     auto reader = entry->open_read();
-    zenkit::ModelAnimation p;
-    p.load(reader.get());
+    ManHeader mh;
+    if(!readManHeader(reader.get(),mh))
+      return;
     if(!headerLoaded) {
       headerLoaded = true;
-      fpsRate    = p.fps;
-      numFrames  = p.frame_count;
-      nodeCount  = p.node_count;
-      posMin     = p.sample_position_min;
-      posScale   = p.sample_position_scale;
+      fpsRate    = mh.fps;
+      numFrames  = mh.frameCount;
+      nodeCount  = mh.nodeCount;
+      posMin     = mh.posMin;
+      posScale   = mh.posScale;
       headerValid = true;
       setupEvents(fpsRate);
       totalTimeMs = fpsRate>0.f ? float(numFrames)*1000.f/fpsRate : 0.f;
       }
-    samples = std::move(p.samples);
+    while(!reader->eof()) {
+      const auto type = ManChunkType(reader->read_ushort());
+      const auto bytes = reader->read_uint();
+      if(type!=ManChunkType::SAMPLES) {
+        const auto start = reader->tell();
+        reader->seek(bytes,zenkit::Whence::CUR);
+        if(reader->tell()-start!=bytes)
+          return;
+        continue;
+        }
+      const uint64_t count = uint64_t(nodeCount)*numFrames;
+      const uint64_t prefix = 4+uint64_t(nodeCount)*4;
+      if(count==0 || prefix>bytes || count>(bytes-prefix)/sizeof(PackedSample))
+        return;
+      trimSamples(size_t(count)*sizeof(PackedSample));
+      (void)reader->read_uint(); // checksum
+      nodeIndex.resize(nodeCount);
+      for(auto& id:nodeIndex)
+        id = reader->read_uint();
+      pages.clear();
+      for(size_t i=0;i<count;i+=pageSize) {
+        const size_t n = std::min(pageSize,size_t(count)-i);
+        auto page = std::make_unique<PackedSample[]>(n);
+        if(reader->read(page.get(),n*sizeof(PackedSample))!=n*sizeof(PackedSample)) {
+          pages.clear();
+          return;
+          }
+        pages.push_back(std::move(page));
+        }
+      sampleCount = size_t(count);
+      break;
+      }
+    if(sampleCount==0)
+      return;
     if(!motionLoaded) {
-      nodeIndex = std::move(p.node_indices);
       setupMoveTr();
       motionLoaded = true;
       }
@@ -359,12 +425,7 @@ void Animation::AnimData::ensureSamples() {
   older = newest;
   if(newest) newest->newer = this; else oldest = this;
   newest = this;
-  residentBytes += samples.capacity()*sizeof(zenkit::AnimationSample);
-  while(residentBytes>1536u*1024u && oldest!=this) {
-    auto* victim = oldest;
-    victim->unlinkSamples();
-    std::vector<zenkit::AnimationSample>().swap(victim->samples);
-    }
+  residentBytes += sampleCount*sizeof(PackedSample);
   }
 
 float Animation::Sequence::atkTotalTime(uint16_t comboLen) const {
@@ -708,18 +769,18 @@ void Animation::AnimData::setupMoveTr() {
   if(nodeIndex[0]!=0)
     return;
 
-  if(0<samples.size() && sz<=samples.size()) {
-    auto& a = samples[0].position;
-    auto& b = samples[samples.size()-sz].position;
+  if(0<sampleCount && sz<=sampleCount) {
+    const auto a = sample(0).position;
+    const auto b = sample(sampleCount-sz).position;
     moveTr.x = b.x-a.x;
     moveTr.y = b.y-a.y;
     moveTr.z = b.z-a.z;
 
-    tr.resize(samples.size()/sz - 1);
+    tr.resize(sampleCount/sz - 1);
     trInvCount = tr.empty() ? 0.f : 1.f/float(tr.size());
     for(size_t i=0, r=0; r<tr.size(); i+=sz,++r) {
       auto& p  = tr[r];
-      auto& bi = samples[i].position;
+      const auto bi = sample(i).position;
       p.x = bi.x-a.x;
       p.y = bi.y-a.y;
       p.z = bi.z-a.z;
@@ -736,10 +797,11 @@ void Animation::AnimData::setupMoveTr() {
       }
     }
 
-  if(0<samples.size()){
-    translate.x = samples[0].position.x;
-    translate.y = samples[0].position.y;
-    translate.z = samples[0].position.z;
+  if(0<sampleCount){
+    const auto p = sample(0).position;
+    translate.x = p.x;
+    translate.y = p.y;
+    translate.z = p.z;
     }
   }
 

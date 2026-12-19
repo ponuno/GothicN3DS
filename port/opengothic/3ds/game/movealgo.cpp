@@ -8,6 +8,9 @@
 #include "world/world.h"
 #include "gamesession.h"
 #include "serialize.h"
+#ifdef __3DS__
+#include "og_diag.h"
+#endif
 
 namespace {
 struct SinAngleCache final {
@@ -184,6 +187,9 @@ void MoveAlgo::tick(uint64_t dt, MvFlags moveFlg) {
     }
 
   if(npc.interactive()!=nullptr) {
+#ifdef __3DS__
+    OgProf _p(18);
+#endif
     tickMobsi(dt);
     return;
     }
@@ -234,6 +240,9 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
     };
 
   if(flags==Run && !npc.visual.pose().hasMoveMotionNow()) {
+#ifdef __3DS__
+    OgProf _p(15);
+#endif
     if(canStay(npc.position()))
       return false;
     }
@@ -246,17 +255,29 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
   const auto bs    = npc.bodyStateMasked();
   const auto pos0  = npc.position();
   Tempest::Vec3 dp;
+#ifdef __3DS__
+  { OgProf _p(19); dp = (!grav && state!=Slide) ? npcMoveSpeed(dt,moveFlg) : npcFallSpeed(dt); }
+#else
   dp = (!grav && state!=Slide) ? npcMoveSpeed(dt,moveFlg) : npcFallSpeed(dt);
+#endif
   const bool walk  = bool(npc.wlkMode & WalkBit::WM_Walk) && (state==Run);
   // Stationary grounded NPCs (the common case in routines) can reuse the
   // cached ground/water hits. Tiny animation root offsets (breathing/sway
   // transitions) would only be skipped by physics and pulled back to ground.
   if(state==Run && dp.x>-1.f && dp.x<1.f && dp.y>-1.f && dp.y<1.f && dp.z>-1.f && dp.z<1.f) {
+#ifdef __3DS__
+    OgProf _p(15);
+#endif
     if(canStay(npc.position()))
       return false;
     }
   DynamicWorld::CollisionTest info;
+#ifdef __3DS__
+  bool moved = false;
+  { OgProf _p(16); moved = tryMove(dp,info); }
+#else
   bool moved = tryMove(dp,info);
+#endif
   if(!moved) {
     info.preFall = false;
     if(state==Slide) {
@@ -298,6 +319,8 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
   bool gValid = false;
   float ground = 0.f;
   float water  = 0.f;
+#ifdef __3DS__
+  { OgProf _p(17);
   ground = dropRay (pos, gValid);
   if(ground > npc.world().physic()->maxWaterY()) {
     cacheW.wdepth = -std::numeric_limits<float>::infinity();
@@ -310,6 +333,21 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
   else {
     water = waterRay(pos);
     }
+  }
+#else
+  ground = dropRay (pos, gValid);
+  if(ground > npc.world().physic()->maxWaterY()) {
+    cacheW.wdepth = -std::numeric_limits<float>::infinity();
+    cacheW.hasCol = false;
+    cacheW.x = pos.x;
+    cacheW.y = pos.y;
+    cacheW.z = pos.z;
+    water = cacheW.wdepth;
+    }
+  else {
+    water = waterRay(pos);
+    }
+#endif
 
 
   if(dp==Tempest::Vec3() && pos.y==ground && state!=Jump && state!=Slide)

@@ -31,18 +31,23 @@ struct Log {
 	}
 
 	template <class... A> static void write(const char* level, const A&... a) {
-		std::string line;
-		line.reserve(128);
-		line += "[og:";
-		line += level;
-		line += "] ";
-		(appendOne(line, a), ...);
-		std::fputs(line.c_str(), stderr);
+		// Fixed stack buffer: logging must not allocate on the game heap (the
+		// console heap is nearly full and short-lived log strings fragment it).
+		char line[1024];
+		size_t n = 0;
+		appendLiteral(line, n, sizeof(line), "[og:");
+		appendLiteral(line, n, sizeof(line), level);
+		appendLiteral(line, n, sizeof(line), "] ");
+		const size_t prefix = n;
+		(appendOne(line, n, sizeof(line), a), ...);
+		if (n == prefix && level[0] == 'D') return;
+		line[n] = 0;
+		std::fputs(line, stderr);
 		std::fputc('\n', stderr);
 		auto& cb = outputFn();
 		if (cb) {
 			const Mode m = level[0] == 'E' ? Error : (level[0] == 'D' ? Debug : Info);
-			cb(m, line.c_str());
+			cb(m, line);
 		}
 	}
 
@@ -52,20 +57,36 @@ private:
 		return f;
 	}
 
-	template <class T> static void appendOne(std::string& dst, const T& v) {
+	static void appendLiteral(char* dst, size_t& n, size_t cap, const char* s) {
+		while (*s && n + 1 < cap) dst[n++] = *s++;
+	}
+	static void appendBytes(char* dst, size_t& n, size_t cap, const char* p, size_t len) {
+		const size_t room = cap - 1 - n;
+		if (len > room) len = room;
+		if (len != 0) std::memcpy(dst + n, p, len);
+		n += len;
+	}
+
+	template <class T> static void appendOne(char* dst, size_t& n, size_t cap, const T& v) {
 		if constexpr (std::is_convertible_v<const T&, std::string_view>) {
 			const std::string_view s = std::string_view(v);
-			if (const void* p = s.data()) dst.append(static_cast<const char*>(p), s.size());
+			if (const void* p = s.data()) appendBytes(dst, n, cap, static_cast<const char*>(p), s.size());
 		} else if constexpr (std::is_arithmetic_v<T>) {
 			char buf[64];
+			int len = 0;
 			if constexpr (std::is_integral_v<T>)
-				std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
+				len = std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v));
 			else
-				std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
-			dst += buf;
+				len = std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
+			if (len > 0) appendBytes(dst, n, cap, buf, size_t(len));
+		} else if constexpr (std::is_pointer_v<T>) {
+			char buf[32];
+			const int len = std::snprintf(buf, sizeof(buf), "0x%08llx",
+			                              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(v)));
+			if (len > 0) appendBytes(dst, n, cap, buf, size_t(len));
 		} else {
 			(void)v;
-			dst += "<?>";
+			appendLiteral(dst, n, cap, "<?>");
 		}
 	}
 };

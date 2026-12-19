@@ -137,8 +137,9 @@ class Npc final {
     float      qDistTo(const Item& p) const;
     auto       fightDistanceTo(const Npc& npc) const -> Tempest::Vec3;
 
-    void       updateAnimation(uint64_t dt, bool force = false);
+    void       updateAnimation(uint64_t dt, bool force = false, bool updateSamples = true);
     void       updateTransform();
+    void       releaseLegacyPoseSamples() { visual.releasePoseSamples(); }
 
     std::string_view displayName() const;
     auto       displayPosition() const -> Tempest::Vec3;

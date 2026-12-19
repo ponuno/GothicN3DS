@@ -1309,6 +1309,70 @@ const ProtoMesh* Resources::loadMesh(std::string_view name) {
   return inst->implLoadMesh(name);
   }
 
+#ifdef __3DS__
+const ProtoMesh* Resources::loadLegacyModel(std::string_view name) {
+  if(name.empty() || inst==nullptr)
+    return nullptr;
+  std::lock_guard<std::recursive_mutex> g(inst->sync);
+  auto cname = std::string(name);
+  auto& cache = inst->aniMeshCache;
+  auto it = cache.find(cname);
+  if(it!=cache.end())
+    return it->second.get();
+
+  auto& st = PortEngine::loadStats();
+  const double t0 = PortEngine::ogTimeMs();
+  std::unique_ptr<ProtoMesh> t;
+  if(FileExt::hasExt(name,"MDS")) {
+    const Skeleton* sk = Resources::loadSkeleton(name);
+    if(sk!=nullptr)
+      t.reset(new ProtoMesh(*sk,name));
+    } else
+  if(FileExt::hasExt(name,"MDL") || FileExt::hasExt(name,"ASC")) {
+    std::string mdl(name);
+    FileExt::exchangeExt(mdl,"ASC","MDL");
+    if(const auto* entry = PortEngine::ogFindVfs(mdl)) {
+      zenkit::Model mdm;
+      auto reader = entry->open_read();
+      mdm.load(reader.get());
+      if(mdm.hierarchy.nodes.size()>0) {
+        std::unique_ptr<Skeleton> sk {new Skeleton(mdm.hierarchy,nullptr,mdl)};
+        t.reset(new ProtoMesh(std::move(sk),mdl));
+        }
+      }
+    }
+  if(t==nullptr) {
+    ++st.meshMiss.count;
+    return nullptr;
+    }
+  ++st.meshMiss.count;
+  ++st.meshBuild.count;
+  st.meshBuild.ms += PortEngine::ogTimeMs() - t0;
+  const ProtoMesh* ret = t.get();
+  cache[cname] = std::move(t);
+  return ret;
+  }
+
+const ProtoMesh* Resources::loadLegacyMesh(std::string_view name,
+                                           const Tempest::Vec3& bmin,
+                                           const Tempest::Vec3& bmax) {
+  if(name.empty() || inst==nullptr)
+    return nullptr;
+  std::lock_guard<std::recursive_mutex> g(inst->sync);
+  auto cname = std::string(name);
+  auto& cache = inst->aniMeshCache;
+  auto it = cache.find(cname);
+  if(it!=cache.end())
+    return it->second.get();
+  auto t = std::make_unique<ProtoMesh>(name,bmin,bmax);
+  auto& st = PortEngine::loadStats();
+  ++st.meshHit.count;
+  const ProtoMesh* ret = t.get();
+  cache[cname] = std::move(t);
+  return ret;
+  }
+#endif
+
 const PfxEmitterMesh* Resources::loadEmiterMesh(std::string_view name) {
   if(name.empty())
     return nullptr;

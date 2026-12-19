@@ -48,6 +48,10 @@ struct LegacyStats {
 // Legacy baked world will draw it.
 bool legacyWorldEnabled();
 void setLegacyWorldEnabled(bool on);
+bool legacyVobStreaming();
+void setLegacyVobStreaming(bool on);
+void setLegacyVobTreeOffset(uint32_t offset);
+uint32_t legacyVobTreeOffset();
 // Converts OpenGothic's Tempest view (Vulkan-style +Y down, stored column-major)
 // to the Legacy left-handed +Y-up view convention used by viewLH().
 g3::Mat4 legacyViewFromOpenGothic(const float view[16]);

@@ -80,6 +80,7 @@ class MdlVisual final {
 
     const Pose&                    pose() const { return *skInst; }
     bool                           updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint64_t dt, bool force);
+void                           releasePoseSamples();
     void                           processLayers  (World& world);
     bool                           processEvents(World& world, uint64_t &barrier, Animation::EvCount &ev);
     auto                           mapBone(const size_t boneId) const -> Tempest::Vec3;
@@ -165,14 +166,16 @@ class MdlVisual final {
     std::vector<MeshAttach>        item;
     std::vector<MeshAttach>        attach;
 
+    // 3DS: each Effect is ~280 bytes and almost every NPC has neither a magic
+    // weapon effect nor a script effect. Allocate these two slots on demand.
     std::vector<PfxSlot>           effects;
-    PfxSlot                        pfx;
+    std::unique_ptr<PfxSlot>       pfx;
 
     TorchSlot                      torch;
 
     std::string                    hnpcVisualName;
     bool                           hnpcFlagGhost = false;
-    PfxSlot                        hnpcVisual;
+    std::unique_ptr<PfxSlot>       hnpcVisual;
 
     const Skeleton*                skeleton=nullptr;
 

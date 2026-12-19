@@ -63,6 +63,10 @@ class Pose final {
 
     void               setObjectMatrix(const Tempest::Matrix4x4& obj, bool sync);
     bool               update(uint64_t tickCount, bool force);
+    // Drops the per-bone sampling buffers (used for off-screen NPCs in the
+    // Legacy renderer path; layers/state remain intact and are resampled on
+    // demand when the object becomes visible again).
+    void               releaseSamples();
 
     void               processLayers(AnimationSolver &solver, uint64_t tickCount);
     bool               processEvents(uint64_t& barrier, uint64_t now, Animation::EvCount &ev) const;
@@ -194,6 +198,7 @@ class Pose final {
     uint64_t                        lastUpdate=0;
     ComboState                      combo;
     bool                            needToUpdate = true;
+    mutable bool                    trDirty = true;
     uint8_t                         hasEvents = 0;
     uint8_t                         isFlyCombined = 0;
     uint8_t                         hasTransitions = 0;
@@ -206,6 +211,7 @@ class Pose final {
     std::vector<SampleStatus>            hasSamples;
     std::vector<zenkit::AnimationSample> base;
     std::vector<zenkit::AnimationSample> prev;
-    std::vector<Tempest::Matrix4x4>      tr;
+    mutable std::vector<Tempest::Matrix4x4> tr;
     Tempest::Matrix4x4              pos;
+    void ensureTr() const;
   };

@@ -45,6 +45,20 @@
 namespace g3 {
 namespace gfx {
 
+// All GPU-owning calls (frame recording plus texture/mesh create/destroy) are
+// serialized against the game thread, which may still load or release a UI
+// picture while the render thread records a frame. Reentrant for the render
+// thread's own nested resource operations.
+static LightLock gApiLock = 1;
+static thread_local int gApiDepth = 0;
+struct ApiGuard final {
+	ApiGuard() { if (gApiDepth++ == 0) LightLock_Lock(&gApiLock); }
+	~ApiGuard() { if (--gApiDepth == 0) LightLock_Unlock(&gApiLock); }
+	};
+
+void apiLock() { if (gApiDepth++ == 0) LightLock_Lock(&gApiLock); }
+void apiUnlock() { if (--gApiDepth == 0) LightLock_Unlock(&gApiLock); }
+
 struct Texture {
 	C3D_Tex tex;
 	u32 bytes; // counted in MemStats (0 for the overlay's own: it is not the world's)
@@ -56,6 +70,7 @@ struct Mesh {
 	u16* indices;
 	u32 vertexCount, indexCount;
 	u32 vertexCap, indexCap;
+	bool sharedVerts;
 };
 
 namespace {
@@ -646,7 +661,7 @@ void freeTexture(Texture* t) {
 }
 
 void freeMesh(Mesh* m) {
-	linearFree(m->vertices);
+	if (!m->sharedVerts) linearFree(m->vertices);
 	linearFree(m->indices);
 	free(m);
 }
@@ -805,7 +820,7 @@ bool init() {
 				shaderProgramSetVsh(&gProgramFastSun, &gDvlb->DVLE[4]);
 			}
 			static const char* const kShared[] = {"mvp", "fogRow", "chunk", "params", "dayDelta", "texOffset", "lightK", "aoK", "fx"};
-			static const char* const kSkin[] = {"mvp", "fogRow", "params", "texOffset", "skinLight", "bones", "fading"};
+			static const char* const kSkin[] = {"mvp", "fogRow", "params", "texOffset", "skinLight", "bones"};
 			gMvpShader = true;
 			for (const char* name : kShared) {
 				const int a = shaderInstanceGetUniformLocation(gProgram.vertexShader, name);
@@ -1012,6 +1027,7 @@ void shutdown() {
 }
 
 void releaseDestroyed() {
+	ApiGuard apiGuard;
 	if (!gReady || gInFrame) return;
 #ifndef G3DS_OPENGOTHIC_RUNTIME
 	if (gDeadTextures.count == 0 && gDeadMeshes.count == 0) return;
@@ -1026,6 +1042,7 @@ void releaseDestroyed() {
 }
 
 Texture* textureCreate(const TexHeader& h, const u8* data) {
+	ApiGuard apiGuard;
 	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
 	if (!t) return nullptr;
 
@@ -1104,6 +1121,7 @@ void textureUpdateEtc1(Texture* t, const u8* data) {
 }
 
 void textureDestroy(Texture* t) {
+	ApiGuard apiGuard;
 	if (!t) return;
 	// citro3d keeps the pointer of the bound texture and reads it again
 	// whenever it re-sends the texture unit (after the HOME menu, for one).
@@ -1134,6 +1152,7 @@ static void initBufInfo(C3D_BufInfo* info) {
 }
 
 Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indices, u32 indexCount) {
+	ApiGuard apiGuard;
 	Mesh* m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
 	if (!m) {
 #if defined(G3DS_OPENGOTHIC_RUNTIME)
@@ -1189,7 +1208,120 @@ void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount) {
 	GSPGPU_FlushDataCache(m->vertices, bytes);
 }
 
+Mesh* meshCreateLod(const Mesh* src, const ModelPart* parts, u32 partCount, float posScale, float cellCm,
+                    u32* outFirst, u32* outCount) {
+	if (!src || !parts || !outFirst || !outCount || src->vertexCount == 0 || src->indexCount == 0 ||
+	    !(posScale > 0.0f) || !(cellCm > 0.0f) || src->vertexCount > 65535)
+		return nullptr;
+	const u32 vc = src->vertexCount;
+	const u32 ic = src->indexCount;
+	u16* out = static_cast<u16*>(malloc(size_t(ic) * sizeof(u16)));
+	u32* remap = static_cast<u32*>(malloc(size_t(vc) * sizeof(u32)));
+	u32* clusterRep = static_cast<u32*>(malloc(size_t(vc) * sizeof(u32)));
+	float* clusterDist = static_cast<float*>(malloc(size_t(vc) * sizeof(float)));
+	if (!out || !remap || !clusterRep || !clusterDist) {
+		free(out); free(remap); free(clusterRep); free(clusterDist);
+		return nullptr;
+	}
+	u32 hcap = 64;
+	while (hcap < vc * 2u) hcap <<= 1;
+	u64* hkey = static_cast<u64*>(malloc(size_t(hcap) * sizeof(u64)));
+	u32* hval = static_cast<u32*>(malloc(size_t(hcap) * sizeof(u32)));
+	if (!hkey || !hval) {
+		free(out); free(remap); free(clusterRep); free(clusterDist); free(hkey); free(hval);
+		return nullptr;
+	}
+	const WorldVertex* sv = src->vertices;
+	const u16* si = src->indices;
+	const float invCell = 1.0f / cellCm;
+	u32 outN = 0;
+	for (u32 pi = 0; pi < partCount; ++pi) {
+		outFirst[pi] = outN;
+		outCount[pi] = 0;
+		const ModelPart& part = parts[pi];
+		if (part.indexCount == 0 || part.firstIndex + part.indexCount > ic) continue;
+		memset(remap, 0xFF, size_t(vc) * sizeof(u32));
+		memset(hkey, 0xFF, size_t(hcap) * sizeof(u64));
+		u32 ncl = 0;
+		for (u32 k = 0; k < part.indexCount; ++k) {
+			const u32 vi = si[part.firstIndex + k];
+			if (vi >= vc || remap[vi] != 0xFFFFFFFFu) continue;
+			const WorldVertex& v = sv[vi];
+			const float fx = float(v.x) * posScale;
+			const float fy = float(v.y) * posScale;
+			const float fz = float(v.z) * posScale;
+			const int cx = int(floorf(fx * invCell));
+			const int cy = int(floorf(fy * invCell));
+			const int cz = int(floorf(fz * invCell));
+			const u32 bone = u32(v.r) / 3u;
+			const u64 key = (u64(u16(cx)) << 48) | (u64(u16(cy)) << 32) | (u64(u16(cz)) << 16) | u64(bone);
+			u32 slot = u32((key * 0x9E3779B97F4A7C15ull) >> 32) & (hcap - 1u);
+			while (hkey[slot] != ~0ull && hkey[slot] != key) slot = (slot + 1u) & (hcap - 1u);
+			if (hkey[slot] == ~0ull) {
+				hkey[slot] = key;
+				hval[slot] = ncl;
+				clusterRep[ncl] = vi;
+				const float ccx = (float(cx) + 0.5f) * cellCm;
+				const float ccy = (float(cy) + 0.5f) * cellCm;
+				const float ccz = (float(cz) + 0.5f) * cellCm;
+				const float dx = fx - ccx, dy = fy - ccy, dz = fz - ccz;
+				clusterDist[ncl] = dx * dx + dy * dy + dz * dz;
+				remap[vi] = ncl++;
+			} else {
+				const u32 cl = hval[slot];
+				const float ccx = (float(cx) + 0.5f) * cellCm;
+				const float ccy = (float(cy) + 0.5f) * cellCm;
+				const float ccz = (float(cz) + 0.5f) * cellCm;
+				const float dx = fx - ccx, dy = fy - ccy, dz = fz - ccz;
+				const float d2 = dx * dx + dy * dy + dz * dz;
+				if (d2 < clusterDist[cl]) { clusterDist[cl] = d2; clusterRep[cl] = vi; }
+				remap[vi] = cl;
+			}
+		}
+		for (u32 t = 0; t + 2 < part.indexCount; t += 3) {
+			const u32 ia = si[part.firstIndex + t];
+			const u32 ib = si[part.firstIndex + t + 1];
+			const u32 icc = si[part.firstIndex + t + 2];
+			if (ia >= vc || ib >= vc || icc >= vc) continue;
+			const u32 a = clusterRep[remap[ia]];
+			const u32 b = clusterRep[remap[ib]];
+			const u32 c = clusterRep[remap[icc]];
+			if (a == b || b == c || a == c) continue;
+			if (outN + 3 > ic) break;
+			out[outN++] = u16(a);
+			out[outN++] = u16(b);
+			out[outN++] = u16(c);
+		}
+		outCount[pi] = outN - outFirst[pi];
+	}
+	free(remap); free(clusterRep); free(clusterDist); free(hkey); free(hval);
+	if (outN == 0 || outN * 100u >= ic * 95u) {
+		free(out);
+		return nullptr;
+	}
+	Mesh* m = static_cast<Mesh*>(calloc(1, sizeof(Mesh)));
+	if (!m) { free(out); return nullptr; }
+	const u32 ibytes = outN * u32(sizeof(u16));
+	m->indices = static_cast<u16*>(linearAlloc(ibytes));
+	if (!m->indices) { free(m); free(out); return nullptr; }
+	memcpy(m->indices, out, ibytes);
+	free(out);
+	GSPGPU_FlushDataCache(m->indices, ibytes);
+	m->vertices = src->vertices;
+	m->sharedVerts = true;
+	m->vertexCount = vc;
+	m->indexCount = outN;
+	m->vertexCap = 0;
+	m->indexCap = outN;
+	initBufInfo(&m->buf);
+	BufInfo_Add(&m->buf, m->vertices, sizeof(WorldVertex), 3, 0x210);
+	gMem.meshBytes += ibytes;
+	++gMem.meshCount;
+	return m;
+}
+
 void meshDestroy(Mesh* m) {
+	ApiGuard apiGuard;
 	if (!m) return;
 	if (gBoundMesh == m) gBoundMesh = nullptr;
 	gMem.meshBytes -= m->vertexCap * u32(sizeof(WorldVertex)) + m->indexCap * u32(sizeof(u16));
@@ -1261,6 +1393,7 @@ static void noteTopBuffer() {
 }
 
 bool captureFrame(u16* rgb565, int w, int h) {
+	ApiGuard apiGuard;
 	if (!gReady || gInFrame || !rgb565 || w <= 0 || h <= 0) return false;
 	noteTopBuffer();
 	u16 fbw = 0, fbh = 0;
@@ -1299,6 +1432,7 @@ bool captureFrame(u16* rgb565, int w, int h) {
 
 
 void frameBegin(const FrameDesc& f) {
+	ApiGuard apiGuard;
 	noteTopBuffer();
 	gFrame = f;
 	++gFrameSeq; // fix232: which frame a recorded reflection pass belongs to
@@ -1649,9 +1783,12 @@ void drawSkinned(Mesh* m, u32 firstIndex, u32 indexCount, const SkinDraw& skin) 
 	// restore its transform even if it matches the previous world batch.
 	gOgChunkValid = false;
 	setParams(skin.uvScale);
+	setFade(1.0f); // characters never dissolve
 	gLampsSent = false; // (the palette goes where the lamps were)
-	C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocSkinLight, skin.light[0], skin.light[1], skin.light[2], 0.0f);
 	if (gProgramSkinReady) {
+		// The characters' entry takes the light already divided by 255 (world_skin.v.pica).
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocSkinLight, skin.light[0] * (1.0f / 255.0f), skin.light[1] * (1.0f / 255.0f),
+		              skin.light[2] * (1.0f / 255.0f), 0.0f);
 		// The characters' entry: the position step and the origin go into the rows, so that one dph per row
 		// gives the place relative to the lattice point (world_skin.v.pica).
 		const float s = skin.posScale;
@@ -1668,6 +1805,7 @@ void drawSkinned(Mesh* m, u32 firstIndex, u32 indexCount, const SkinDraw& skin) 
 		bindProgram(PROGRAM_SKIN);
 		guardUnit1();
 	} else {
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocSkinLight, skin.light[0], skin.light[1], skin.light[2], 0.0f);
 		C3D_FVUnifSet(GPU_VERTEX_SHADER, gLocChunk, off[0], off[1], off[2], skin.posScale);
 		for (u32 b = 0; b < skin.boneCount; ++b) {
 			const float* row = skin.bones + b * 12;
@@ -2310,6 +2448,7 @@ const u8* ogFramebuffer() { return nullptr; }
 OgStats ogStats() { return gOg.stats; }
 
 Texture* uiTextureCreate(u16 w, u16 h, const u8* coverage, bool smooth) {
+	ApiGuard apiGuard;
 	const auto pot = [](u32 v) { return v >= 8 && v <= 1024 && (v & (v - 1)) == 0; };
 	if (!coverage || !pot(w) || !pot(h)) return nullptr;
 	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
@@ -2347,6 +2486,7 @@ Texture* uiTextureCreate(u16 w, u16 h, const u8* coverage, bool smooth) {
 }
 
 Texture* uiTextureCreateColor(u16 w, u16 h, const u16* rgb565) {
+	ApiGuard apiGuard;
 	const auto pot = [](u32 v) { return v >= 8 && v <= 1024 && (v & (v - 1)) == 0; };
 	if (!rgb565 || !pot(w) || !pot(h)) return nullptr;
 	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
@@ -2376,6 +2516,7 @@ Texture* uiTextureCreateColor(u16 w, u16 h, const u16* rgb565) {
 
 // (As uiTextureCreateColor, in the GPU's RGBA4: the same 16-bit texels, the same order.)
 Texture* uiTextureCreateRGBA4(u16 w, u16 h, const u16* rgba4) {
+	ApiGuard apiGuard;
 	const auto pot = [](u32 v) { return v >= 8 && v <= 1024 && (v & (v - 1)) == 0; };
 	if (!rgba4 || !pot(w) || !pot(h)) return nullptr;
 	Texture* t = static_cast<Texture*>(calloc(1, sizeof(Texture)));
@@ -2530,6 +2671,7 @@ void serviceReflection() {
 }
 
 void frameEnd() {
+	ApiGuard apiGuard;
 	if (!gInFrame) return;
 	if (gOg.active) ogEnd();
 	gInFrame = false;

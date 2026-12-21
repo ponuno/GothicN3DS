@@ -322,6 +322,52 @@ void Ui::release() {
 	if (_font) gfx::textureDestroy(_font);
 	_font = nullptr;
 	_count = 0;
+	_opCount = _batchStart = 0;
+	_deferred = false;
+}
+
+void Ui::beginDeferred() {
+	_count = _opCount = _batchStart = _dropped = 0;
+	_deferred = true;
+}
+
+void Ui::replay() {
+	for (u32 i = 0; i < _opCount; ++i) {
+		const Op& op = _ops[i];
+		if (op.tex && op.count && op.first + op.count <= _count)
+			gfx::uiDraw(op.tex, _quads + op.first, op.count);
+	}
+	_count = _opCount = _batchStart = 0;
+	_deferred = false;
+}
+
+void Ui::pictureQuad(gfx::Texture* tex, int x0, int y0, int x1, int y1,
+                     int u0, int v0, int u1, int v1, u32 rgba) {
+	if (!tex || x1 <= x0 || y1 <= y0) return;
+	flush();
+	if (_count >= gfx::UI_MAX_QUADS) {
+		++_dropped;
+		return;
+	}
+	gfx::UiQuad& q = _quads[_count];
+	q.x0 = i16(x0);
+	q.y0 = i16(y0);
+	q.x1 = i16(x1);
+	q.y1 = i16(y1);
+	q.u0 = u16(u0);
+	q.v0 = u16(v0);
+	q.u1 = u16(u1);
+	q.v1 = u16(v1);
+	q.rgba[0] = u8(rgba >> 24);
+	q.rgba[1] = u8(rgba >> 16);
+	q.rgba[2] = u8(rgba >> 8);
+	q.rgba[3] = u8(rgba);
+	if (_opCount < MAX_OPS)
+		_ops[_opCount++] = Op {tex, _count, 1};
+	else
+		++_dropped;
+	++_count;
+	_batchStart = _count;
 }
 
 int Ui::lineHeight(int size) {
@@ -464,6 +510,11 @@ void Ui::bar(int x0, int y0, int x1, int y1, float share, u32 fill, u32 back) {
 
 void Ui::picture(gfx::Texture* tex, int texW, int texH, u8 alpha) {
 	if (!tex) return;
+	if (_deferred) {
+		pictureQuad(tex, 0, 0, gfx::SCREEN_W, gfx::SCREEN_H, 0, 0, texW, texH,
+		            0xFFFFFF00u | alpha);
+		return;
+	}
 	flush();
 	gfx::UiQuad q {};
 	q.x0 = 0;
@@ -481,6 +532,10 @@ void Ui::picture(gfx::Texture* tex, int texW, int texH, u8 alpha) {
 
 void Ui::picture(gfx::Texture* tex, int texW, int texH, int x0, int y0, int x1, int y1, u32 rgba) {
 	if (!tex || x1 <= x0 || y1 <= y0) return;
+	if (_deferred) {
+		pictureQuad(tex, x0, y0, x1, y1, 0, 0, texW, texH, rgba);
+		return;
+	}
 	flush();
 	gfx::UiQuad q {};
 	q.x0 = i16(x0);
@@ -498,6 +553,10 @@ void Ui::picture(gfx::Texture* tex, int texW, int texH, int x0, int y0, int x1, 
 
 void Ui::pictureRegion(gfx::Texture* tex, int u0, int v0, int u1, int v1, int x0, int y0, int x1, int y1, u32 rgba) {
 	if (!tex || x1 <= x0 || y1 <= y0 || u1 <= u0 || v1 <= v0) return;
+	if (_deferred) {
+		pictureQuad(tex, x0, y0, x1, y1, u0, v0, u1, v1, rgba);
+		return;
+	}
 	flush();
 	gfx::UiQuad q {};
 	q.x0 = i16(x0);
@@ -516,6 +575,16 @@ void Ui::pictureRegion(gfx::Texture* tex, int u0, int v0, int u1, int v1, int x0
 }
 
 void Ui::flush() {
+	if (_deferred) {
+		if (_count > _batchStart) {
+			if (_opCount < MAX_OPS)
+				_ops[_opCount++] = Op {_font, _batchStart, _count - _batchStart};
+			else
+				++_dropped;
+			_batchStart = _count;
+		}
+		return;
+	}
 	if (_font && _count) gfx::uiDraw(_font, _quads, _count);
 	_count = 0;
 }

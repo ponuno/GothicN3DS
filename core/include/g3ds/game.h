@@ -247,6 +247,23 @@ struct LookEntry {
 };
 static_assert(sizeof(LookEntry) == 20, "LookEntry layout");
 
+// "meta/npclod" (--npc-impostor): a 2D billboard model for looks seen from afar (a crossed cut-out
+// quad with a baked two-view atlas). Optional: an archive without it draws characters as before.
+constexpr u32 NPCLOD_MAGIC = fourcc('G', '3', 'I', 'L');
+constexpr u32 NPCLOD_VERSION = 1;
+struct NpcLodHeader {
+	u32 magic;
+	u32 version;
+	u32 count;
+	u32 reserved;
+};
+static_assert(sizeof(NpcLodHeader) == 16, "NpcLodHeader layout");
+struct NpcLodEntry {
+	u32 lookKey; // LookEntry::key
+	u32 model;   // pak entry hash of the billboard model
+};
+static_assert(sizeof(NpcLodEntry) == 8, "NpcLodEntry layout");
+
 // "meta/forms" (fix151): what a transforming spell makes the player's character - the whole model of each creature
 // the scripts name with Npc_SetActiveSpellInfo, baked like the hero's ("model/form.<instance>").
 //   FormsHeader | FormEntry[count]

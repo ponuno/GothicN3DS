@@ -219,9 +219,15 @@ void GameSession::save(Serialize &fout, std::string_view name, const Pixmap& scr
 
   fout.setEntry("game/session");
   fout.write(ticks,wrldTime,wrldTimePart,wrld->name());
+#ifdef __3DS__
+  PortEngine::ogDiag("save: session");
+#endif
 
   fout.setEntry("game/camera");
   cam->save(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: camera");
+#endif
   Gothic::inst().setLoadingProgress(5);
 
   for(auto& i:visitedWorlds) {
@@ -231,17 +237,29 @@ void GameSession::save(Serialize &fout, std::string_view name, const Pixmap& scr
   Gothic::inst().setLoadingProgress(25);
 
   wrld->save(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: world");
+#endif
   Gothic::inst().setLoadingProgress(60);
 
   fout.setEntry("game/perc");
   vm->savePerc(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: perc");
+#endif
 
   fout.setEntry("game/quests");
   vm->saveQuests(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: quests");
+#endif
 
   fout.setEntry("game/daedalus");
   vm->saveVar(fout);
   Gothic::inst().setLoadingProgress(80);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: session stages done");
+#endif
   }
 
 void GameSession::setupSettings() {
@@ -310,8 +328,32 @@ void GameSession::setTime(gtime t) {
   wrldTime = t;
   }
 
+#ifdef __3DS__
+namespace {
+struct GsTickPerf {
+  double scale=0, vm=0, world=0, other=0, total=0;
+  uint32_t n=0;
+  void add(double a,double b,double c,double d,double e) {
+    scale+=a; vm+=b; world+=c; other+=d; total+=e; ++n;
+    if(n < 60) return;
+    const double s = 1.0/double(n);
+    PortEngine::ogDiag("runtime.gstick n=%u scale=%.2f vm=%.2f world=%.2f other=%.2f total=%.2f",
+                       unsigned(n),scale*s,vm*s,world*s,other*s,total*s);
+    *this = GsTickPerf();
+  }
+};
+GsTickPerf gGsTickPerf;
+}
+#endif
+
 void GameSession::tick(uint64_t dt) {
+#ifdef __3DS__
+  const double gs0 = g3::sys::timeMs();
+#endif
   wrld->scaleTime(dt);
+#ifdef __3DS__
+  const double gsScale = g3::sys::timeMs();
+#endif
 
   // apply ztime multiplyer
   dt = dt*timeMul + timeMulFract;
@@ -323,6 +365,9 @@ void GameSession::tick(uint64_t dt) {
   uint64_t add = dt*multTime + wrldTimePart;
   wrldTimePart = add%divTime;
   wrldTime.addMilis(add/divTime);
+#ifdef __3DS__
+  const double gsVm0 = g3::sys::timeMs();
+#endif
 
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   {
@@ -330,6 +375,9 @@ void GameSession::tick(uint64_t dt) {
     const uint64_t t0 = g3::sys::timeMs();
     vm->tick(dt);
     const uint64_t t1 = g3::sys::timeMs();
+#ifdef __3DS__
+    const double gsVm1 = g3::sys::timeMs();
+#endif
     wrld->tick(dt);
     const uint64_t t2 = g3::sys::timeMs();
     if (dbgTick < 16 || (t1 - t0) > 500 || (t2 - t1) > 500)
@@ -339,11 +387,21 @@ void GameSession::tick(uint64_t dt) {
   }
 #else
   vm->tick(dt);
+#ifdef __3DS__
+  const double gsVm1 = g3::sys::timeMs();
+#endif
   wrld->tick(dt);
+#endif
+#ifdef __3DS__
+  const double gsW1 = g3::sys::timeMs();
+  gGsTickPerf.add(gsScale-gs0, gsVm1-gsVm0, gsW1-gsVm1, gsVm0-gsScale, gsW1-gs0);
 #endif
   // std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
   if(exitSessionFlg) {
+#ifdef __3DS__
+    PortEngine::ogDiag("session: script requested ExitSession");
+#endif
     exitSessionFlg = false;
     Gothic::inst().clearGame();
     Gothic::inst().onSessionExit();

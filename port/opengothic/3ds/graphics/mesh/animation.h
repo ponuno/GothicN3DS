@@ -5,6 +5,7 @@
 
 #include <Tempest/Vec>
 #include <array>
+#include <cmath>
 #include <memory>
 
 class Npc;
@@ -59,16 +60,40 @@ class Animation final {
       float                                       totalTimeMs=0.f;
       void                                        ensureHeader() { if(!headerLoaded) loadHeader(); }
       void                                        loadHeader();
-      void                                        ensureMotion() { if(!motionLoaded) ensureSamples(); }
-      void                                        ensureSamples();
+      void                                        ensureMotion() { if(!motionLoaded) loadRoot(); }
+      void                                        ensureSamples(bool forMotion=false);
+      void                                        loadRoot();
       ~AnimData();
 
       zenkit::AnimationSample                     sample(size_t index) const;
+#ifdef __3DS__
+      // Interpolate the packed samples directly: one sqrt per bone instead of
+      // two sample reconstructions plus the slerp normalization.
+      __attribute__((always_inline)) inline void mixSamples(size_t ia, size_t ib, float a, zenkit::AnimationSample& out) const {
+        const auto& pa = pages[ia/pageSize][ia%pageSize];
+        const auto& pb = pages[ib/pageSize][ib%pageSize];
+        const float scale = (1.f/65535.f)*2.1f;
+        const float x = ((float(pa[0]) + (float(pb[0]) - float(pa[0]))*a) - 32767.f)*scale;
+        const float y = ((float(pa[1]) + (float(pb[1]) - float(pa[1]))*a) - 32767.f)*scale;
+        const float z = ((float(pa[2]) + (float(pb[2]) - float(pa[2]))*a) - 32767.f)*scale;
+        const float len = x*x + y*y + z*z;
+        if(len>1.f) {
+          const float inv = 1.f/std::sqrt(len);
+          out.rotation = zenkit::Quat(0.f, x*inv, y*inv, z*inv);
+          } else {
+          out.rotation = zenkit::Quat(std::sqrt(1.f-len), x, y, z);
+          }
+        out.position.x = (float(pa[3]) + (float(pb[3]) - float(pa[3]))*a)*posScale + posMin;
+        out.position.y = (float(pa[4]) + (float(pb[4]) - float(pa[4]))*a)*posScale + posMin;
+        out.position.z = (float(pa[5]) + (float(pb[5]) - float(pa[5]))*a)*posScale + posMin;
+        }
+#endif
       size_t                                      sampleCount=0;
       std::vector<uint32_t>                       nodeIndex;
       std::vector<Tempest::Vec3>                  tr;
       bool                                        hasMoveTr=false;
-      float                                       trInvCount=0.f;
+      bool                                        alwaysStill=false;
+      void                                        updateStillFlag();
 
       uint32_t                                    firstFrame=0;
       uint32_t                                    lastFrame =0;

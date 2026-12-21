@@ -65,6 +65,9 @@
 #include <cstdlib>
 #include <new>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <unistd.h>
 // newlib has no pthread_setname_np; OpenGothic's Workers only uses it for
 // debugger-visible thread names. The declaration is in compat/og_3ds_compat.h.
@@ -76,17 +79,22 @@ static s64 gOgLogT0 = 0;
 static FILE* gOgLogFile = nullptr;
 static char  gOgLogBuf[4096];
 static size_t gOgLogPending = 0;
+static LightLock gOgLogLock = 1;
+static thread_local bool gOgLogBusy = false;
 static void ogLog3ds(const char* fmt, ...) {
-	if (gOgLogFile == nullptr) {
-		gOgLogFile = std::fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
-		if (gOgLogFile == nullptr) return;
-		std::setvbuf(gOgLogFile, gOgLogBuf, _IOFBF, sizeof(gOgLogBuf));
-	}
+	if (gOgLogBusy) return;
+	gOgLogBusy = true;
 	char line[1024];
 	va_list ap;
 	va_start(ap, fmt);
 	std::vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
+	LightLock_Lock(&gOgLogLock);
+	if (gOgLogFile == nullptr) {
+		gOgLogFile = std::fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
+		if (gOgLogFile == nullptr) { LightLock_Unlock(&gOgLogLock); gOgLogBusy = false; return; }
+		std::setvbuf(gOgLogFile, gOgLogBuf, _IOFBF, sizeof(gOgLogBuf));
+	}
 	if (gOgLogT0 == 0) gOgLogT0 = osGetTime();
 	std::fprintf(gOgLogFile, "[%lld] %s\n", (long long)(osGetTime() - gOgLogT0), line);
 	gOgLogPending += std::strlen(line) + 16;
@@ -95,12 +103,15 @@ static void ogLog3ds(const char* fmt, ...) {
 	                 std::strstr(line, "mem ") != nullptr ||
 	                 std::strstr(line, "exception") != nullptr ||
 	                 std::strstr(line, "failed") != nullptr ||
+	                 std::strstr(line, "alloc:") != nullptr ||
 	                 std::strstr(line, "runtime.") != nullptr ||
 	                 std::strstr(line, "legacy") != nullptr;
 	if (hot || gOgLogPending >= 4096) {
 		std::fflush(gOgLogFile);
 		gOgLogPending = 0;
 	}
+	LightLock_Unlock(&gOgLogLock);
+	gOgLogBusy = false;
 }
 #define OG_LOG(...) ogLog3ds(__VA_ARGS__)
 #else
@@ -113,6 +124,7 @@ static void ogLog3ds(const char* fmt, ...) {
 #include <3ds.h>
 extern "C" {
 extern u32 __ctru_linear_heap, __ctru_linear_heap_size;
+extern std::uint32_t gOgMem32Blocks, gOgMem32Bytes;
 void* __real_malloc(std::size_t);
 void* __real_calloc(std::size_t, std::size_t);
 void* __real_realloc(void*, std::size_t);
@@ -136,6 +148,18 @@ struct FbSite {
 };
 FbSite   gFbSites[64];
 uint32_t gFbSiteCount = 0;
+// Spinning on the game thread can starve the audio loader holding the
+// lock. Block in the kernel instead. Allocations precede constructors,
+// so use the unlocked state of libctru's LightLock_Init directly.
+template<LightLock& lock>
+struct PoolGuard {
+	PoolGuard() { LightLock_Lock(&lock); }
+	~PoolGuard() { LightLock_Unlock(&lock); }
+	PoolGuard(const PoolGuard&) = delete;
+	PoolGuard& operator=(const PoolGuard&) = delete;
+};
+LightLock gFbLock = 1;
+using FbGuard = PoolGuard<gFbLock>;
 
 uint32_t noteLinFallback(void* pc, std::size_t sz) {
 	gLinFbCount.fetch_add(1, std::memory_order_relaxed);
@@ -147,6 +171,7 @@ uint32_t noteLinFallback(void* pc, std::size_t sz) {
 	else if (sz < 8192) gLinFbMid.fetch_add(1, std::memory_order_relaxed);
 	else gLinFbLarge.fetch_add(1, std::memory_order_relaxed);
 
+	FbGuard guard;
 	uint32_t idx = 0;
 	for (; idx < gFbSiteCount; ++idx)
 		if (gFbSites[idx].pc == pc) break;
@@ -163,21 +188,32 @@ uint32_t noteLinFallback(void* pc, std::size_t sz) {
 }
 void releaseLinSite(uint32_t idx, std::size_t sz) {
 	gLinFbLive.fetch_sub(uint32_t(sz), std::memory_order_relaxed);
-	if (idx < gFbSiteCount && idx < 64) {
-		const uint32_t v = gFbSites[idx].live;
-		gFbSites[idx].live = v > sz ? v - uint32_t(sz) : 0;
+	if (idx < 64) {
+		FbGuard guard;
+		if (idx < gFbSiteCount) {
+			const uint32_t v = gFbSites[idx].live;
+			gFbSites[idx].live = v > sz ? v - uint32_t(sz) : 0;
+		}
 	}
 }
 void dumpFbSites() {
+	// Logging can itself allocate and enter noteLinFallback.
+	FbSite snapshot[64];
+	uint32_t count;
+	{
+		FbGuard guard;
+		count = gFbSiteCount;
+		std::copy_n(gFbSites, count, snapshot);
+	}
 	bool shown[64] = {};
 	for (uint32_t n = 0; n < 24; ++n) {
 		int32_t best = -1;
-		for (uint32_t i = 0; i < gFbSiteCount; ++i)
-			if (!shown[i] && gFbSites[i].live != 0 && (best < 0 || gFbSites[i].live > gFbSites[best].live))
+		for (uint32_t i = 0; i < count; ++i)
+			if (!shown[i] && snapshot[i].live != 0 && (best < 0 || snapshot[i].live > snapshot[best].live))
 				best = int32_t(i);
 		if (best < 0) break;
 		shown[best] = true;
-		const FbSite& s = gFbSites[best];
+		const FbSite& s = snapshot[best];
 		ogLog3ds("fbsite %08x live=%u count=%u bytes=%u max=%u", unsigned(reinterpret_cast<uintptr_t>(s.pc)),
 		         unsigned(s.live), unsigned(s.count), unsigned(s.bytes), unsigned(s.max));
 	}
@@ -199,14 +235,9 @@ static_assert(sizeof(TinyHdr) == 16);
 constexpr uint32_t kTinyBlock[5] = {32, 64, 128, 256, 512};
 TinyHdr* gTinyFree[5] = {};
 std::size_t gTinyUsed = 0;
-std::atomic_flag gTinyLock = ATOMIC_FLAG_INIT;
+LightLock gTinyLock = 1;
 
-struct TinyGuard {
-	TinyGuard() {
-		while (gTinyLock.test_and_set(std::memory_order_acquire)) {}
-	}
-	~TinyGuard() { gTinyLock.clear(std::memory_order_release); }
-};
+using TinyGuard = PoolGuard<gTinyLock>;
 inline bool isTinyPtr(const void* p) {
 	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
 	const uintptr_t lo = reinterpret_cast<uintptr_t>(gTinyPool);
@@ -244,54 +275,31 @@ std::size_t tinySize(void* p) {
 	return (static_cast<TinyHdr*>(p) - 1)->size;
 }
 
-// libctru's linearAlloc takes a 20-byte rbtree node from malloc for every
-// allocation it makes. Once the main heap is fragmented and the tiny pool is
-// full, that malloc must not recurse back into linearAlloc (it used to fail
-// and make every linearAlloc return null with megabytes free). Keep a static
-// reserve for these small bookkeeping allocations.
+// Reserved 32 KiB for libctru's linearAlloc rbtree nodes (20 bytes each).
+// Normal fallbacks must not consume this reserve: linearAlloc calls malloc
+// while holding its allocator lock, and that malloc has to succeed even when
+// the main heap, tiny pool and mid pool are full.
 constexpr std::size_t kBookBlock   = 64;
 constexpr std::size_t kBookPayload = kBookBlock - sizeof(TinyHdr);
-constexpr std::size_t kBookCount   = 4096;
-constexpr std::size_t kBookReserve = 640; // used only for libctru linearAlloc nodes
-constexpr std::size_t kBookNormal  = kBookCount - kBookReserve;
+constexpr std::size_t kBookCount   = 512;
 alignas(16) std::uint8_t gBookPool[kBookBlock * kBookCount];
 TinyHdr* gBookFree = nullptr;
-TinyHdr* gBookFreeReserve = nullptr;
 std::size_t gBookUsed = 0;
-std::size_t gBookUsedReserve = 0;
-thread_local std::size_t gLinBusyDepth = 0;
-std::atomic_flag gBookLock = ATOMIC_FLAG_INIT;
-struct BookGuard {
-	BookGuard() { while (gBookLock.test_and_set(std::memory_order_acquire)) {} }
-	~BookGuard() { gBookLock.clear(std::memory_order_release); }
-};
+LightLock gBookLock = 1;
+using BookGuard = PoolGuard<gBookLock>;
 inline bool isBookPtr(const void* p) {
 	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
 	const uintptr_t lo = reinterpret_cast<uintptr_t>(gBookPool);
 	return a >= lo && a < lo + sizeof(gBookPool);
 }
-void* bookAlloc(std::size_t sz, bool reserve = false) {
+void* bookAlloc(std::size_t sz) {
 	if (sz == 0 || sz > kBookPayload) return nullptr;
 	BookGuard guard;
-	if (reserve) {
-		TinyHdr* h = gBookFreeReserve;
-		if (h != nullptr) {
-			gBookFreeReserve = h->nextFree;
-		} else {
-			if (gBookUsedReserve + kBookBlock > kBookReserve * kBookBlock) return nullptr;
-			h = reinterpret_cast<TinyHdr*>(gBookPool + kBookNormal * kBookBlock + gBookUsedReserve);
-			gBookUsedReserve += kBookBlock;
-		}
-		h->size = uint32_t(sz);
-		h->cls  = 1;
-		h->nextFree = nullptr;
-		return h + 1;
-	}
 	TinyHdr* h = gBookFree;
 	if (h != nullptr) {
 		gBookFree = h->nextFree;
 	} else {
-		if (gBookUsed + kBookBlock > kBookNormal * kBookBlock) return nullptr;
+		if (gBookUsed + kBookBlock > sizeof(gBookPool)) return nullptr;
 		h = reinterpret_cast<TinyHdr*>(gBookPool + gBookUsed);
 		gBookUsed += kBookBlock;
 	}
@@ -303,15 +311,71 @@ void* bookAlloc(std::size_t sz, bool reserve = false) {
 void bookFree(void* p) {
 	BookGuard guard;
 	TinyHdr* h = static_cast<TinyHdr*>(p) - 1;
-	if (h->cls == 1) {
-		h->nextFree = gBookFreeReserve;
-		gBookFreeReserve = h;
-	} else {
-		h->nextFree = gBookFree;
-		gBookFree = h;
-	}
+	h->nextFree = gBookFree;
+	gBookFree = h;
 }
 std::size_t bookSize(void* p) {
+	return (static_cast<TinyHdr*>(p) - 1)->size;
+}
+
+// Static mid-size pool for allocations up to 4 KiB when the fragmented main
+// heap cannot serve them.
+constexpr std::size_t kMidClasses   = 7;
+constexpr std::size_t kMidBlock[kMidClasses] = {64, 128, 256, 512, 1024, 2048, 4096};
+constexpr std::size_t kMidPoolBytes = 256u * 1024u;
+alignas(16) std::uint8_t gMidPool[kMidPoolBytes];
+TinyHdr* gMidFree[kMidClasses] = {};
+std::size_t gMidUsed = 0;
+thread_local std::size_t gLinBusyDepth = 0;
+// libctru mutates the same free list on allocation and deallocation.
+// Both paths can call wrapped malloc for metadata, including on free.
+LightLock gLinearLock = 1;
+struct LinearGuard {
+	LinearGuard() {
+		if (gLinBusyDepth++ == 0)
+			LightLock_Lock(&gLinearLock);
+	}
+	~LinearGuard() {
+		if (--gLinBusyDepth == 0)
+			LightLock_Unlock(&gLinearLock);
+	}
+};
+LightLock gMidLock = 1;
+using MidGuard = PoolGuard<gMidLock>;
+inline bool isMidPtr(const void* p) {
+	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+	const uintptr_t lo = reinterpret_cast<uintptr_t>(gMidPool);
+	return a >= lo && a < lo + sizeof(gMidPool);
+}
+void* midAlloc(std::size_t sz) {
+	if (sz == 0 || sz > kMidBlock[kMidClasses - 1] - sizeof(TinyHdr)) return nullptr;
+	uint32_t cls = 0;
+	while (cls < kMidClasses && kMidBlock[cls] < sz + sizeof(TinyHdr)) ++cls;
+	if (cls >= kMidClasses) return nullptr;
+	MidGuard guard;
+	TinyHdr* h = gMidFree[cls];
+	if (h != nullptr) {
+		gMidFree[cls] = h->nextFree;
+	} else {
+		if (gMidUsed + kMidBlock[cls] > kMidPoolBytes) return nullptr;
+		h = reinterpret_cast<TinyHdr*>(gMidPool + gMidUsed);
+		gMidUsed += kMidBlock[cls];
+	}
+	h->size = uint32_t(sz);
+	h->cls  = cls;
+	h->nextFree = nullptr;
+	return h + 1;
+}
+void midFree(void* p) {
+	MidGuard guard;
+	TinyHdr* h = static_cast<TinyHdr*>(p) - 1;
+	const uint32_t cls = h->cls;
+	if (cls < kMidClasses) {
+		h->nextFree = gMidFree[cls];
+		gMidFree[cls] = h;
+	}
+}
+std::size_t midSize(void* p) {
 	return (static_cast<TinyHdr*>(p) - 1)->size;
 }
 
@@ -324,15 +388,15 @@ inline bool isLinearPtr(const void* p) {
 }
 inline uint8_t* linAllocRaw(std::size_t sz) {
 	if (sz > 0x7FFFF000u) return nullptr;
-	// libctru allocates linear pool bookkeeping through wrapped malloc.
-	// If that allocation fails, let linearAlloc roll back instead of recursing.
-	static std::atomic_flag busy = ATOMIC_FLAG_INIT;
-	if (busy.test_and_set()) return nullptr;
+	// libctru's linearAlloc allocates its bookkeeping through malloc.
+	// If we are already inside a linearAlloc call on this thread, let the
+	// bookkeeping fallback (bookAlloc) handle it instead of recursing.
+	if (gLinBusyDepth != 0) return nullptr;
+	LinearGuard guard;
 	// Keep some linear space for GPU mesh/texture uploads.
 	void* base = nullptr;
 	if (linearSpaceFree() >= sz + sizeof(LinAllocHdr) + 256u * 1024u)
 		base = linearAlloc(sz + sizeof(LinAllocHdr));
-	busy.clear();
 	if (!base) return nullptr;
 	auto* h = static_cast<LinAllocHdr*>(base);
 	h->magic = kLinAllocMagic;
@@ -352,10 +416,18 @@ void* portAlloc(std::size_t sz, void* pc) {
 	if (sz == 0) sz = 1;
 	void* p = __real_malloc(sz);
 	if (!p) p = tinyAlloc(sz);
-	if (!p && sz <= kBookPayload) p = bookAlloc(sz, gLinBusyDepth != 0);
+	if (!p && gLinBusyDepth != 0 && sz <= kBookPayload) p = bookAlloc(sz);
+	if (!p) p = midAlloc(sz);
 	if (!p) {
 		p = linAllocRaw(sz);
 		if (p) reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->site = noteLinFallback(pc, sz);
+	}
+	if (!p && !gLinBusyDepth) {
+		ogLog3ds("alloc: fail size=%u pc=%08x lin=%u mid=%u/%u tiny=%u/%u book=%u/%u m32=%u/%u",
+		         unsigned(sz), unsigned(reinterpret_cast<uintptr_t>(pc)), unsigned(linearSpaceFree()),
+		         unsigned(gMidUsed), unsigned(kMidPoolBytes), unsigned(gTinyUsed), unsigned(kTinyPoolBytes),
+		         unsigned(gBookUsed), unsigned(sizeof(gBookPool)),
+		         unsigned(gOgMem32Blocks), unsigned(gOgMem32Bytes));
 	}
 	return p;
 }
@@ -379,8 +451,12 @@ extern "C" void* __wrap_calloc(std::size_t n, std::size_t sz) {
 			p = tinyAlloc(need);
 			if (p) std::memset(p, 0, need);
 		}
-		if (!p && need <= kBookPayload) {
-			p = bookAlloc(need, gLinBusyDepth != 0);
+		if (!p && gLinBusyDepth != 0 && need <= kBookPayload) {
+			p = bookAlloc(need);
+			if (p) std::memset(p, 0, need);
+		}
+		if (!p) {
+			p = midAlloc(need);
 			if (p) std::memset(p, 0, need);
 		}
 		if (!p) {
@@ -390,6 +466,13 @@ extern "C" void* __wrap_calloc(std::size_t n, std::size_t sz) {
 				reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->site =
 				    noteLinFallback(__builtin_return_address(0), total);
 			}
+		}
+		if (!p && !gLinBusyDepth) {
+			ogLog3ds("alloc: calloc fail size=%u pc=%08x lin=%u mid=%u/%u tiny=%u/%u book=%u/%u m32=%u/%u",
+			         unsigned(need), unsigned(reinterpret_cast<uintptr_t>(__builtin_return_address(0))),
+			         unsigned(linearSpaceFree()), unsigned(gMidUsed), unsigned(kMidPoolBytes),
+			         unsigned(gTinyUsed), unsigned(kTinyPoolBytes), unsigned(gBookUsed),
+			         unsigned(sizeof(gBookPool)), unsigned(gOgMem32Blocks), unsigned(gOgMem32Bytes));
 		}
 	}
 	return p;
@@ -406,16 +489,17 @@ extern "C" void __wrap_free(void* p) {
 		return;
 	}
 	if (isBookPtr(p)) { bookFree(p); return; }
+	if (isMidPtr(p)) { midFree(p); return; }
 	if (isTinyPtr(p)) { tinyFree(p); return; }
 	__real_free(p);
 }
 extern "C" void* __wrap_realloc(void* p, std::size_t sz) {
 	if (!p) return __wrap_malloc(sz);
 	if (sz == 0) { __wrap_free(p); return nullptr; }
-	if (isOurLinearPtr(p) || isTinyPtr(p) || isBookPtr(p)) {
+	if (isOurLinearPtr(p) || isTinyPtr(p) || isMidPtr(p) || isBookPtr(p)) {
 		const std::size_t old = isOurLinearPtr(p)
 		    ? reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size
-		    : (isBookPtr(p) ? bookSize(p) : tinySize(p));
+		    : (isBookPtr(p) ? bookSize(p) : (isMidPtr(p) ? midSize(p) : tinySize(p)));
 		void* np = __wrap_malloc(sz);
 		if (!np) return nullptr;
 		std::memcpy(np, p, old < sz ? old : sz);
@@ -435,24 +519,41 @@ extern "C" std::size_t __wrap_malloc_usable_size(void* p) {
 	if (!p) return 0;
 	if (isOurLinearPtr(p)) return reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size;
 	if (isBookPtr(p)) return bookSize(p);
+	if (isMidPtr(p)) return midSize(p);
 	if (isTinyPtr(p)) return tinySize(p);
 	return __real_malloc_usable_size(p);
 }
 extern "C" void* __real_linearAlloc(std::size_t);
+extern "C" void* __real_linearMemAlign(std::size_t, std::size_t);
+extern "C" void __real_linearFree(void*);
+extern "C" u32 __real_linearSpaceFree();
+extern "C" std::size_t __real_linearGetSize(void*);
 extern "C" void* __wrap_linearAlloc(std::size_t sz) {
-	struct BusyGuard {
-		BusyGuard() { ++gLinBusyDepth; }
-		~BusyGuard() { --gLinBusyDepth; }
-	} guard;
+	LinearGuard guard;
 	return __real_linearAlloc(sz);
+}
+extern "C" void* __wrap_linearMemAlign(std::size_t sz, std::size_t alignment) {
+	LinearGuard guard;
+	return __real_linearMemAlign(sz, alignment);
+}
+extern "C" void __wrap_linearFree(void* ptr) {
+	LinearGuard guard;
+	__real_linearFree(ptr);
+}
+extern "C" u32 __wrap_linearSpaceFree() {
+	LinearGuard guard;
+	return __real_linearSpaceFree();
+}
+extern "C" std::size_t __wrap_linearGetSize(void* ptr) {
+	LinearGuard guard;
+	return __real_linearGetSize(ptr);
 }
 void* operator new(std::size_t sz) {
 	void* p = portAlloc(sz ? sz : 1, __builtin_return_address(0));
 	if (!p) {
-		ogLog3ds("alloc: new fail size=%u lin=%u book=%u/%u reserve=%u/%u",
-		         unsigned(sz), unsigned(linearSpaceFree()), unsigned(gBookUsed),
-		         unsigned(kBookNormal * kBookBlock), unsigned(gBookUsedReserve),
-		         unsigned(kBookReserve * kBookBlock));
+		ogLog3ds("alloc: new fail size=%u lin=%u mid=%u/%u book=%u/%u",
+		         unsigned(sz), unsigned(linearSpaceFree()), unsigned(gMidUsed), unsigned(kMidPoolBytes),
+		         unsigned(gBookUsed), unsigned(sizeof(gBookPool)));
 		throw std::bad_alloc();
 	}
 	return p;
@@ -462,6 +563,21 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#endif
+
+#ifdef __3DS__
+extern "C" {
+extern double gOgDynRayMs, gOgDynCamRayMs, gOgDynRayCacheMs, gOgDynRayVobMs;
+extern uint64_t gOgColCandCount, gOgColRayCalls;
+extern uint64_t gOgColSubBuilt, gOgColSubUsed, gOgColTriTests, gOgColSubBytes;
+extern uint64_t gOgColCapTris, gOgColDownTris, gOgColCapLoop, gOgColCapBlobs;
+extern double gOgVobQGatherMs, gOgVobQStaticMs, gOgVobQDynMs, gOgVobQRebuildMs, gOgVobQLoopMs, gOgVobQKindMs;
+extern uint64_t gOgVobQCalls, gOgVobQRebuilds, gOgVobQCells;
+extern uint64_t gOgColCapCand;
+extern double gOgColCacheCapMs, gOgColVobCapMs, gOgColRayDownCacheMs, gOgColRayDownVobMs, gOgColRayDownObjMs;
+extern uint64_t gOgVobSubBuilt, gOgVobSubUsed, gOgVobSubBytes, gOgKindTriTests, gOgVobCand, gOgVobInst;
+extern uint32_t gOgDynRayCalls, gOgDynCamRayCalls;
+}
 #endif
 
 namespace PortEngine {
@@ -491,11 +607,21 @@ void ogDiagMem(const char* tag) {
 #ifdef __3DS__
 	const struct mallinfo mi = mallinfo();
 	const char* brk = static_cast<const char*>(sbrk(0));
-	uint32_t tinyFree = 0;
-	for (auto* h : gTinyFree) for (; h != nullptr; h = h->nextFree) ++tinyFree;
-	uint32_t bookFree = 0;
-	for (auto* h = gBookFree; h != nullptr; h = h->nextFree) ++bookFree;
-	ogDiag("mem %-24s arena=%u used=%u free=%u heap=%u brk=%u lin=%u/%u ord=%u fb=%u/%u/%u/%u/%u/%u live=%u tiny=%u/%u/%u bk=%u/%u/%u",
+	// The sound loader can recycle these nodes during a diagnostic dump.
+	// Snapshot each pool separately and release both locks before logging.
+	uint32_t tinyFree = 0, midFreeCount = 0;
+	std::size_t tinyUsed, midUsed;
+	{
+		TinyGuard guard;
+		tinyUsed = gTinyUsed;
+		for (auto* h : gTinyFree) for (; h != nullptr; h = h->nextFree) ++tinyFree;
+	}
+	{
+		MidGuard guard;
+		midUsed = gMidUsed;
+		for (auto* h : gMidFree) for (; h != nullptr; h = h->nextFree) ++midFreeCount;
+	}
+	ogDiag("mem %-24s arena=%u used=%u free=%u heap=%u brk=%u lin=%u/%u ord=%u fb=%u/%u/%u/%u/%u/%u live=%u tiny=%u/%u/%u mid=%u/%u/%u m32=%u/%u",
 	       tag, unsigned(mi.arena), unsigned(mi.uordblks), unsigned(mi.fordblks),
 	       unsigned(fake_heap_end - fake_heap_start), unsigned(brk - fake_heap_start),
 	       unsigned(linearSpaceFree()), unsigned(__ctru_linear_heap_size), unsigned(mi.ordblks),
@@ -506,8 +632,9 @@ void ogDiagMem(const char* tag) {
 	       unsigned(gLinFbMid.load(std::memory_order_relaxed)),
 	       unsigned(gLinFbLarge.load(std::memory_order_relaxed)),
 	       unsigned(gLinFbLive.load(std::memory_order_relaxed)),
-	       unsigned(gTinyUsed), unsigned(tinyFree), unsigned(kTinyPoolBytes),
-	       unsigned(gBookUsed), unsigned(bookFree), unsigned(sizeof(gBookPool)));
+	       unsigned(tinyUsed), unsigned(tinyFree), unsigned(kTinyPoolBytes),
+	       unsigned(midUsed), unsigned(midFreeCount), unsigned(kMidPoolBytes),
+	       unsigned(gOgMem32Blocks), unsigned(gOgMem32Bytes));
 	if (std::strcmp(tag, "npc") == 0 ||
 	    std::strcmp(tag, "session after initScripts") == 0 ||
 	    std::strcmp(tag, "session done") == 0)
@@ -519,6 +646,8 @@ void ogDiagMem(const char* tag) {
 			dumpFbSites();
 		}
 	}
+	if (std::strcmp(tag, "periodic") == 0)
+		dumpFbSites();
 #else
 	(void)tag;
 #endif
@@ -557,6 +686,79 @@ struct OpenGothicRuntime::Impl {
 	g3::Settings settings;
 	g3::Menu menu;
 	g3::Ui ui;
+#ifdef __3DS__
+	LegacyFrameSnapshot renderFrames[2];
+	g3::Ui renderUi[2];
+	Thread renderThread = nullptr;
+	std::mutex renderMutex;
+	std::condition_variable renderCv;
+	bool renderThreadRunning = false;
+	bool renderQuit = false;
+	bool renderReady = false;
+	int  renderPendingIdx = 0;
+	uint64_t renderPendingSeq = 0;
+	uint8_t renderPendingFrameId = 0;
+	uint64_t renderSeq = 0;
+	uint64_t renderDone = 0;
+	bool renderFailed = false;
+	float renderLastFrameMs = 0.f;
+	uint32_t renderLegacyLogFrames = 0;
+	bool parallelProbeDone = false;
+	bool parallelSupported = false;
+	struct CoreProbe {
+		volatile uint32_t ready = 0, go = 0, done = 0;
+		uint64_t t0 = 0, t1 = 0;
+	};
+	static void coreProbeThread(void* arg) {
+		CoreProbe* p = static_cast<CoreProbe*>(arg);
+		__sync_synchronize();
+		p->ready = 1;
+		while (!p->go) svcSleepThread(1000);
+		const uint64_t s = svcGetSystemTick();
+		volatile uint32_t x = 1;
+		for (uint32_t i = 0; i < 600000u; ++i)
+			x = x * 1664525u + 1013904223u;
+		(void)x;
+		p->t1 = svcGetSystemTick() - s;
+		__sync_synchronize();
+		p->done = 1;
+	}
+	bool probeParallelCores() {
+		CoreProbe p;
+		bool isNew = false;
+		const Result aptRes = APT_CheckNew3DS(&isNew);
+		Thread th = threadCreate(&Impl::coreProbeThread, &p, 0x4000, 0x30, 2, false);
+		if (th == nullptr) {
+			ogDiag("render: core probe threadCreate(core2) failed (new3ds=%d apt=%08x); staying synchronous",
+			       isNew ? 1 : 0, unsigned(aptRes));
+			return false;
+		}
+		for (uint32_t i = 0; i < 100000u && !p.ready; ++i) svcSleepThread(1000);
+		if (!p.ready) {
+			threadJoin(th, U64_MAX);
+			threadFree(th);
+			ogDiag("render: core probe worker did not start; staying synchronous");
+			return false;
+		}
+		__sync_synchronize();
+		const uint64_t s = svcGetSystemTick();
+		p.go = 1;
+		__sync_synchronize();
+		volatile uint32_t x = 1;
+		for (uint32_t i = 0; i < 600000u; ++i)
+			x = x * 1664525u + 1013904223u;
+		(void)x;
+		const uint64_t mainDur = svcGetSystemTick() - s;
+		for (uint32_t i = 0; i < 2000000u && !p.done; ++i) svcSleepThread(1000);
+		const uint64_t total = svcGetSystemTick() - s;
+		threadJoin(th, U64_MAX);
+		threadFree(th);
+		const bool ok = p.done && mainDur > 0 && total * 10 < mainDur * 16;
+		ogDiag("render: core probe main=%.2fms worker=%.2fms total=%.2fms parallel=%d",
+		       double(mainDur) / 268000.0, double(p.t1) / 268000.0, double(total) / 268000.0, ok ? 1 : 0);
+		return ok;
+	}
+#endif
 	bool menuOpen = false;
 	std::string settingsPath;
 	std::string saveDir;
@@ -765,8 +967,14 @@ struct OpenGothicRuntime::Impl {
 	}
 #ifdef __3DS__
 	std::vector<uint8_t> npcAnimVisible;
+	std::vector<uint32_t> npcAnimSeen, npcAnimPrev;
+	uint32_t npcAnimGen = 0;
+	const World* npcAnimWorld = nullptr;
 	std::vector<Interactive*> animatedInteractives;
+	std::vector<Interactive*> interAnimCand;
 	const World* animWorld = nullptr;
+	int   interCellX = 0x7fffffff, interCellZ = 0x7fffffff;
+	float interCellLim = -1.0f;
 
 	void updateAnimations3ds(Gothic& gothic, uint64_t dt) {
 		World* w = gothic.world();
@@ -792,12 +1000,24 @@ struct OpenGothicRuntime::Impl {
 		};
 		const Tempest::Vec3 eye = cam->originLwc();
 		const uint32_t npcCount = w->npcCount();
-		if (npcAnimVisible.size() != npcCount) npcAnimVisible.assign(npcCount, 0);
+		if (npcAnimWorld != w) {
+			npcAnimWorld = w;
+			npcAnimVisible.clear();
+			npcAnimSeen.clear();
+			npcAnimPrev.clear();
+		}
+		if (npcAnimVisible.size() != npcCount) {
+			npcAnimVisible.assign(npcCount, 0);
+			npcAnimSeen.assign(npcCount, 0);
+			npcAnimPrev.clear();
+		}
 		const float npcLim = settings.npcRangeCm() + 350.0f;
 		const float npcLim2 = npcLim * npcLim;
-		for (uint32_t i = 0; i < npcCount; ++i) {
+		const double an0 = g3::sys::timeMs();
+		uint32_t anInRange = 0, anVis = 0;
+		auto visitNpc = [&](uint32_t i) {
 			Npc* npc = w->npcById(i);
-			if (npc == nullptr) continue;
+			if (npc == nullptr) return;
 			const bool hero = npc->isPlayer();
 			const Tempest::Vec3 pos = npc->position();
 			const float dx = pos.x - eye.x, dy = pos.y - eye.y, dz = pos.z - eye.z;
@@ -812,13 +1032,60 @@ struct OpenGothicRuntime::Impl {
 					npcAnimVisible[i] = 0;
 					npc->releaseLegacyPoseSamples();
 				}
-				continue;
+				return;
 			}
-			const bool near = hero || sphereVisible(pos, 250.0f);
+			++anInRange;
+			const bool near = hero || cam->isCutscene() || sphereVisible(pos, 250.0f);
 			npcAnimVisible[i] = 1; // keeps samples while in range but outside the view
-			if (!near) continue;
+			if (!near) return;
+			++anVis;
 			npc->updateAnimation(dt, !was);
+		};
+		bool useCand = false;
+		if (Npc* pl = w->player()) {
+			const Tempest::Vec3 pp = pl->position();
+			const float px = eye.x - pp.x, py = eye.y - pp.y, pz = eye.z - pp.z;
+			if (!cam->isCutscene() && px * px + py * py + pz * pz <= 1400.0f * 1400.0f) {
+				const auto& cand = w->animNpcCandidates();
+				useCand = (cand.empty() && npcCount != 0) ? false : true;
+				uint32_t prev = 0;
+				bool first = true;
+				for (uint32_t idx : cand) {
+					if (idx >= npcCount || (!first && idx <= prev)) { useCand = false; break; }
+					prev = idx;
+					first = false;
+				}
+			}
 		}
+		if (useCand) {
+			if (++npcAnimGen == 0) {
+				std::fill(npcAnimSeen.begin(), npcAnimSeen.end(), 0);
+				npcAnimGen = 1;
+			}
+			const auto& cand = w->animNpcCandidates();
+			for (uint32_t idx : cand) {
+				npcAnimSeen[idx] = npcAnimGen;
+				visitNpc(idx);
+			}
+			for (uint32_t idx : npcAnimPrev) {
+				if (idx >= npcCount || npcAnimSeen[idx] == npcAnimGen) continue;
+				if (npcAnimVisible[idx] != 0) {
+					npcAnimVisible[idx] = 0;
+					if (Npc* npc = w->npcById(idx))
+						npc->releaseLegacyPoseSamples();
+				}
+			}
+			npcAnimPrev.clear();
+			for (uint32_t idx : cand)
+				if (npcAnimVisible[idx] != 0) npcAnimPrev.push_back(idx);
+		} else {
+			npcAnimPrev.clear();
+			for (uint32_t i = 0; i < npcCount; ++i)
+				visitNpc(i);
+			for (uint32_t i = 0; i < npcCount; ++i)
+				if (npcAnimVisible[i] != 0) npcAnimPrev.push_back(i);
+		}
+		const double an1 = g3::sys::timeMs();
 		if (animWorld != w) {
 			animWorld = w;
 			animatedInteractives.clear();
@@ -827,17 +1094,48 @@ struct OpenGothicRuntime::Impl {
 				if (it == nullptr) break;
 				animatedInteractives.push_back(it);
 			}
+			interAnimCand.clear();
+			interCellX = interCellZ = 0x7fffffff;
+			interCellLim = -1.0f;
 		}
 		const float interLim = settings.drawMetres * 100.0f + 300.0f;
 		const float interLim2 = interLim * interLim;
-		for (size_t j = 0; j < animatedInteractives.size(); ++j) {
-			Interactive* it = animatedInteractives[j];
+		const int cellX = int(std::floor(eye.x * (1.0f / 2000.0f)));
+		const int cellZ = int(std::floor(eye.z * (1.0f / 2000.0f)));
+		if (cellX != interCellX || cellZ != interCellZ || interLim != interCellLim) {
+			interCellX = cellX; interCellZ = cellZ; interCellLim = interLim;
+			const float ccx = (cellX + 0.5f) * 2000.0f, ccz = (cellZ + 0.5f) * 2000.0f;
+			const float rr = interLim + 1500.0f, rr2 = rr * rr;
+			interAnimCand.clear();
+			for (Interactive* it : animatedInteractives) {
+				if (it == nullptr) continue;
+				const Tempest::Vec3 pos = it->position();
+				const float dx = pos.x - ccx, dz = pos.z - ccz;
+				if (dx * dx + dz * dz <= rr2)
+					interAnimCand.push_back(it);
+			}
+		}
+		uint32_t anInter = 0;
+		for (Interactive* it : interAnimCand) {
 			if (it == nullptr) continue;
 			const Tempest::Vec3 pos = it->position();
 			const float dx = pos.x - eye.x, dy = pos.y - eye.y, dz = pos.z - eye.z;
 			const float d2 = dx * dx + dy * dy + dz * dz;
 			if (d2 > interLim2 || !sphereVisible(pos, 250.0f)) continue;
+			++anInter;
 			it->updateAnimation(dt);
+		}
+		const double an2 = g3::sys::timeMs();
+		static double accNpc = 0, accInter = 0;
+		static uint32_t accN = 0, accInRange = 0, accVis = 0, accInterN = 0;
+		accNpc += an1 - an0; accInter += an2 - an1;
+		accInRange += anInRange; accVis += anVis; accInterN += anInter;
+		if (++accN >= 60) {
+			const double inv = 1.0 / double(accN);
+			ogDiag("runtime.anim3ds n=%u npc=%.2f int=%.2f inRange=%.1f vis=%.1f inter=%.1f",
+			       unsigned(accN), accNpc * inv, accInter * inv,
+			       double(accInRange) * inv, double(accVis) * inv, double(accInterN) * inv);
+			accNpc = accInter = 0; accN = accInRange = accVis = accInterN = 0;
 		}
 	}
 #endif
@@ -876,6 +1174,9 @@ struct OpenGothicRuntime::Impl {
 	}
 
 	bool openLegacyForWorld(std::string_view worldName) {
+#ifdef __3DS__
+		stopRenderThread();
+#endif
 		if (legacy) {
 			legacy->close();
 			legacy.reset();
@@ -918,8 +1219,12 @@ struct OpenGothicRuntime::Impl {
 		// Release renderer caches and the Legacy preload before serializing:
 		// the 3DS heap is very tight and a save needs transient memory; both
 		// rebuild on the next frame.
+#ifdef __3DS__
+		stopRenderThread();
+#endif
 		presenter.reset();
 #ifdef __3DS__
+		g3::gfx::releaseDestroyed();
 		const bool hadLegacy = (legacy != nullptr);
 		const std::string legacyWorld = cachedWorld;
 		if (legacy != nullptr) {
@@ -931,6 +1236,7 @@ struct OpenGothicRuntime::Impl {
 			sess->world()->physic()->releasePhysicsCaches();
 #endif
 		bool saved = false;
+		PortEngine::ogDiagMem("save begin");
 		try {
 			{
 				Tempest::WFile f(tmp);
@@ -950,9 +1256,11 @@ struct OpenGothicRuntime::Impl {
 				}
 		} catch (const std::exception& e) {
 			OG_LOG("save failed %s: %s", slot.data(), e.what());
+			PortEngine::ogDiagMem("save fail");
 			std::filesystem::remove(tmp, ec);
 		} catch (...) {
 			OG_LOG("save failed %s: unknown", slot.data());
+			PortEngine::ogDiagMem("save fail");
 			std::filesystem::remove(tmp, ec);
 		}
 #ifdef __3DS__
@@ -989,6 +1297,9 @@ struct OpenGothicRuntime::Impl {
 			OG_LOG("load invalid %s", slot.data());
 			return false;
 		}
+#ifdef __3DS__
+		stopRenderThread();
+#endif
 		presenter.reset();
 		if (legacy) {
 			legacy->close();
@@ -1042,6 +1353,7 @@ struct OpenGothicRuntime::Impl {
 		menuOpen = false;
 		OG_LOG("load ok %s (%s) world=%s npcs=%u", slot.data(), path.c_str(),
 		       cachedWorld.c_str(), unsigned(cachedNpcs));
+		PortEngine::ogDiagMem("load complete");
 		return true;
 	}
 
@@ -1052,7 +1364,313 @@ struct OpenGothicRuntime::Impl {
 		loadSlot(slot);
 	}
 
+#ifdef __3DS__
+	static void renderThreadTrampoline(void* arg) {
+		static_cast<Impl*>(arg)->renderThreadMain();
+	}
+
+	bool startRenderThread() {
+		std::lock_guard<std::mutex> lk(renderMutex);
+		if (renderThreadRunning) return true;
+		renderQuit = false;
+		renderReady = false;
+		renderFailed = false;
+		renderSeq = 0;
+		renderDone = 0;
+		renderThread = threadCreate(&Impl::renderThreadTrampoline, this, 0x30000, 0x30, 2, false);
+		if (renderThread == nullptr)
+			renderThread = threadCreate(&Impl::renderThreadTrampoline, this, 0x30000, 0x30, -2, false);
+		if (renderThread == nullptr) {
+			ogDiag("render: render thread create failed; synchronous fallback");
+			return false;
+		}
+		ogDiag("render: parallel render thread started");
+		renderThreadRunning = true;
+		return true;
+	}
+
+	void stopRenderThread() {
+		Thread th = nullptr;
+		{
+			std::lock_guard<std::mutex> lk(renderMutex);
+			if (!renderThreadRunning) return;
+			renderQuit = true;
+			renderCv.notify_all();
+			th = renderThread;
+			renderThread = nullptr;
+		}
+		if (th != nullptr) {
+			threadJoin(th, U64_MAX);
+			threadFree(th);
+		}
+		std::lock_guard<std::mutex> lk(renderMutex);
+		renderThreadRunning = false;
+		renderQuit = false;
+		renderReady = false;
+		renderFailed = false;
+		renderSeq = 0;
+		renderDone = 0;
+	}
+
+	void renderThreadMain() {
+		for (;;) {
+			int idx = 0;
+			uint64_t seq = 0;
+			uint8_t fid = 0;
+			{
+				std::unique_lock<std::mutex> lk(renderMutex);
+				renderCv.wait(lk, [this] { return renderQuit || renderReady; });
+				if (renderQuit) break;
+				idx = renderPendingIdx;
+				seq = renderPendingSeq;
+				fid = renderPendingFrameId;
+				renderReady = false;
+			}
+			const bool ok = renderFrameNow(renderFrames[idx], renderUi[idx], fid);
+			{
+				std::lock_guard<std::mutex> lk(renderMutex);
+				if (!ok) renderFailed = true;
+				renderDone = seq + 1;
+				renderCv.notify_all();
+			}
+			if (!ok) break;
+		}
+	}
+
+	bool renderFrameNow(LegacyFrameSnapshot& f, g3::Ui& ui, uint8_t frameId) {
+		if (!legacy || !legacy->active()) return false;
+		struct FrameApiGuard final {
+			FrameApiGuard() { g3::gfx::apiLock(); }
+			~FrameApiGuard() { g3::gfx::apiUnlock(); }
+			} apiGuard;
+		try {
+			const double rpT0 = g3::sys::timeMs();
+			const uint8_t fId = uint8_t(frameId % Resources::MaxFramesInFlight);
+			Resources::resetRecycled(fId);
+			const Tempest::Matrix4x4 view(f.view);
+			const Tempest::Matrix4x4 proj(f.proj);
+			const Tempest::Vec3 eye {f.eye[0], f.eye[1], f.eye[2]};
+			const float drawCm = f.drawCm;
+			const float hour = f.hour;
+			const g3::Mat4 legacyView = PortEngine::legacyViewFromOpenGothic(view.data());
+			const g3::Mat4 legacyVp = g3::mul(g3::perspectiveLH(f.fovY, float(width) / float(height), f.zNear, f.zFar), legacyView);
+
+			g3::gfx::FrameDesc fd {};
+			fd.view = legacyView;
+			fd.eye = {eye.x, eye.y, eye.z};
+			fd.fovY = f.fovY;
+			fd.zNear = f.zNear;
+			fd.zFar = f.zFar;
+			fd.fogStart = drawCm * 0.2f;
+			fd.fogEnd = drawCm;
+			for (int i = 0; i < 3; ++i) {
+				fd.fogColor[i] = f.fogColor[i];
+				fd.clearColor[i] = f.clearColor[i];
+				fd.dayLight[i] = f.dayLight[i];
+			}
+			g3::gfx::frameBegin(fd);
+			double rpBegin = g3::sys::timeMs() - rpT0;
+
+			legacy->update(f.eye, f.settings, f.nowMs);
+			double rpUpd = g3::sys::timeMs() - rpT0 - rpBegin;
+			const bool indoor = legacy->indoor();
+			g3::gfx::setSunShadow((!indoor && f.settings.sunShadows) ? 0.75f : 0.0f);
+			legacy->setWaterFrame(hour, f.settings.waterGlint(), indoor);
+			double rpSky = 0, rpOpq = 0, rpChars = 0, rpObjs = 0, rpBlend = 0, rpUi = 0;
+			if (!indoor) {
+				const double rp2 = g3::sys::timeMs();
+				g3::gfx::setPass(g3::gfx::PASS_SKY);
+				legacy->drawSky(eye.x, eye.y, eye.z, fd.zFar * 0.5f, hour, f.nowMs);
+				rpSky = g3::sys::timeMs() - rp2;
+			}
+			const double rp3 = g3::sys::timeMs();
+			legacy->drawOpaque(legacyVp, eye.x, eye.y, eye.z, f.nowMs);
+			const double rp4 = g3::sys::timeMs();
+			rpOpq = rp4 - rp3;
+			float charLight[3] = {1, 1, 1};
+			if (!indoor) for (int k = 0; k < 3; ++k) charLight[k] = f.dayLight[k];
+			legacy->drawCharacters(f, charLight, &eye.x, legacyVp, f.nowMs);
+			const double rp5 = g3::sys::timeMs();
+			rpChars = rp5 - rp4;
+			legacy->drawObjects(f, charLight, &eye.x, legacyVp, f.nowMs);
+			rpObjs = g3::sys::timeMs() - rp5;
+			if (!f.showcaseVisual.empty()) {
+				const float r[3] = {legacyView.at(0, 0), legacyView.at(0, 1), legacyView.at(0, 2)};
+				const float u[3] = {legacyView.at(1, 0), legacyView.at(1, 1), legacyView.at(1, 2)};
+				const float fr[3] = {legacyView.at(2, 0), legacyView.at(2, 1), legacyView.at(2, 2)};
+				const float e[3] = {eye.x, eye.y, eye.z};
+				legacy->drawItemShowcase(f.showcaseVisual, e, fr, r, u, fd.fovY, int(width), int(height),
+				                         112, 392, 148, 222, 92, float(f.nowMs) * 0.0009f);
+			}
+			const double rpb0 = g3::sys::timeMs();
+			legacy->drawBlended();
+			rpBlend = g3::sys::timeMs() - rpb0;
+			const double rpu0 = g3::sys::timeMs();
+			if (ui.ready()) ui.replay();
+			rpUi = g3::sys::timeMs() - rpu0;
+			const double rpe0 = g3::sys::timeMs();
+			g3::gfx::frameEnd();
+			const double rpEnd = g3::sys::timeMs() - rpe0;
+			const double total = g3::sys::timeMs() - rpT0;
+
+			const LegacyStats ls = legacy->stats();
+			RenderStats rs {};
+			rs.visibilityClusters = ls.chunksTotal;
+			rs.visibleClusters = ls.chunksDrawn;
+			rs.sceneDrawCalls = ls.drawCalls;
+			rs.sceneInstances = ls.chunksDrawn;
+			rs.sceneTriangles = ls.triangles;
+			PortEngine::setRenderStats(rs);
+			if (++renderLegacyLogFrames <= 5) {
+				ogDiag("legacy frame %u chunks=%u/%u drawn=%u draws=%u tris=%u blend=%u lod=%u far=%u res=%u coll=%u fail=%u chars=%u/%u keymiss=%u wait=%u vobs=%u",
+				       unsigned(renderLegacyLogFrames), unsigned(ls.chunksLoaded), unsigned(ls.chunksTotal),
+				       unsigned(ls.chunksDrawn), unsigned(ls.drawCalls), unsigned(ls.triangles),
+				       unsigned(ls.blendedDrawCalls), unsigned(ls.lodChunks), unsigned(ls.farTriangles),
+				       unsigned(ls.residentBytes), unsigned(ls.collisionBytes), unsigned(ls.loadFailures),
+				       unsigned(ls.charDrawn), unsigned(ls.charCandidates), unsigned(ls.charKeyMiss),
+				       unsigned(ls.charModelWait), unsigned(ls.vobDrawn));
+			}
+			{
+				static double aB = 0, aU = 0, aS = 0, aO = 0, aC = 0, aJ = 0, aL = 0, aI = 0, aE = 0, aT = 0;
+				static uint32_t aN = 0;
+				aB += rpBegin; aU += rpUpd; aS += rpSky; aO += rpOpq; aC += rpChars;
+				aJ += rpObjs; aL += rpBlend; aI += rpUi; aE += rpEnd; aT += total;
+				if (++aN >= 60) {
+					const double inv = 1.0 / double(aN);
+					ogDiag("runtime.renderprof n=%u begin=%.2f upd=%.2f sky=%.2f opq=%.2f chars=%.2f objs=%.2f blend=%.2f ui=%.2f end=%.2f total=%.2f",
+					       unsigned(aN), aB*inv, aU*inv, aS*inv, aO*inv, aC*inv, aJ*inv, aL*inv, aI*inv, aE*inv, aT*inv);
+					aB = aU = aS = aO = aC = aJ = aL = aI = aE = aT = 0; aN = 0;
+				}
+			}
+			const float frameMs = g3::gfx::frameStats().frameMs;
+			std::lock_guard<std::mutex> lk(renderMutex);
+			renderLastFrameMs = frameMs;
+			return true;
+		} catch (const std::exception& e) {
+			ogDiag("runtime render exception: %s", e.what());
+			return false;
+		} catch (...) {
+			ogDiag("runtime render exception: unknown");
+			return false;
+		}
+	}
+
+	void buildSnapshot(int idx, uint8_t frameId, Gothic& g, World& w, Camera& cam, GameSession& session) {
+		LegacyFrameSnapshot& f = renderFrames[idx];
+		f.settings = settings;
+		const Tempest::Matrix4x4 view = cam.view();
+		const Tempest::Matrix4x4 proj = cam.projective();
+		std::memcpy(f.view, view.data(), sizeof(f.view));
+		std::memcpy(f.proj, proj.data(), sizeof(f.proj));
+		const Tempest::Vec3 eye = cam.originLwc();
+		f.eye[0] = eye.x; f.eye[1] = eye.y; f.eye[2] = eye.z;
+		f.drawCm = std::max(1000.0f, float(settings.drawMetres) * 100.0f);
+		const float projY = proj.data()[5];
+		f.fovY = projY > 1e-6f ? 2.0f * std::atan(1.0f / projY) : 1.0471976f;
+		f.zNear = cam.zNear();
+		f.zFar = f.drawCm + 2000.0f;
+		const gtime gameTime = w.time();
+		f.hour = float(gameTime.hour()) + float(gameTime.minute()) / 60.0f;
+		const g3::SkyColors sky = g3::skyColorsAt(f.hour);
+		const bool indoor = legacy && legacy->indoor();
+		for (int i = 0; i < 3; ++i) {
+			f.fogColor[i] = sky.horizon[i];
+			f.clearColor[i] = sky.horizon[i];
+			f.dayLight[i] = (legacy && !indoor) ? sky.light[i] : 1.0f;
+		}
+		f.nowMs = uint32_t(g3::sys::timeMs());
+		f.menuOpen = menuOpen;
+		f.showFps = settings.showFps != 0;
+		if (settings.showFps) {
+			float fm = 0.f;
+			{ std::lock_guard<std::mutex> lk(renderMutex); fm = renderLastFrameMs; }
+			if (fm > 0.f) {
+				fpsElapsed += fm;
+				++fpsFrames;
+				if (fpsElapsed >= 500.f) {
+					displayedFps = 1000.f * fpsFrames / fpsElapsed;
+					fpsElapsed = 0.f;
+					fpsFrames = 0;
+				}
+			}
+		}
+		f.displayedFps = displayedFps;
+		f.status = cachedWorld.empty() ? "OpenGothic" : cachedWorld;
+		f.menuMessage = menuMessage;
+		f.showcaseVisual.clear();
+		if (portUi) {
+			std::string_view sv;
+			if (portUi->showcaseVisual(sv)) f.showcaseVisual.assign(sv);
+		}
+		if (legacy) legacy->capture(w, f.eye, settings, f);
+		g3::Ui& ui = renderUi[idx];
+		if (ui.ready()) {
+			ui.beginDeferred();
+			if (menuOpen) {
+				menu.draw(ui, settings, f.status.c_str(), menuMessage.empty() ? nullptr : menuMessage.c_str(), nullptr);
+			} else {
+				if (portUi) portUi->drawTop(ui, g);
+				if (settings.showFps) {
+					char line[64];
+					std::snprintf(line, sizeof(line), "%.0f FPS", double(displayedFps));
+					ui.text(6, 6, line, g3::ui::WHITE);
+				}
+			}
+			ui.flush();
+		}
+		(void)frameId;
+		(void)session;
+	}
+
+	bool renderAsync(uint8_t frameId) {
+		if (!active || !gothic || !legacy || !legacy->active()) return false;
+		Gothic& g = *gothic;
+		const Gothic::LoadState load = g.checkLoading();
+		if (load != Gothic::LoadState::Idle) return true;
+		World* w = g.world();
+		WorldView* wview = g.worldView();
+		Camera* cam = g.camera();
+		GameSession* session = g.gameSession();
+		if (w == nullptr || wview == nullptr || cam == nullptr || session == nullptr) {
+			ogDiag("runtime: missing scene world=%d view=%d camera=%d session=%d",
+			       int(w != nullptr), int(wview != nullptr), int(cam != nullptr), int(session != nullptr));
+			return false;
+		}
+		if (!renderThreadRunning) {
+			if (!startRenderThread()) {
+				buildSnapshot(0, frameId, g, *w, *cam, *session);
+				return renderFrameNow(renderFrames[0], renderUi[0], frameId);
+			}
+		}
+		uint64_t N = 0;
+		{
+			std::lock_guard<std::mutex> lk(renderMutex);
+			if (renderFailed) return false;
+			N = renderSeq;
+		}
+		const int idx = int(N & 1);
+		buildSnapshot(idx, frameId, g, *w, *cam, *session);
+		{
+			std::unique_lock<std::mutex> lk(renderMutex);
+			renderCv.wait(lk, [&] { return renderDone >= N || renderFailed; });
+			if (renderFailed) return false;
+			renderPendingIdx = idx;
+			renderPendingSeq = N;
+			renderPendingFrameId = frameId;
+			renderReady = true;
+			renderSeq = N + 1;
+			renderCv.notify_all();
+		}
+		return true;
+	}
+#endif
+
 	void resetObjects() {
+#ifdef __3DS__
+		stopRenderThread();
+		renderUi[0].release();
+		renderUi[1].release();
+#endif
 		presenter.reset();
 		if (legacy) legacy->close();
 		legacy.reset();
@@ -1106,6 +1724,11 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		return false;
 	};
 	if (impl_->active) stop();
+#ifdef __3DS__
+	impl_->stopRenderThread();
+	impl_->renderUi[0].release();
+	impl_->renderUi[1].release();
+#endif
 	impl_->presenter.reset();
 	if (impl_->legacy) impl_->legacy->close();
 	impl_->legacy.reset();
@@ -1297,7 +1920,8 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		       std::string(impl_->gothic->defaultWorld()).c_str(), std::string(impl_->gothic->defaultPlayer()).c_str(),
 		       std::string(impl_->gothic->defaultGameDatFile()).c_str(), std::string(impl_->gothic->defaultOutputUnits()).c_str());
 		impl_->portUi = std::make_unique<PortUi>();
-		const char* uiPak = cfg.uiPakPath != nullptr ? cfg.uiPakPath : cfg.pakPath;
+		const char* uiPak = cfg.uiPakPath != nullptr && *cfg.uiPakPath ? cfg.uiPakPath
+		                  : (cfg.legacyPakPath != nullptr && *cfg.legacyPakPath ? cfg.legacyPakPath : cfg.pakPath);
 		impl_->portUi->init(uiPak);
 		impl_->portUi->bindGothic(*impl_->gothic);
 		impl_->gothic->setupGlobalScripts();
@@ -1368,6 +1992,14 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		OG_LOG("start: controls ok");
 
 		impl_->ui.init();
+#ifdef __3DS__
+		impl_->renderUi[0].init();
+		impl_->renderUi[1].init();
+		if (!impl_->parallelProbeDone) {
+			impl_->parallelProbeDone = true;
+			impl_->parallelSupported = impl_->probeParallelCores();
+		}
+#endif
 		applySettings();
 		impl_->refreshWorldInfo();
 		impl_->active = true;
@@ -1398,7 +2030,15 @@ void OpenGothicRuntime::stop() {
 bool OpenGothicRuntime::active() const { return impl_ && impl_->active && impl_->gothic != nullptr; }
 
 bool OpenGothicRuntime::updateBottomScreen() {
-	return impl_ && impl_->portUi ? impl_->portUi->drawBottom() : false;
+	try {
+		return active() && impl_->gothic->gameSession() && impl_->portUi && impl_->portUi->drawBottom();
+	} catch (const std::exception& e) {
+		ogDiag("runtime bottom exception: %s", e.what());
+		return false;
+	} catch (...) {
+		ogDiag("runtime bottom exception: unknown");
+		return false;
+	}
 }
 
 const g3::Canvas* OpenGothicRuntime::bottomCanvas() const {
@@ -1453,6 +2093,20 @@ bool OpenGothicRuntime::quickSave() {
 
 bool OpenGothicRuntime::quickLoad() {
 	return impl_ && impl_->loadSlot("save_slot_0.sav");
+}
+
+void OpenGothicRuntime::trimMemory() {
+#ifdef __3DS__
+	if (!impl_) return;
+	impl_->presenter.reset();
+	if (impl_->gothic) {
+		if (GameSession* sess = impl_->gothic->gameSession()) {
+			if (sess->world() != nullptr && sess->world()->physic() != nullptr)
+				sess->world()->physic()->releasePhysicsCaches();
+		}
+	}
+	g3::gfx::releaseDestroyed();
+#endif
 }
 
 bool OpenGothicRuntime::menuOpen() const { return impl_ && impl_->menuOpen; }
@@ -1536,6 +2190,9 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	const Gothic::LoadState load = g.checkLoading();
 	if (load == Gothic::LoadState::Finalize || load == Gothic::LoadState::FailedLoad ||
 	    load == Gothic::LoadState::FailedSave) {
+#ifdef __3DS__
+		impl_->stopRenderThread();
+#endif
 		g.finishLoading();
 		impl_->refreshWorldInfo();
 	} else if (load != Gothic::LoadState::Idle) {
@@ -1543,6 +2200,9 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	}
 	if (impl_->portUi && load == Gothic::LoadState::Finalize) impl_->portUi->reset();
 
+#ifdef __3DS__
+	double rtG = 0, rtAnim = 0, rtUi = 0, rtTail = 0, rtCamPre = 0, rtCamTick = 0, rtLst = 0;
+#endif
 	uint64_t dt = dtMs;
 	if (dt > 50) dt = 50;
 	const float dtF = float(dt) / 1000.0f;
@@ -1571,6 +2231,7 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 
 	bool uiCapture = false;
 	if (impl_->portUi) impl_->portUi->preTick(g, uint32_t(dt), dtF, input.panel, uiCapture);
+	if (g.world() && g.world()->isCutsceneLock()) uiCapture = true;
 
 	const bool consoleScheme = impl_->settings.scheme == g3::CONTROLS_CONSOLE;
 	const bool g1Controls = g.version().game == 1 || Gothic::settingsGetI("GAME", "USEGOTHIC1CONTROLS") != 0;
@@ -1680,15 +2341,32 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		}
 		impl_->prevButtons = cur;
 
+#ifdef __3DS__
+		const double rtG0 = g3::sys::timeMs();
+#endif
 		g.tick(dt);
+		if (g.gameSession() == nullptr) return;
+#ifdef __3DS__
+		rtG = g3::sys::timeMs() - rtG0;
+#endif
 		impl_->playerControl->tickFocus();
 		if (!uiCapture && impl_->pendingFocusToggle) {
 			impl_->pendingFocusToggle = false;
 			impl_->toggleTargetLock(g);
 		}
 		if (!uiCapture) impl_->updateTargetLock(g, input, dt);
+		if (impl_->portUi) {
+			const Focus focus = impl_->playerControl->focus();
+			const Npc* target = impl_->lockedTarget != nullptr ? impl_->lockedTarget : focus.npc;
+			impl_->portUi->setHudState(focus, target, impl_->lockedTarget != nullptr);
+		}
 
 		Camera* cam = g.camera();
+		// A trigger can take control during g.tick, after the input scan.
+		if (g.world() && g.world()->isCutsceneLock()) {
+			uiCapture = true;
+			impl_->analogFwd = impl_->analogBack = impl_->analogStrafeL = impl_->analogStrafeR = false;
+		}
 		if (!uiCapture) {
 			Npc* pl = g.player();
 			if (pl != nullptr) {
@@ -1858,12 +2536,24 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		if (impl_->synthAction) { releaseKey(KeyCodec::ActionGeneric); impl_->synthAction = false; }
 		g.tickGlobalSounds();
 #ifdef __3DS__
+		{
+		const double rtA0 = g3::sys::timeMs();
 		impl_->updateAnimations3ds(g, dt);
+		rtAnim = g3::sys::timeMs() - rtA0;
+		}
 #else
 		g.updateAnimation(dt);
 #endif
 	}
-	if (impl_->portUi) impl_->portUi->postTick(g, uint32_t(dt), dtF);
+#ifdef __3DS__
+	if (impl_->portUi) {
+		const double rtU0 = g3::sys::timeMs();
+		impl_->portUi->postTick(g, uint32_t(dt), dtF);
+		rtUi = g3::sys::timeMs() - rtU0;
+	}
+	{
+	const double rtT0 = g3::sys::timeMs();
+#endif
 
 	Camera* cam = g.camera();
 	if (cam == nullptr || cam->isCutscene()) return;
@@ -1879,6 +2569,10 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 			}
 		}
 	}
+#ifdef __3DS__
+	rtCamPre = g3::sys::timeMs() - rtT0;
+	const double rtCam0 = g3::sys::timeMs();
+#endif
 	if (cam->isFree()) {
 		const uint64_t moveDt = uint64_t(dt);
 		if (input.moveY > 0.25f) cam->moveForward(moveDt);
@@ -1916,7 +2610,72 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		cam->setMode(mode);
 	}
 	cam->tick(dt);
+#ifdef __3DS__
+	rtCamTick = g3::sys::timeMs() - rtCam0;
+	const double rtLst0 = g3::sys::timeMs();
+#endif
 	if (GameSession* s = session(); s != nullptr) s->updateListenerPos(cam->listenerPosition());
+#ifdef __3DS__
+	rtLst = g3::sys::timeMs() - rtLst0;
+	rtTail = g3::sys::timeMs() - rtT0;
+	}
+	{
+		static double accG = 0, accAnim = 0, accUi = 0, accTail = 0, accPre = 0, accCam = 0, accLst = 0;
+		static double accRay = 0, accCamRay = 0, accRayCache = 0, accRayVob = 0;
+		static uint32_t accN = 0, accRayN = 0, accCamRayN = 0;
+		static uint64_t accCand = 0, accColRays = 0;
+		accG += rtG; accAnim += rtAnim; accUi += rtUi; accTail += rtTail;
+		accPre += rtCamPre; accCam += rtCamTick; accLst += rtLst;
+		accRay += gOgDynRayMs; accCamRay += gOgDynCamRayMs;
+		accRayCache += gOgDynRayCacheMs; accRayVob += gOgDynRayVobMs;
+		accRayN += gOgDynRayCalls; accCamRayN += gOgDynCamRayCalls;
+		accCand += gOgColCandCount; accColRays += gOgColRayCalls;
+		gOgDynRayMs = 0.0; gOgDynRayCalls = 0;
+		gOgDynRayCacheMs = 0.0; gOgDynRayVobMs = 0.0;
+		gOgDynCamRayMs = 0.0; gOgDynCamRayCalls = 0;
+		gOgColCandCount = 0; gOgColRayCalls = 0;
+		if (++accN >= 60) {
+			const double inv = 1.0 / double(accN);
+			if (auto* hero = g.player()) {
+				const auto p = hero->position();
+				ogDiag("runtime.hero pos=%.1f,%.1f,%.1f walk=%u ai=%d", p.x, p.y, p.z,
+				       unsigned(hero->walkMode()), int(hero->isAiBusy()));
+			}
+			ogDiag("runtime.rtick n=%u g=%.2f anim=%.2f ui=%.2f tail=%.2f pre=%.2f cam=%.2f lst=%.2f total=%.2f ray=%.2f/%u camray=%.2f/%u",
+			       unsigned(accN), accG * inv, accAnim * inv, accUi * inv, accTail * inv,
+			       accPre * inv, accCam * inv, accLst * inv,
+			       (accG + accAnim + accUi + accTail) * inv,
+			       accRay * inv, unsigned(accRayN / 60u), accCamRay * inv, unsigned(accCamRayN / 60u));
+			ogDiag("runtime.colray cache=%.2f vob=%.2f cand=%.0f calls=%.0f colSub=%llu/%llu/%llu/%llu vobSub=%llu/%llu/%llu vobCand=%.0f vobInst=%.0f kindTris=%.0f",
+			       accRayCache * inv, accRayVob * inv, double(accCand) * inv, double(accColRays) * inv,
+			       (unsigned long long)gOgColSubBuilt, (unsigned long long)gOgColSubUsed,
+			       (unsigned long long)gOgColTriTests, (unsigned long long)gOgColSubBytes,
+			       (unsigned long long)gOgVobSubBuilt, (unsigned long long)gOgVobSubUsed,
+			       (unsigned long long)gOgKindTriTests,
+			       double(gOgVobCand) * inv, double(gOgVobInst) * inv, double(gOgKindTriTests) * inv);
+			ogDiag("runtime.colwork capTri=%.0f downTri=%.0f capLoop=%.0f capBlobs=%.0f capCand=%.0f capCacheMs=%.2f capVobMs=%.2f downCacheMs=%.2f downVobMs=%.2f downObjMs=%.2f vobQ=%.0f vobGather=%.2f vobStatic=%.2f vobDyn=%.2f vobRebuild=%.2f vobLoop=%.2f vobKind=%.2f vobCells=%.0f dynReb=%.0f",
+			       double(gOgColCapTris) * inv, double(gOgColDownTris) * inv,
+			       double(gOgColCapLoop) * inv, double(gOgColCapBlobs) * inv,
+			       double(gOgColCapCand) * inv,
+			       gOgColCacheCapMs * inv, gOgColVobCapMs * inv,
+			       gOgColRayDownCacheMs * inv, gOgColRayDownVobMs * inv, gOgColRayDownObjMs * inv,
+			       double(gOgVobQCalls) * inv, gOgVobQGatherMs * inv, gOgVobQStaticMs * inv,
+			       gOgVobQDynMs * inv, gOgVobQRebuildMs * inv, gOgVobQLoopMs * inv,
+			       gOgVobQKindMs * inv, double(gOgVobQCells) * inv, double(gOgVobQRebuilds) * inv);
+			gOgColCapCand = 0; gOgColCacheCapMs = 0; gOgColVobCapMs = 0;
+			gOgColRayDownCacheMs = 0; gOgColRayDownVobMs = 0; gOgColRayDownObjMs = 0;
+			gOgColTriTests = 0; gOgColSubUsed = 0; gOgVobSubUsed = 0; gOgKindTriTests = 0;
+			gOgColCapTris = 0; gOgColDownTris = 0; gOgColCapLoop = 0; gOgColCapBlobs = 0;
+			gOgVobQGatherMs = 0; gOgVobQStaticMs = 0; gOgVobQDynMs = 0; gOgVobQRebuildMs = 0;
+			gOgVobQLoopMs = 0; gOgVobQKindMs = 0;
+			gOgVobQCalls = 0; gOgVobQRebuilds = 0; gOgVobQCells = 0;
+			gOgVobCand = 0; gOgVobInst = 0;
+			accG = accAnim = accUi = accTail = accPre = accCam = accLst = 0;
+			accRay = accCamRay = accRayCache = accRayVob = 0; accRayN = accCamRayN = 0; accN = 0;
+			accCand = 0; accColRays = 0;
+		}
+	}
+#endif
 	} catch (const std::exception& e) {
 		ogDiag("runtime tick exception: %s", e.what());
 		impl_->active = false;
@@ -1930,14 +2689,28 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 
 bool OpenGothicRuntime::render(uint8_t frameId) {
 	if (!active()) return false;
+#ifdef __3DS__
+	if (impl_->legacy && impl_->legacy->active() && impl_->parallelSupported)
+		return impl_->renderAsync(frameId);
+	if (impl_->renderThreadRunning) impl_->stopRenderThread();
+#endif
 	try {
 	World* w = impl_->gothic->world();
 	WorldView* wview = impl_->gothic->worldView();
 	Camera* cam = impl_->gothic->camera();
 	GameSession* session = impl_->gothic->gameSession();
-	if (w == nullptr || wview == nullptr || cam == nullptr || session == nullptr) return false;
+	if (w == nullptr || wview == nullptr || cam == nullptr || session == nullptr) {
+		if (impl_->gothic->checkLoading() != Gothic::LoadState::Idle) return true;
+		ogDiag("runtime: missing scene world=%d view=%d camera=%d session=%d",
+		       int(w != nullptr), int(wview != nullptr), int(cam != nullptr), int(session != nullptr));
+		return false;
+	}
 
 	const bool legacyOn = impl_->legacy && impl_->legacy->active();
+#ifdef __3DS__
+	double rpBegin = 0, rpUpd = 0, rpSky = 0, rpOpq = 0, rpChars = 0, rpObjs = 0, rpBlend = 0, rpUi = 0, rpEnd = 0;
+	const double rpT0 = g3::sys::timeMs();
+#endif
 	// Update OpenGothic's lighting/scene state, then commit its per-object and
 	// per-bone data to the Tempest adapter's CPU buffers. No OpenGothic
 	// Renderer/visibility compute pass is run. Legacy uses its own lighting.
@@ -1989,24 +2762,63 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 	}
 
 	g3::gfx::frameBegin(fd);
+#ifdef __3DS__
+	rpBegin = g3::sys::timeMs() - rpT0;
+#endif
 	g3::Mat4 legacyVp {};
 	if (legacyOn) {
 		const g3::Mat4 projG = g3::perspectiveLH(fd.fovY, float(impl_->width) / float(impl_->height), fd.zNear, fd.zFar);
 		legacyVp = g3::mul(projG, legacyView);
 		const uint32_t nowMs = uint32_t(g3::sys::timeMs());
+#ifdef __3DS__
+		const double rp0 = g3::sys::timeMs();
+#endif
 		impl_->legacy->update(&eye.x, impl_->settings, nowMs);
+#ifdef __3DS__
+		const double rp1 = g3::sys::timeMs();
+		rpUpd = rp1 - rp0;
+#endif
 		const bool indoor = impl_->legacy->indoor();
 		g3::gfx::setSunShadow((!indoor && impl_->settings.sunShadows) ? 0.75f : 0.0f);
 		impl_->legacy->setWaterFrame(hour, impl_->settings.waterGlint(), indoor);
 		if (!indoor) {
 			g3::gfx::setPass(g3::gfx::PASS_SKY);
+#ifdef __3DS__
+			const double rp2 = g3::sys::timeMs();
+#endif
 			impl_->legacy->drawSky(eye.x, eye.y, eye.z, fd.zFar * 0.5f, hour, nowMs);
+#ifdef __3DS__
+			rpSky = g3::sys::timeMs() - rp2;
+#endif
 		}
+#ifdef __3DS__
+		const double rp3 = g3::sys::timeMs();
+#endif
 		impl_->legacy->drawOpaque(legacyVp, eye.x, eye.y, eye.z, nowMs);
+#ifdef __3DS__
+		const double rp4 = g3::sys::timeMs();
+		rpOpq = rp4 - rp3;
+#endif
 		float charLight[3] = {1, 1, 1};
 		if (!impl_->legacy->indoor()) for (int k = 0; k < 3; ++k) charLight[k] = sky.light[k];
 		impl_->legacy->drawCharacters(*w, charLight, &eye.x, legacyVp, nowMs);
+#ifdef __3DS__
+		const double rp5 = g3::sys::timeMs();
+		rpChars = rp5 - rp4;
+#endif
 		impl_->legacy->drawObjects(*w, charLight, &eye.x, legacyVp, nowMs, impl_->settings);
+#ifdef __3DS__
+		rpObjs = g3::sys::timeMs() - rp5;
+#endif
+		std::string_view showcaseVisual;
+		if (impl_->portUi && impl_->portUi->showcaseVisual(showcaseVisual)) {
+			const float r[3] = {legacyView.at(0, 0), legacyView.at(0, 1), legacyView.at(0, 2)};
+			const float u[3] = {legacyView.at(1, 0), legacyView.at(1, 1), legacyView.at(1, 2)};
+			const float f[3] = {legacyView.at(2, 0), legacyView.at(2, 1), legacyView.at(2, 2)};
+			const float e[3] = {eye.x, eye.y, eye.z};
+			impl_->legacy->drawItemShowcase(showcaseVisual, e, f, r, u, fd.fovY, int(impl_->width), int(impl_->height),
+			                                112, 392, 148, 222, 92, float(nowMs) * 0.0009f);
+		}
 	}
 	if (!legacyOn) {
 		const bool presentOk = impl_->presenter.render(*w, *wview, *cam, impl_->settings, vp.data());
@@ -2015,7 +2827,15 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 			return false;
 		}
 	}
+#ifdef __3DS__
+	{
+	const double rpb0 = g3::sys::timeMs();
 	if (legacyOn) impl_->legacy->drawBlended();
+	rpBlend = g3::sys::timeMs() - rpb0;
+	}
+#else
+	if (legacyOn) impl_->legacy->drawBlended();
+#endif
 	if (legacyOn) {
 		const LegacyStats ls = impl_->legacy->stats();
 		RenderStats rs {};
@@ -2038,6 +2858,9 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 		}
 	}
 
+#ifdef __3DS__
+	const double rpu0 = g3::sys::timeMs();
+#endif
 	if (impl_->ui.ready()) {
 		if (impl_->menuOpen) {
 			char status[96];
@@ -2064,7 +2887,27 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 		}
 		impl_->ui.flush();
 	}
+#ifdef __3DS__
+	rpUi = g3::sys::timeMs() - rpu0;
+	const double rpe0 = g3::sys::timeMs();
+#endif
 	g3::gfx::frameEnd();
+#ifdef __3DS__
+	rpEnd = g3::sys::timeMs() - rpe0;
+	{
+		static double aB = 0, aU = 0, aS = 0, aO = 0, aC = 0, aJ = 0, aL = 0, aI = 0, aE = 0, aT = 0;
+		static uint32_t aN = 0;
+		const double total = g3::sys::timeMs() - rpT0;
+		aB += rpBegin; aU += rpUpd; aS += rpSky; aO += rpOpq; aC += rpChars;
+		aJ += rpObjs; aL += rpBlend; aI += rpUi; aE += rpEnd; aT += total;
+		if (++aN >= 60) {
+			const double inv = 1.0 / double(aN);
+			ogDiag("runtime.renderprof n=%u begin=%.2f upd=%.2f sky=%.2f opq=%.2f chars=%.2f objs=%.2f blend=%.2f ui=%.2f end=%.2f total=%.2f",
+			       unsigned(aN), aB*inv, aU*inv, aS*inv, aO*inv, aC*inv, aJ*inv, aL*inv, aI*inv, aE*inv, aT*inv);
+			aB = aU = aS = aO = aC = aJ = aL = aI = aE = aT = 0; aN = 0;
+		}
+	}
+#endif
 	return true;
 	} catch (const std::exception& e) {
 		ogDiag("runtime render exception: %s", e.what());

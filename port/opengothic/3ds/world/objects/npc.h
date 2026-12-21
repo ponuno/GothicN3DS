@@ -13,6 +13,7 @@
 #include "world/aiqueue.h"
 #include "world/fplock.h"
 #include "world/waypath.h"
+#include "og_npc_schedule.h"
 
 #include <cstdint>
 #include <string>
@@ -89,6 +90,7 @@ class Npc final {
 
     bool       setPosition (float x,float y,float z);
     bool       setPosition (const Tempest::Vec3& pos);
+    void       teleportToPoint(const WayPoint& point);
     void       setDirection(const Tempest::Vec3& pos);
     void       setDirection(float rotation);
     void       setDirectionY(float rotation);
@@ -104,6 +106,7 @@ class Npc final {
     float      rotationYRad() const { return angleY*float(M_PI)/180.f; }
     float      runAngle() const { return runAng; }
     float      fatness() const { return bdFatness; }
+    auto       modelScale() const -> Tempest::Vec3 { return Tempest::Vec3(sz[0],sz[1],sz[2]); }
     Bounds     bounds() const;
     auto       bBox() const -> const Tempest::Vec3*;
     auto       bBoxCol() const -> const Tempest::Vec3*;
@@ -118,7 +121,21 @@ class Npc final {
     bool       isPlayer() const { return aiPolicy==NpcProcessPolicy::Player; }
     void       setWalkMode(WalkBit m);
     WalkBit    walkMode() const;
-    void       tick(uint64_t dt);
+    using TickWork = PortEngine::NpcSchedule::Work;
+    TickWork   tick(uint64_t dt);
+    void       pinLinks(PortEngine::NpcSchedule::Links& links) const;
+    void       updateBand(const Npc& player);
+    TickWork   bubbleWork(uint64_t dt, bool linked, bool stationary);
+    void       tickDeferred(TickWork work);
+    bool       due(uint64_t now) const { return ticket.due(now,blockedThrough,aiState.loopNextTime); }
+    void       schedule(TickWork work);
+    bool       resumeSleep(uint64_t dt, bool linked);
+    void       park(PortEngine::NpcSchedule::Dormant& set, size_t index, const Tempest::Vec3& center);
+    uint64_t   expireSleep(uint64_t now);
+    bool       farSleepEligible(bool linked, const Npc& player) const;
+    bool       enterFarSleep();
+    bool       isFarSleeping() const { return ticket.work == TickWork::FarSleep; }
+    void       wakeSleep() { ticket.wake(); }
     void       tickAnimationTags(uint64_t tickNow);
     bool       startClimb(JumpStatus jump);
 
@@ -270,6 +287,7 @@ class Npc final {
     void      setToFistMode();
 
     void      aiPush(AiQueue::AiAction&& a);
+    void      aiWaitTillEnd(Npc& other);
     void      resumeAiRoutine();
 
     bool      canSwitchWeapon() const;
@@ -351,6 +369,7 @@ class Npc final {
 
     JumpStatus tryJump();
     bool      hasCollision() const { return physic.hasCollision(); }
+    bool      collisionInfo(DynamicWorld::CollisionTest& out) const { return physic.collisionInfo(out); }
 
     void      startDive();
     void      transformBack();
@@ -597,6 +616,8 @@ class Npc final {
     DynamicWorld::NpcItem          physic;
 
     WalkBit                        wlkMode                 =WalkBit::WM_Run;
+    WalkBit                        beforeCsWalk            =WalkBit::WM_Run;
+    bool                           restoreCsWalk           =false;
     int32_t                        trGuild                 =GIL_NONE;
     int32_t                        talentsSk[TALENT_MAX_G2]={};
     int32_t                        talentsVl[TALENT_MAX_G2]={};
@@ -637,6 +658,7 @@ class Npc final {
     uint64_t                       waitTime=0;
     uint64_t                       faiWaitTime=0;
     uint64_t                       outWaitTime=0;
+    void                           scheduleWait();
 
     uint64_t                       aiOutputBarrier=0;
     NpcProcessPolicy               aiPolicy=NpcProcessPolicy::AiNormal;
@@ -666,12 +688,20 @@ class Npc final {
 
     MoveAlgo                       mvAlgo;
     FightAlgo                      fghAlgo;
-    uint64_t                       lastEventTime=0;
 
     float                          angleY   = 0.f;
     float                          runAng   = 0.f;
 
     Sound                          sfxWeapon;
+
+    // Derived from the three serialized wait timers. Never serialize this.
+    uint64_t                       blockedThrough=0;
+    PortEngine::NpcSchedule::Band  bubbleBand=PortEngine::NpcSchedule::Band::Cold;
+    PortEngine::NpcSchedule::Ticket ticket;
+    bool                           drySleep = false;
+    bool                           quietScript() const;
+    int                            quietBodyReason(uint64_t dt, bool stationary) const;
+    bool                           quietBody(uint64_t dt, bool stationary) const { return quietBodyReason(dt,stationary)==0; }
 
   friend class MoveAlgo;
   };

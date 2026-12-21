@@ -9,6 +9,7 @@
 #include "script_src.h"
 #include "texture_bake.h"
 #include "lod.h"
+#include "impostor.h"
 #include "model_simplify.h"
 #include "visibility.h"
 #include "vertex_fx.h"
@@ -96,6 +97,8 @@ struct BakeOptions {
 	GrassOptions grass;
 	// The far layer (G10, --far-lod): a coarse copy of the world drawn beyond the draw distance.
 	FarOptions far;
+	// Experimental 2D far LOD for the buildings of the world mesh (--impostor-world).
+	WorldImpostorOptions impostorWorld;
 	// Visibility (--vis): which parts of the world are hidden from which cell (see visibility.h).
 	VisOptions vis;
 	LodOptions lod;
@@ -106,6 +109,9 @@ struct BakeOptions {
 	bool sharedMeshes = false;
 	// --npc-lod: a second, coarse body for each character, shown beyond npcLodDistance and swapped for the full one when near.
 	bool npcLod = false;
+	// --npc-impostor: a 2D billboard model per look for characters seen from afar (meta/npclod).
+	bool npcImpostor = false;
+	int npcImpostorTile = 32; // atlas tile edge, pixels (power of two)
 	// The triangles of every batch reordered for the vertex cache (--no-vcache: left as the chunker made them).
 	bool vertexCache = true;
 	ModelSimplifyOptions npcLodSimplify = {true, 0.3f, 6.0f, 60, true};

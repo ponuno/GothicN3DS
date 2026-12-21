@@ -64,6 +64,10 @@ struct ZenImportOptions {
 	// More words that name a tree in object, material or texture names
 	// (upper case; vertex_fx.h plantKindOf), for mods with names of their own.
 	std::vector<std::string> plantWords;
+	// 2D far LOD for large static objects (--impostor): two crossed cut-out quads with a texture
+	// baked from the object's own mesh, drawn beyond StreamConfig::lodDistance instead of the mesh.
+	bool impostor = false;
+	int impostorTile = 64; // texture tile edge, pixels (power of two)
 };
 
 // A mounted Gothic installation (its Data/*.vdf archives).

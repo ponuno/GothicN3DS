@@ -10,6 +10,24 @@
 #include "serialize.h"
 #ifdef __3DS__
 #include "og_diag.h"
+extern "C" {
+extern uint64_t gOgNpcStageCycles[32];
+extern uint32_t gOgNpcStageCalls[32];
+extern uint64_t gOgNpcCounters[32];
+extern uint32_t gOgNpcProfOn;
+extern uint32_t gOgNpcProfThis;
+}
+struct OgStage final {
+  int id;
+  uint64_t t0;
+  explicit OgStage(int i):id(i),t0((gOgNpcProfOn && gOgNpcProfThis)?uint64_t(svcGetSystemTick()):0) {}
+  ~OgStage() {
+    if(t0!=0) {
+      gOgNpcStageCycles[id] += uint64_t(svcGetSystemTick()) - t0;
+      ++gOgNpcStageCalls[id];
+      }
+    }
+  };
 #endif
 
 namespace {
@@ -181,6 +199,9 @@ void MoveAlgo::tickClimb(uint64_t dt) {
   }
 
 void MoveAlgo::tick(uint64_t dt, MvFlags moveFlg) {
+#ifdef __3DS__
+  ++gOgNpcCounters[11];
+#endif
   if(npc.isDown() && (flags==Swim || flags==Dive)) {
     // 'falling' to bottom of the lake
     setState(InAir);
@@ -189,6 +210,7 @@ void MoveAlgo::tick(uint64_t dt, MvFlags moveFlg) {
   if(npc.interactive()!=nullptr) {
 #ifdef __3DS__
     OgProf _p(18);
+    OgStage ogMob(20);
 #endif
     tickMobsi(dt);
     return;
@@ -207,7 +229,80 @@ void MoveAlgo::tick(uint64_t dt, MvFlags moveFlg) {
     }
   }
 
+int MoveAlgo::canStayWhy(const Tempest::Vec3& pos) const {
+  if(!cache.stable) {
+    if(!cache.hasCol)
+      return 2;
+    if(cache.movable)
+      return 3;
+    if(!cache.noSlide)
+      return 4;
+    return 5;
+    }
+  if(std::fabs(cache.x-pos.x)>eps || std::fabs(cache.y-pos.y)>eps || std::fabs(cache.z-pos.z)>eps)
+    return 6;
+  if(std::fabs(pos.y-cache.v.y)>=0.5f)
+    return 7;
+  if(std::fabs(cacheW.x-pos.x)>eps || std::fabs(cacheW.y-pos.y)>eps || std::fabs(cacheW.z-pos.z)>eps)
+    return 8;
+  const float water = cacheW.wdepth;
+  if(cache.v.y>=water)
+    return 0;
+  // Stationary ankle-deep NPCs otherwise take the full physics path on
+  // every tick just to rediscover that the water is too shallow to
+  // change their Run state.
+  if(!npc.isDead() && !canFlyOverWater()) {
+    const float gpos = std::max(pos.y,cache.v.y);
+    if(gpos + waterDepthKnee() > water)
+      return 0;
+    }
+  return 9;
+  }
+
+bool MoveAlgo::canStay(const Tempest::Vec3& pos) const {
+  return canStayWhy(pos)==0;
+  }
+
+bool MoveAlgo::canSkipTick(uint64_t dt) const {
+  (void)dt;
+#ifdef __3DS__
+  const bool dbg = PortEngine::NpcSchedule::fullWhyOn != 0;
+#endif
+  if(auto* mob = npc.interactive()) {
+#ifdef __3DS__
+    if(dbg && !(mob->isStaticState() && flags==Run))
+      ++PortEngine::NpcSchedule::skipWhy[0];
+#endif
+    return mob->isStaticState() && flags == Run;
+    }
+  if(flags != Run) {
+#ifdef __3DS__
+    if(dbg) ++PortEngine::NpcSchedule::skipWhy[1];
+#endif
+    return false;
+    }
+  const int stay = canStayWhy(npc.position());
+  if(stay!=0) {
+#ifdef __3DS__
+    if(dbg && stay<16) ++PortEngine::NpcSchedule::skipWhy[stay];
+#endif
+    return false;
+    }
+  // Skip only when the current animation has no root motion at all. Slow
+  // transitions and attacks still move the NPC in upstream OpenGothic.
+  if(npc.visual.pose().hasMoveMotionNow()) {
+#ifdef __3DS__
+    if(dbg) ++PortEngine::NpcSchedule::skipWhy[10];
+#endif
+    return false;
+    }
+  return true;
+  }
+
 bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
+#ifdef __3DS__
+  OgStage ogImpl(13);
+#endif
   if(flags==ClimbUp) {
     tickClimb(dt);
     return true;
@@ -216,36 +311,22 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
     tickJumpup(dt);
     return true;
     }
-  auto canStay = [&](const Tempest::Vec3& pos) -> bool {
-    if(!cache.stable)
-      return false;
-    if(std::fabs(cache.x-pos.x)>eps || std::fabs(cache.y-pos.y)>eps || std::fabs(cache.z-pos.z)>eps)
-      return false;
-    if(std::fabs(pos.y-cache.v.y)>=0.5f)
-      return false;
-    if(std::fabs(cacheW.x-pos.x)>eps || std::fabs(cacheW.y-pos.y)>eps || std::fabs(cacheW.z-pos.z)>eps)
-      return false;
-    const float water = cacheW.wdepth;
-    if(cache.v.y>=water)
-      return true;
-    // Stationary ankle-deep NPCs otherwise take the full physics path on
-    // every tick just to rediscover that the water is too shallow to
-    // change their Run state.
-    if(!npc.isDead() && !canFlyOverWater()) {
-      const float gpos = std::max(pos.y,cache.v.y);
-      if(gpos + waterDepthKnee() > water)
-        return true;
-      }
-    return false;
-    };
 
   if(flags==Run && !npc.visual.pose().hasMoveMotionNow()) {
 #ifdef __3DS__
     OgProf _p(15);
+    OgStage ogStay(14);
 #endif
-    if(canStay(npc.position()))
+    if(canStay(npc.position())) {
+#ifdef __3DS__
+      ++gOgNpcCounters[12];
+#endif
       return false;
+      }
     }
+#ifdef __3DS__
+  ++gOgNpcCounters[13];
+#endif
 
   const auto state = flags;
   const bool dead  = npc.isDead();
@@ -256,25 +337,23 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
   const auto pos0  = npc.position();
   Tempest::Vec3 dp;
 #ifdef __3DS__
-  { OgProf _p(19); dp = (!grav && state!=Slide) ? npcMoveSpeed(dt,moveFlg) : npcFallSpeed(dt); }
+  { OgProf _p(19); OgStage ogDp(15); dp = (!grav && state!=Slide) ? npcMoveSpeed(dt,moveFlg) : npcFallSpeed(dt); }
 #else
   dp = (!grav && state!=Slide) ? npcMoveSpeed(dt,moveFlg) : npcFallSpeed(dt);
 #endif
   const bool walk  = bool(npc.wlkMode & WalkBit::WM_Walk) && (state==Run);
-  // Stationary grounded NPCs (the common case in routines) can reuse the
-  // cached ground/water hits. Tiny animation root offsets (breathing/sway
-  // transitions) would only be skipped by physics and pulled back to ground.
-  if(state==Run && dp.x>-1.f && dp.x<1.f && dp.y>-1.f && dp.y<1.f && dp.z>-1.f && dp.z<1.f) {
-#ifdef __3DS__
-    OgProf _p(15);
-#endif
-    if(canStay(npc.position()))
-      return false;
-    }
   DynamicWorld::CollisionTest info;
 #ifdef __3DS__
   bool moved = false;
-  { OgProf _p(16); moved = tryMove(dp,info); }
+  { OgProf _p(16); OgStage ogTry(17); ++gOgNpcCounters[14];
+    if(std::fabs(dp.x)<2.f && std::fabs(dp.y)<2.f && std::fabs(dp.z)<2.f) {
+      // NpcItem::tryMove skips collision for all-axis steps under 2 cm.
+      npc.setViewPosition(pos0+dp);
+      moved = true;
+      } else {
+      moved = tryMove(dp,info);
+      }
+  }
 #else
   bool moved = tryMove(dp,info);
 #endif
@@ -320,9 +399,10 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
   float ground = 0.f;
   float water  = 0.f;
 #ifdef __3DS__
-  { OgProf _p(17);
+  { OgProf _p(17); OgStage ogRay(18);
   ground = dropRay (pos, gValid);
   if(ground > npc.world().physic()->maxWaterY()) {
+    npc.ticket.wake();
     cacheW.wdepth = -std::numeric_limits<float>::infinity();
     cacheW.hasCol = false;
     cacheW.x = pos.x;
@@ -337,6 +417,7 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
 #else
   ground = dropRay (pos, gValid);
   if(ground > npc.world().physic()->maxWaterY()) {
+    npc.ticket.wake();
     cacheW.wdepth = -std::numeric_limits<float>::infinity();
     cacheW.hasCol = false;
     cacheW.x = pos.x;
@@ -551,7 +632,13 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
     return false;
     }
 
+#ifdef __3DS__
+  bool slideHit = false;
+  { OgStage ogSlide(16); slideHit = !dead && !cache.noSlide && testSlide(pos,normal,info); }
+  if(slideHit) {
+#else
   if(!dead && !cache.noSlide && testSlide(pos,normal,info)) {
+#endif
     if(state==InWater || state==Swim) {
       npc.setPosition(pos0);
       return false;
@@ -582,6 +669,9 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
     return true;
     }
 
+#ifdef __3DS__
+  { OgStage ogTail(19);
+#endif
   if(gValid && dY <= stickThreshold && fall.speed.y<=0.f) {
     const float gpos = std::max(npc.position().y, ground);
     if(gpos + knee <= water) {
@@ -591,12 +681,18 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
       }
     if(ground==pos.y)
       return true;
-    // The ground ray already found the surface at this exact x/z. Snapping to
-    // it avoids a second full collision test (which repeated the same terrain
-    // lookup for every walker, every tick).
-    npc.setPosition(Tempest::Vec3(pos.x, ground, pos.z));
+#ifdef __3DS__
+    if(std::fabs(dY)<2.f) {
+      npc.setViewPosition(pos+Tempest::Vec3(0,-dY,0));
+      return true;
+      }
+#endif
+    npc.tryMove(Tempest::Vec3(0,-dY,0));
     return true;
     }
+#ifdef __3DS__
+  }
+#endif
 
   // something went wrong - back to origin then
   // npc.setPosition(pos0);
@@ -605,6 +701,21 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
 
 void MoveAlgo::clearSpeed() {
   fall = VelocityEstimate();
+  }
+
+void MoveAlgo::resetForTeleport() {
+  // Neither the old support nor a jump/climb trajectory crosses a teleport.
+  // The next movement tick classifies the new surface (including water).
+  cache  = CacheLand{};
+  cacheW = CacheWater{};
+  clearSpeed();
+  if(flags==Dive)
+    npc.setDirectionY(0);
+  flags = Run;
+  lastBounce = diveStart = climbStart = 0;
+  climbPos0 = {};
+  climbHeight = 0;
+  jmp = 0;
   }
 
 bool MoveAlgo::accessDamFly(float dx, float dz, char hitType) {
@@ -659,8 +770,6 @@ void MoveAlgo::applyRotation(Tempest::Vec3& out, const Tempest::Vec3& dpos, floa
 
 Tempest::Vec3 MoveAlgo::animMoveSpeed(uint64_t dt) const {
   auto dp = npc.visual.pose().animMoveSpeed(npc.owner.tickCount(),dt);
-  if(std::fabs(dp.x)<1.f && std::fabs(dp.y)<1.f && std::fabs(dp.z)<1.f)
-    return Tempest::Vec3();
   Tempest::Vec3 ret;
   applyRotation(ret,dp);
   return ret;
@@ -830,7 +939,15 @@ bool MoveAlgo::isClose(const Npc& npc, const WayPoint& p) {
 bool MoveAlgo::isClose(const Npc& npc, const WayPoint& p, float dist) {
   auto  dp  = p.groundPos - npc.position();
   float len = dp.quadLength();
-  return (len<dist*dist);
+  if(len<dist*dist)
+    return true;
+  // The baked WayNet floor excludes live movers. At the exact XZ target
+  // go2WpMoveSpeed becomes zero; check the current support at the marker
+  // before declaring arrival. A different deck must not count as arrival.
+  if(dp.x*dp.x+dp.z*dp.z>=1.f || p.underWater || npc.isInAir() || npc.isFalling())
+    return false;
+  const auto floor = npc.owner.physic()->landRay(p.position(),2.f*npc.physic.groundOffset());
+  return floor.hasCol && (floor.v-npc.position()).quadLength()<dist*dist;
   }
 
 bool MoveAlgo::isClose(const Npc& npc, const Tempest::Vec3& p, float dist) {
@@ -889,6 +1006,7 @@ void MoveAlgo::startDive() {
 void MoveAlgo::setState(State f) {
   if(f==flags)
     return;
+  npc.ticket.wake();
 
 #ifndef NDEBUG
   assertStateChange(f);
@@ -999,12 +1117,30 @@ bool MoveAlgo::isBackward(const Tempest::Vec3& dp) const {
   }
 
 void MoveAlgo::onMoveFailed(const Tempest::Vec3& dp, const DynamicWorld::CollisionTest& info, uint64_t dt) {
+#ifdef __3DS__
+  OgStage ogFail(10);
+#endif
   static float threshold = 0.4f;
   static float speed     = 360.f;
 
   if(dp==Tempest::Vec3())
     return;
 
+#ifdef __3DS__
+  if(npc.go2.wp!=nullptr && npc.world().currentCs()!=nullptr) {
+    static uint64_t reported[64] = {};
+    auto& last = reported[npc.instanceSymbol()%64];
+    const auto now = npc.world().tickCount();
+    if(now<last || now-last>=1500) {
+      last = now;
+      const auto p = npc.position();
+      const auto& wp = *npc.go2.wp;
+      PortEngine::ogDiag("runtime.cs blocked sym=%u at=%.1f,%.1f,%.1f goal=%s floor=%.1f land=%d mob=%d npc=%d edge=%d",
+                         unsigned(npc.instanceSymbol()),p.x,p.y,p.z,wp.name.c_str(),wp.groundPos.y,
+                         int(info.landCol),int(info.vob!=nullptr),int(info.npcCol),int(info.preFall));
+      }
+    }
+#endif
   const auto  ortho   = Tempest::Vec3::crossProduct(Tempest::Vec3::normalize(dp),Tempest::Vec3(0,1,0));
   const float stp     = speed*float(dt)/1000.f;
   const float val     = Tempest::Vec3::dotProduct(ortho,info.normal);
@@ -1124,6 +1260,10 @@ void MoveAlgo::onGravityFailed(const DynamicWorld::CollisionTest& info, uint64_t
 
 float MoveAlgo::waterRay(const Tempest::Vec3& pos) const {
   if(std::fabs(cacheW.x-pos.x)>eps || std::fabs(cacheW.y-pos.y)>eps || std::fabs(cacheW.z-pos.z)>eps) {
+    npc.ticket.wake();
+#ifdef __3DS__
+    ++gOgNpcCounters[16];
+#endif
     // const float threshold = canFlyOverWater() ? -stepHeight() : -0.1f;
     const auto  spos      = pos; //Tempest::Vec3(pos.x, pos.y+threshold, pos.z);
     static_cast<DynamicWorld::RayWaterResult&>(cacheW) = npc.world().physic()->waterRay(spos, stepHeight());
@@ -1137,12 +1277,26 @@ float MoveAlgo::waterRay(const Tempest::Vec3& pos) const {
 void MoveAlgo::rayMain(const Tempest::Vec3& pos) const {
   // a mover (elevator) can move the ground under a standing npc, so don't reuse the cached ray
   if(cache.movable || std::fabs(cache.x-pos.x)>eps || std::fabs(cache.y-pos.y)>eps || std::fabs(cache.z-pos.z)>eps) {
+    npc.ticket.wake();
+#ifdef __3DS__
+    ++gOgNpcCounters[15];
+#endif
     float threshold = npc.physic.groundOffset() + 1.f;
     float dy        = threshold+100;  // 1 meter extra offset
     if(fall.speed.y<0 || false)
       dy = 0; // whole world
     const auto  spos = Tempest::Vec3(pos.x, pos.y+threshold, pos.z);
+#ifdef __3DS__
+    const bool traceSupport = npc.isPlayer() && cache.hasCol;
+    const float previousY = traceSupport ? cache.v.y : 0.f;
+    const bool onMover = traceSupport && cache.movable;
+#endif
     static_cast<DynamicWorld::RayLandResult&>(cache) = npc.world().physic()->landRay(spos,dy);
+#ifdef __3DS__
+    if(traceSupport && (!cache.hasCol || previousY-cache.v.y>100.f))
+      PortEngine::ogDiag("hero support lost pos=%.2f,%.2f,%.2f oldY=%.2f mover=%d hit=%d newY=%.2f dy=%.1f",
+                         pos.x,pos.y,pos.z,previousY,int(onMover),int(cache.hasCol),cache.hasCol ? cache.v.y : 0.f,dy);
+#endif
     cache.x = pos.x;
     cache.y = pos.y;
     cache.z = pos.z;

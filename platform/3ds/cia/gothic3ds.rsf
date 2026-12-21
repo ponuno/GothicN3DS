@@ -37,7 +37,7 @@ AccessControlInfo:
   MaxCpu                  : 0x9E
   MemoryType              : Application
   SystemMode              : 64MB
-  SystemModeExt           : 124MB
+  SystemModeExt           : 178MB
   CpuSpeed                : 804MHz
   EnableL2Cache           : true
   CanAccessCore2          : true

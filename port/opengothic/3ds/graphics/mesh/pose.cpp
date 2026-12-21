@@ -1,4 +1,5 @@
 #include "pose.h"
+#include "og_npc_schedule.h"
 
 #include <Tempest/Log>
 
@@ -12,6 +13,132 @@
 #include <cmath>
 
 using namespace Tempest;
+
+namespace {
+// Skeleton/pose matrices are affine (bottom row 0,0,0,1). Tempest's
+// Matrix4x4::operator* has a typo in its affine fast-path test and always
+// runs the full 4x4 multiply; keep the same arithmetic order but skip the
+// known-zero terms.
+inline Matrix4x4 mulAffine(const Matrix4x4& a, const Matrix4x4& b) {
+  Matrix4x4 r;
+  r[0][0] = a[0][0]*b[0][0] + a[1][0]*b[0][1] + a[2][0]*b[0][2];
+  r[0][1] = a[0][1]*b[0][0] + a[1][1]*b[0][1] + a[2][1]*b[0][2];
+  r[0][2] = a[0][2]*b[0][0] + a[1][2]*b[0][1] + a[2][2]*b[0][2];
+  r[0][3] = 0.0f;
+  r[1][0] = a[0][0]*b[1][0] + a[1][0]*b[1][1] + a[2][0]*b[1][2];
+  r[1][1] = a[0][1]*b[1][0] + a[1][1]*b[1][1] + a[2][1]*b[1][2];
+  r[1][2] = a[0][2]*b[1][0] + a[1][2]*b[1][1] + a[2][2]*b[1][2];
+  r[1][3] = 0.0f;
+  r[2][0] = a[0][0]*b[2][0] + a[1][0]*b[2][1] + a[2][0]*b[2][2];
+  r[2][1] = a[0][1]*b[2][0] + a[1][1]*b[2][1] + a[2][1]*b[2][2];
+  r[2][2] = a[0][2]*b[2][0] + a[1][2]*b[2][1] + a[2][2]*b[2][2];
+  r[2][3] = 0.0f;
+  r[3][0] = a[0][0]*b[3][0] + a[1][0]*b[3][1] + a[2][0]*b[3][2] + a[3][0];
+  r[3][1] = a[0][1]*b[3][0] + a[1][1]*b[3][1] + a[2][1]*b[3][2] + a[3][1];
+  r[3][2] = a[0][2]*b[3][0] + a[1][2]*b[3][1] + a[2][2]*b[3][2] + a[3][2];
+  r[3][3] = 1.0f;
+  return r;
+  }
+
+inline float fastMix(float x,float y,float a) {
+  return x+(y-x)*a;
+  }
+
+inline zenkit::Quat fastSlerp(const zenkit::Quat& x,const zenkit::Quat& y,float a) {
+  zenkit::Quat z = y;
+  float cosTheta = x.x*y.x + x.y*y.y + x.z*y.z + x.w*y.w;
+  if(cosTheta < 0.f) {
+    z.x = -y.x; z.y = -y.y; z.z = -y.z; z.w = -y.w;
+    cosTheta = -cosTheta;
+    }
+  if(cosTheta > 0.95f) {
+    const float w  = fastMix(x.w, z.w, a);
+    const float xx = fastMix(x.x, z.x, a);
+    const float yy = fastMix(x.y, z.y, a);
+    const float zz = fastMix(x.z, z.z, a);
+    const float len2 = w*w + xx*xx + yy*yy + zz*zz;
+    if(len2 > 1e-12f) {
+      const float inv = 1.f / std::sqrt(len2);
+      return zenkit::Quat(w*inv, xx*inv, yy*inv, zz*inv);
+      }
+    return zenkit::Quat(w, xx, yy, zz);
+    }
+  const float angle = std::acos(cosTheta);
+  const float kx  = std::sin((1.f - a) * angle);
+  const float kz  = std::sin(a * angle);
+  const float div = std::sin(angle);
+  return zenkit::Quat((x.w*kx + z.w*kz)/div,
+                      (x.x*kx + z.x*kz)/div,
+                      (x.y*kx + z.y*kz)/div,
+                      (x.z*kx + z.z*kz)/div);
+  }
+
+inline zenkit::AnimationSample fastMix(const zenkit::AnimationSample& x,const zenkit::AnimationSample& y,float a) {
+  if(a<=0.f) return x;
+  if(a>=1.f) return y;
+  zenkit::AnimationSample r {};
+  r.rotation   = fastSlerp(x.rotation,y.rotation,a);
+  r.position.x = fastMix(x.position.x,y.position.x,a);
+  r.position.y = fastMix(x.position.y,y.position.y,a);
+  r.position.z = fastMix(x.position.z,y.position.z,a);
+  return r;
+  }
+
+inline Matrix4x4 fastMkMatrix(const zenkit::AnimationSample& s) {
+  const float x = s.rotation.x, y = s.rotation.y, z = s.rotation.z, w = s.rotation.w;
+  float m[4][4] = {};
+  m[0][0] = w * w + x * x - y * y - z * z;
+  m[0][1] = 2.0f * (x * y - w * z);
+  m[0][2] = 2.0f * (x * z + w * y);
+  m[1][0] = 2.0f * (x * y + w * z);
+  m[1][1] = w * w - x * x + y * y - z * z;
+  m[1][2] = 2.0f * (y * z - w * x);
+  m[2][0] = 2.0f * (x * z - w * y);
+  m[2][1] = 2.0f * (y * z + w * x);
+  m[2][2] = w * w - x * x - y * y + z * z;
+  m[3][0] = s.position.x;
+  m[3][1] = s.position.y;
+  m[3][2] = s.position.z;
+  m[3][3] = 1.0f;
+  return Matrix4x4(reinterpret_cast<float*>(m));
+  }
+
+inline void mulAffineSample(Matrix4x4& out, const Matrix4x4& a, const zenkit::AnimationSample& s) {
+  const float x = s.rotation.x, y = s.rotation.y, z = s.rotation.z, w = s.rotation.w;
+  const float xx = x*x, yy = y*y, zz = z*z, ww = w*w;
+  const float xy2 = 2.0f*x*y, xz2 = 2.0f*x*z, yz2 = 2.0f*y*z;
+  const float wx2 = 2.0f*w*x, wy2 = 2.0f*w*y, wz2 = 2.0f*w*z;
+  const float b00 = ww + xx - yy - zz;
+  const float b01 = xy2 - wz2;
+  const float b02 = xz2 + wy2;
+  const float b10 = xy2 + wz2;
+  const float b11 = ww - xx + yy - zz;
+  const float b12 = yz2 - wx2;
+  const float b20 = xz2 - wy2;
+  const float b21 = yz2 + wx2;
+  const float b22 = ww - xx - yy + zz;
+  const float a00 = a[0][0], a01 = a[0][1], a02 = a[0][2];
+  const float a10 = a[1][0], a11 = a[1][1], a12 = a[1][2];
+  const float a20 = a[2][0], a21 = a[2][1], a22 = a[2][2];
+  out[0][0] = a00*b00 + a10*b01 + a20*b02;
+  out[0][1] = a01*b00 + a11*b01 + a21*b02;
+  out[0][2] = a02*b00 + a12*b01 + a22*b02;
+  out[0][3] = 0.0f;
+  out[1][0] = a00*b10 + a10*b11 + a20*b12;
+  out[1][1] = a01*b10 + a11*b11 + a21*b12;
+  out[1][2] = a02*b10 + a12*b11 + a22*b12;
+  out[1][3] = 0.0f;
+  out[2][0] = a00*b20 + a10*b21 + a20*b22;
+  out[2][1] = a01*b20 + a11*b21 + a21*b22;
+  out[2][2] = a02*b20 + a12*b21 + a22*b22;
+  out[2][3] = 0.0f;
+  const float px = s.position.x, py = s.position.y, pz = s.position.z;
+  out[3][0] = a00*px + a10*py + a20*pz + a[3][0];
+  out[3][1] = a01*px + a11*py + a21*pz + a[3][1];
+  out[3][2] = a02*px + a12*py + a22*pz + a[3][2];
+  out[3][3] = 1.0f;
+  }
+}
 
 Pose::Pose() {
   pos.identity();
@@ -141,6 +268,7 @@ void Pose::setSkeleton(const Skeleton* sk) {
     Log::d("WARNING: ",__func__," animation adjustment is not implemented");
   lay.clear();
   moveMotionState = 0;
+  PortEngine::NpcSchedule::Ticket::changed(this);
   }
 
 void Pose::releaseSamples() {
@@ -283,6 +411,17 @@ void Pose::stopAllAnim() {
   lay.clear();
   }
 
+bool Pose::transitionDue(uint64_t tickCount) const {
+  for(auto& l:lay) {
+    if(l.seq->animCls != Animation::Transition)
+      continue;
+    // Leave header I/O and layer changes to the normal animation pass.
+    if(!l.seq->data->headerLoaded || l.seq->isFinished(tickCount, l.sAnim, combo.len()))
+      return true;
+    }
+  return false;
+  }
+
 void Pose::processLayers(AnimationSolver& solver, uint64_t tickCount) {
   if(hasTransitions==0)
     return;
@@ -408,26 +547,28 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
     hasSamples.resize(numBones, S_None);
     base.resize(numBones);
     }
-  auto ensurePrev = [&]() {
-    if(prev.size()<numBones) {
-      prev = base;
-      prev.resize(numBones);
-      }
-    };
+  const bool doBlend = blend < blendMax;
+  if(doBlend && prev.size()<numBones) {
+    prev = base;
+    prev.resize(numBones);
+    }
+  const float a2 = doBlend ? float(blend)/float(blendMax) : 0.f;
+  if(doBlend)
+    assert(0.f<=a2 && a2<=1.f);
 
+  const bool clampRootY = (bs==BS_CLIMB || bs==BS_SWIM || bs==BS_DIVE || bs==BS_JUMP);
   for(size_t i=0; i<idSize; ++i) {
     size_t idx = d.nodeIndex[i];
     if(idx>=numBones)
       continue;
-    auto smp = mix(d.sample(sampleA+i),d.sample(sampleB+i),a);
-    if(i==0) {
-      if(bs==BS_CLIMB)
-        smp.position.y = trY;
-      else if(bs==BS_SWIM || bs==BS_DIVE)
-        smp.position.y = trY;
-      else if(bs==BS_JUMP) //else if(s.isFly())
-        smp.position.y = trY;
-      }
+    zenkit::AnimationSample smp;
+#ifdef __3DS__
+    d.mixSamples(sampleA+i,sampleB+i,a,smp);
+#else
+    smp = fastMix(d.sample(sampleA+i),d.sample(sampleB+i),a);
+#endif
+    if(i==0 && clampRootY)
+      smp.position.y = trY;
 
     switch(hasSamples[idx]) {
       case S_None:
@@ -436,17 +577,12 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
         break;
       case S_Old:
         hasSamples[idx] = S_Valid;
-        if(blend < blendMax) {
-          ensurePrev();
+        if(doBlend)
           prev[idx] = base[idx];
-          }
         [[fallthrough]];
       case S_Valid:
-        if(blend < blendMax) {
-          ensurePrev();
-          float a2 = float(blend)/float(blendMax);
-          assert(0.f<=a2 && a2<=1.f);
-          base[idx] = mix(prev[idx],smp,a2);
+        if(doBlend) {
+          base[idx] = fastMix(prev[idx],smp,a2);
           } else {
           base[idx] = smp;
           if(!prev.empty()) prev[idx] = smp;
@@ -477,11 +613,10 @@ void Pose::implMkSkeleton(const Matrix4x4 &mt) {
   auto  BIP01_HEAD = skeleton->BIP01_HEAD;
   for(size_t i=0; i<nodes.size(); ++i) {
     size_t parent = nodes[i].parent;
-    auto   mat    = (i<hasSamples.size() && hasSamples[i]) ? mkMatrix(base[i]) : nodes[i].tr;
-
-    if(parent<numBones)
-      tr[i] = tr[parent]*mat; else
-      tr[i] = mt*mat;
+    const Matrix4x4& par = (parent<numBones) ? tr[parent] : mt;
+    if(i<hasSamples.size() && hasSamples[i])
+      mulAffineSample(tr[i],par,base[i]); else
+      tr[i] = mulAffine(par,nodes[i].tr);
 
     if(i==BIP01_HEAD && (headRotX!=0 || headRotY!=0)) {
       Matrix4x4& m = tr[i];
@@ -498,8 +633,9 @@ void Pose::implMkSkeleton(const Tempest::Matrix4x4 &mt, size_t parent) {
   for(size_t i=0;i<nodes.size();++i){
     if(nodes[i].parent!=parent)
       continue;
-    auto mat = (i<hasSamples.size() && hasSamples[i]) ? mkMatrix(base[i]) : nodes[i].tr;
-    tr[i] = mt*mat;
+    if(i<hasSamples.size() && hasSamples[i])
+      mulAffineSample(tr[i],mt,base[i]); else
+      tr[i] = mulAffine(mt,nodes[i].tr);
     implMkSkeleton(tr[i],i);
     }
   }
@@ -558,6 +694,7 @@ void Pose::addLayer(const Animation::Sequence *seq, BodyState bs, uint8_t comb, 
   }
 
 void Pose::onAddLayer(const Pose::Layer& l) {
+  PortEngine::NpcSchedule::Ticket::changed(this);
   moveMotionState = 0;
   if(hasLayerEvents(l))
     hasEvents++;
@@ -569,6 +706,7 @@ void Pose::onAddLayer(const Pose::Layer& l) {
   }
 
 void Pose::onRemoveLayer(const Pose::Layer &l) {
+  PortEngine::NpcSchedule::Ticket::changed(this);
   moveMotionState = 0;
   if(l.seq==rotation)
     rotation=nullptr;
@@ -579,10 +717,12 @@ void Pose::onRemoveLayer(const Pose::Layer &l) {
   if(l.seq->isFly())
     isFlyCombined--;
 
-  l.seq->data->ensureMotion();
-  for(auto id:l.seq->data->nodeIndex)
-    if(id<numBones && id<hasSamples.size() && hasSamples[id]==S_Valid)
-      hasSamples[id] = S_Old;
+  if(!hasSamples.empty()) {
+    l.seq->data->ensureMotion();
+    for(auto id:l.seq->data->nodeIndex)
+      if(id<numBones && id<hasSamples.size() && hasSamples[id]==S_Valid)
+        hasSamples[id] = S_Old;
+    }
 
   for(auto& lx : lay) {
     if(&lx==&l)

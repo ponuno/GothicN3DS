@@ -410,6 +410,7 @@ Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indice
 	return m;
 }
 
+Mesh* meshCreateLod(const Mesh*, const ModelPart*, u32, float, float, u32*, u32*) { return nullptr; }
 void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount) {
 	if (!m || !vertices) return;
 	if (vertexCount > m->vertexCount) vertexCount = m->vertexCount;

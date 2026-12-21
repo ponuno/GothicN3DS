@@ -37,6 +37,8 @@ class Interactive : public Vob {
     void                resetPositionToTA(int32_t state);
     void                updateAnimation(uint64_t dt);
     void                tick(uint64_t dt);
+    bool                needsTick() const;
+    void                wakeTick() { tickActive = true; }
     void                onKeyInput(KeyCodec::Action act);
 
     std::string_view    tag() const;
@@ -62,6 +64,13 @@ class Interactive : public Vob {
     bool                legacyShowVisual() const { return showVisual; }
     const std::string&  legacyVisualName() const { return mdlVisual; }
     const ObjVisual&    legacyVisual() const { return visual; }
+    const Tempest::Matrix4x4& legacyTransform() const {
+#ifdef __3DS__
+      return legacyDoor ? legacyDoorMatrix : transform();
+#else
+      return transform();
+#endif
+      }
     std::string_view    posSchemeName() const;
 
     bool                isContainer() const;
@@ -177,7 +186,25 @@ class Interactive : public Vob {
 
     uint64_t            waitAnim      = 0;
     bool                animChanged   = false;
+    bool                tickActive    = true;
 
     std::vector<Pos>    attPos;
     ObjVisual           visual;
+#ifdef __3DS__
+    void                legacyDoorInit();
+    void                legacyDoorChooseSide();
+    void                legacyDoorTick(uint64_t dt);
+    void                legacyDoorUpdateXform();
+    float               legacyDoorWant() const;
+    bool                legacyDoorMoving() const;
+    bool                legacyDoor = false;
+    bool                legacyDoorPivotSet = false;
+    bool                legacyDoorHasOpener = false;
+    float               legacyDoorHinge[3] = {0, 0, 0};
+    float               legacyDoorAngle = 0.0f;
+    float               legacyDoorSide = 1.0f;
+    Tempest::Vec3       legacyDoorOpener;
+    Tempest::Matrix4x4  legacyDoorBase;
+    Tempest::Matrix4x4  legacyDoorMatrix;
+#endif
   };

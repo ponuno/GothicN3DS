@@ -16,6 +16,7 @@
 #include "script_src.h"
 #include "og_script.h"
 #include "og_legacy.h"
+#include "og_npc_schedule.h"
 #include "g3ds/base.h"
 #include "g3ds/game.h"
 #include "g3ds/math.h"
@@ -313,7 +314,195 @@ static std::vector<uint8_t> makeClipBlob(g3::ClipHeader h, const std::vector<uin
 
 static std::array<float, 4> quatArray(g3::Quat q) { return {q.x, q.y, q.z, q.w}; }
 
+static void checkNpcSchedule() {
+	using namespace PortEngine::NpcSchedule;
+	// Compare against the original wait branch, including overlapping barriers,
+	// zero, rollover of the low word and the largest representable deadline.
+	const uint64_t times[] = {0, 1, 2, UINT32_MAX, uint64_t(UINT32_MAX)+1, UINT64_MAX-1, UINT64_MAX};
+	for (auto w : times)
+		for (auto a : times)
+			for (auto s : times)
+				for (auto t : times)
+					CHECK((t <= blockedThrough(w,a,s)) == (w >= t || a >= t || s > t));
+
+	bool scheduled = false;
+	auto daily = [&] { return scheduled; };
+	CHECK(routine(99,false,true,true,100,daily) == Job::Waiting);
+	CHECK(routine(99,true,true,true,100,daily) == Job::Active); // queued before our turn
+	CHECK(routine(99,false,true,true,99,daily) == Job::Active); // combat advanced timer
+	CHECK(routine(101,false,true,true,100,daily) == Job::Active);
+	CHECK(routine(99,false,true,false,100,daily) == Job::Active); // state init precedes loop
+	CHECK(routine(99,false,false,false,0,daily) == Job::Sleeping);
+	scheduled = true;
+	CHECK(routine(99,false,false,false,0,daily) == Job::Active);
+
+	// First turn after spawn/load, leaving town, oscillation, then teleport.
+	Band band = advance(Band::Cold, 9000.f*9000.f);
+	CHECK(band == Band::Near);
+	band = advance(band, 4500.f*4500.f);
+	CHECK(band == Band::Near);
+	band = advance(band, 6000.f*6000.f);
+	CHECK(band == Band::Far);
+	band = advance(band, 4500.f*4500.f);
+	CHECK(band == Band::Far);
+	CHECK(advance(band, 3000.f*3000.f) == Band::Near);
+	CHECK(advance(band, 0) == Band::Near);
+	CHECK(advance(Band::Near, 100000.f*100000.f) == Band::Far);
+
+	// Healing at full health and damage at zero are no-ops, unlike a
+	// script changing either value just before this NPC's turn.
+	CHECK(!needsRegen(100,100,1));
+	CHECK(needsRegen(99,100,1));
+	CHECK(!needsRegen(0,100,-1));
+	CHECK(needsRegen(1,100,-1));
+	CHECK(!needsRegen(1,100,0));
+
+	Links links;
+	int people[8192] = {};
+	links.add(nullptr);
+	for (int& person : people) links.add(&person);
+	CHECK(std::all_of(std::begin(people), std::end(people), [&](const int& person) { return links.contains(&person); }));
+	links = {};
+	CHECK(!links.contains(&people[0]));
+
+	// Speech releases at equality, AI_Wait after equality. A pending
+	// routine never overrides an outstanding barrier.
+	Ticket barrier{Work::Barrier};
+	CHECK(!barrier.due(500, blockedThrough(500,0,500), 200));
+	CHECK(barrier.due(501, blockedThrough(500,0,500), 200));
+	CHECK(barrier.due(500, blockedThrough(0,0,500), 200));
+	CHECK(!barrier.due(UINT64_MAX, UINT64_MAX, 0));
+	Ticket loop{Work::Loop};
+	CHECK(!loop.due(499, 0, 500));
+	CHECK(loop.due(500, 0, 500));
+	CHECK(loop.due(499, 0, 499));
+
+	// An event arriving after the snapshot must take effect at the
+	// recipient's turn, including across bitset word boundaries.
+	ActiveSet active;
+	std::array<Ticket, 65> tickets{};
+	for (size_t i : {0, 31, 32, 63, 64}) {
+		tickets[i].work = Work::Idle;
+		active.defer(i);
+	}
+	tickets[31].wake();
+	tickets[64].wake();
+	std::vector<size_t> turns;
+	for (size_t i = 0; i < tickets.size(); ++i)
+		if (active.active(i) || tickets[i].due(500,0,0))
+			turns.push_back(i);
+	CHECK(turns.size() == 62 && turns.front() == 1 && turns.back() == 64);
+	CHECK(turns[30] == 31 && turns[31] == 33);
+	active.defer(ActiveSet::capacity-1);
+	active.defer(ActiveSet::capacity);
+	CHECK(!active.active(ActiveSet::capacity-1) && active.active(ActiveSet::capacity));
+	active = {};
+	CHECK(active.active(0) && active.active(32) && active.active(ActiveSet::capacity-1));
+
+	// A fully dormant word must not hide a wake that arrives while walking
+	// the preceding word. Compare the iterator against a scalar reference.
+	Dormant dormant;
+	for (size_t i = 1; i < Dormant::capacity; ++i)
+		if (i % 137 != 0)
+			dormant.add(i, 1000);
+	std::vector<size_t> expected, visited;
+	for (size_t i = 0; i <= Dormant::capacity; ++i)
+		if (i % 137 == 0 || i == 63 || i == Dormant::capacity)
+			expected.push_back(i);
+	for (size_t i = dormant.next(0); i <= Dormant::capacity; i = dormant.next(i+1)) {
+		visited.push_back(i);
+		if (i == 0)
+			dormant.bits[1] &= ~(1u << 31);
+	}
+	CHECK(visited == expected);
+
+	dormant = {};
+	dormant.previous = 100;
+	dormant.now = 125;
+	dormant.cursor = 32;
+	Ticket early{Work::Loop}, late{Work::Loop}, other{Work::Loop};
+	int keys[128] = {};
+	CHECK(early.park(dormant, 31, 175, keys, keys+8));
+	CHECK(late.park(dormant, 33, 150, keys+16, keys+24));
+	CHECK(!other.park(dormant, 34, 200, keys, keys+32));
+	CHECK(!other.park(dormant, Dormant::capacity, 200, keys+32, keys+40));
+	CHECK(other.park(dormant, 34, 200, keys+32, keys+40));
+	CHECK(early.lastEvent() == 125 && late.lastEvent() == 100);
+	Ticket::changed(keys+8);
+	CHECK(early.eventTime == 125 && dormant.next(31) == 31);
+	Ticket::changed(keys+16);
+	CHECK(late.eventTime == 100 && dormant.next(33) == 33);
+	// Removing the earliest timer may leave a stale lower bound, but
+	// it must neither wake the next NPC early nor lose its real deadline.
+	int scans = 0;
+	auto expire = [&](uint64_t time) {
+		dormant.expire(time, [&](size_t i) -> uint64_t {
+			++scans;
+			CHECK(i == 34);
+			if (time < 200)
+				return 200;
+			other.wake();
+			return UINT64_MAX;
+		});
+	};
+	expire(149);
+	CHECK(scans == 0);
+	expire(150);
+	expire(199);
+	CHECK(scans == 1 && dormant.next(34) == 35);
+	expire(200);
+	CHECK(scans == 2 && dormant.next(34) == 34);
+	CHECK(early.park(dormant, 31, 250, keys, keys+8) == false);
+	early.work = Work::Loop;
+	CHECK(early.park(dormant, 31, 250, keys, keys+8));
+	early.wake();
+	// Deliberately collide two instance addresses, then delete the first
+	// registration. The second must still be found past the empty slot.
+	std::array<int, 32768> collisionKeys{};
+	auto* firstKey = collisionKeys.data();
+	auto* secondKey = std::find_if(firstKey+8, firstKey+collisionKeys.size(), [&](const int& v) {
+		return Ticket::key(&v) == Ticket::key(firstKey);
+	});
+	CHECK(secondKey != firstKey+collisionKeys.size());
+	early.work = late.work = Work::Loop;
+	CHECK(early.park(dormant, 0, 250, firstKey, keys+8));
+	CHECK(late.park(dormant, 1, 250, secondKey, keys+24));
+	Ticket::changed(firstKey);
+	CHECK(dormant.next(0) == 0 && dormant.next(1) == 2);
+	Ticket::changed(secondKey);
+	CHECK(dormant.next(1) == 1);
+
+	// Static interactions watch a third address; draining must wake every
+	// registration even when its deadline is UINT64_MAX.
+	Dormant forced;
+	Ticket sleeping{Work::Barrier};
+	CHECK(sleeping.park(forced, 7, UINT64_MAX - 1, keys+40, keys+48, keys+56));
+	CHECK(forced.next(0) == 0 && forced.next(7) == 8);
+	std::vector<size_t> drained;
+	forced.drain([&](size_t i) {
+		drained.push_back(i);
+		sleeping.wake();
+	});
+	CHECK(drained.size() == 1 && drained[0] == 7);
+	CHECK(forced.next(7) == 7 && sleeping.work == Work::Full && !sleeping.set);
+
+	Bubble bubble;
+	for (int t = 0; t < 240; ++t) {
+		bubble.verify(Work::Loop, Work::Loop);
+		CHECK(!bubble.enabled(Work::Loop));
+		bubble.finishTick();
+	}
+	CHECK(bubble.enabled(Work::Loop));
+	CHECK(!bubble.enabled(Work::Idle));
+	CHECK(!bubble.enabled(Work::Full));
+	bubble.verify(Work::Idle, Work::Full);
+	CHECK(bubble.failed && !bubble.enabled(Work::Loop));
+	bubble = {};
+	CHECK(!bubble.failed && !bubble.enabled(Work::Loop));
+}
+
 int main(int argc, char** argv) {
+	checkNpcSchedule();
 	Tempest::Device& dev = PortEngine::device();
 
 	// Pixmap -> Device texture -> readPixels round trip.

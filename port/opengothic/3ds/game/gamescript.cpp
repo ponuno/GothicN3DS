@@ -22,6 +22,7 @@
 #include "og_loadstats.h"
 #ifdef __3DS__
 #include "sys.h"
+extern "C" void ogVmProfTick();
 #endif
 
 using namespace Tempest;
@@ -29,6 +30,9 @@ using namespace Tempest;
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
 static uint64_t gOgInvokeMs = 0;
 static uint32_t gOgInvokeCount = 0;
+#endif
+#ifdef __3DS__
+extern "C" double gOgProfDmaMs = 0.0;
 #endif
 
 static const std::shared_ptr<zenkit::INpc> noNpcRef;
@@ -73,32 +77,40 @@ void fastPopIntStringNoop(zenkit::DaedalusVm& vm) {
 template <typename T>
 struct ScopeVar final {
   ScopeVar(zenkit::DaedalusSymbol& sym, const std::shared_ptr<T>& h) : sym(sym) {
-    const auto& cur = sym.get_instance();
+    const auto& cur = sym.getInstanceFast();
     if(cur.get()==h.get()) {
       if(cur==nullptr) {
         nullSame = true;
         return;
         }
-      prev = cur;
+      prev = cur.get();
       return;
       }
-    prev = cur;
-    sym.set_instance(h);
+    prev = cur.get();
+    if(h)
+      sym.setInstanceFast(std::shared_ptr<zenkit::DaedalusInstance>(std::shared_ptr<zenkit::DaedalusInstance>(), h.get()));
+    else
+      sym.setInstanceFast(std::shared_ptr<zenkit::DaedalusInstance>());
     }
 
   ScopeVar(const ScopeVar&)=delete;
   ~ScopeVar(){
     if(nullSame) {
-      if(sym.get_instance()!=nullptr)
-        sym.set_instance(nullptr);
+      if(sym.getInstanceFast()!=nullptr)
+        sym.setInstanceFast(std::shared_ptr<zenkit::DaedalusInstance>());
       return;
       }
-    sym.set_instance(prev);
+    // SELF/OTHER/VICTIM always point to NPC handles owned elsewhere; restore
+    // with an aliasing shared_ptr so no atomic refcount traffic is needed.
+    if(prev != nullptr)
+      sym.setInstanceFast(std::shared_ptr<zenkit::DaedalusInstance>(std::shared_ptr<zenkit::DaedalusInstance>(), prev));
+    else
+      sym.setInstanceFast(std::shared_ptr<zenkit::DaedalusInstance>());
     }
 
-  std::shared_ptr<zenkit::DaedalusInstance> prev;
-  zenkit::DaedalusSymbol&                   sym;
-  bool                                      nullSame = false;
+  zenkit::DaedalusInstance* prev = nullptr;
+  zenkit::DaedalusSymbol&   sym;
+  bool                      nullSame = false;
   };
 
 struct WayPointNameCache final {
@@ -540,7 +552,12 @@ void GameScript::initCommon() {
       return nullptr;
       }));
   vm.register_external("ai_waittillend", std::function<void(std::shared_ptr<zenkit::INpc>,std::shared_ptr<zenkit::INpc>)>(
-    [this](std::shared_ptr<zenkit::INpc>, std::shared_ptr<zenkit::INpc>) {}));
+    [this](std::shared_ptr<zenkit::INpc> selfRef, std::shared_ptr<zenkit::INpc> otherRef) {
+      auto self  = findNpc(selfRef);
+      auto other = findNpc(otherRef);
+      if(self!=nullptr && other!=nullptr && self!=other)
+        self->aiWaitTillEnd(*other);
+      }));
   vm.register_external("ai_dropitem", std::function<void(std::shared_ptr<zenkit::INpc>,int)>(
     [this](std::shared_ptr<zenkit::INpc> npcRef, int itemId) {
       auto npc = findNpc(npcRef);
@@ -1061,14 +1078,58 @@ void GameScript::fixNpcPosition(Npc& npc, float angle0, float distBias) {
 #endif
   auto& dyn  = *world().physic();
   auto  pos0 = npc.position();
+#ifdef __3DS__
+  static unsigned fixLogs = 0;
+  static unsigned fixEntryLogs = 0;
+  const bool logFix = fixLogs < 24;
+  DynamicWorld::CollisionTest ct {};
+  const bool hasCol0 = npc.collisionInfo(ct);
+  if(fixEntryLogs < 24) {
+    ++fixEntryLogs;
+    const auto ray0 = dyn.ray(pos0+Vec3(0,100,0), pos0+Vec3(0,-200,0));
+    PortEngine::ogDiag("fixNpcPosition enter id=%d pos=%.1f,%.1f,%.1f hasCol=%d land=%d npc=%d vob=%d ray=%d rayY=%.1f bias=%.0f",
+                       int(npc.handle().id), pos0.x, pos0.y, pos0.z, int(hasCol0), int(ct.landCol), int(ct.npcCol),
+                       int(ct.vob!=nullptr), int(ray0.hasCol), ray0.hasCol ? ray0.v.y : 0.f, distBias);
+  }
+#else
+  const bool hasCol0 = npc.hasCollision();
+#endif
 
-  if(!npc.hasCollision()) {
-    auto ray = dyn.ray(pos0+Vec3(0,100,0), pos0+Vec3(0,-200,0));
-    if(ray.hasCol && std::abs(pos0.y-ray.v.y) < 10.f) {
-      npc.updateTransform();
-      return;
+  bool snapTried = false;
+  bool snapCol = false;
+  {
+    // Waypoints in ZEN are placed above the floor (typically 50 cm), or a
+    // few centimetres below it. Try the floor directly under the waypoint
+    // before shifting the NPC sideways by distBias.
+    auto ray = dyn.ray(pos0+Vec3(0,100,0), pos0+Vec3(0,-1000,0));
+    if(ray.hasCol) {
+      if(!hasCol0 && std::abs(pos0.y-ray.v.y) < 10.f) {
+        npc.updateTransform();
+        return;
       }
+      auto p = pos0;
+      p.y = ray.v.y;
+      npc.setPosition(p);
+      snapTried = true;
+      snapCol = npc.hasCollision();
+      if(!snapCol) {
+        npc.updateTransform();
+        return;
+      }
+      npc.setPosition(pos0);
     }
+  }
+#ifdef __3DS__
+  {
+    static unsigned fallbackLogs = 0;
+    if((hasCol0 || snapTried) && fallbackLogs < 60) {
+      ++fallbackLogs;
+      PortEngine::ogDiag("fixNpcPosition fallback id=%d pos=%.1f,%.1f,%.1f hasCol=%d land=%d npc=%d vob=%d snapCol=%d bias=%.0f",
+                         int(npc.handle().id), pos0.x, pos0.y, pos0.z, int(hasCol0), int(ct.landCol), int(ct.npcCol),
+                         int(ct.vob!=nullptr), int(snapCol), distBias);
+    }
+  }
+#endif
 
   for(int r = 0; r<=800; r+=20) {
     for(int ang = 0; ang<360; ang+=30) {
@@ -1082,6 +1143,13 @@ void GameScript::fixNpcPosition(Npc& npc, float angle0, float distBias) {
       p.y = ray.v.y;
       npc.setPosition(p);
       if(!npc.hasCollision()) {
+#ifdef __3DS__
+        if(logFix) {
+          ++fixLogs;
+          PortEngine::ogDiag("fixNpcPosition id=%d pos=%.1f,%.1f,%.1f -> %.1f,%.1f,%.1f d=%d r=%d ang=%d bias=%.0f",
+                             int(npc.handle().id), pos0.x, pos0.y, pos0.z, p.x, p.y, p.z, int(d), r, ang, distBias);
+        }
+#endif
         npc.updateTransform();
         return;
         }
@@ -1260,6 +1328,7 @@ void GameScript::exec(const GameScript::DlgChoice &dlg, Npc& player, Npc& npc) {
     player.stopAnim("");
   auto& pl = player.handle();
 
+  PortEngine::ogDiag("runtime.dialog exec fn=%u info=%d", unsigned(dlg.scriptFn), int(info.information));
   if(info.information==int(dlg.scriptFn)) {
     setNpcInfoKnown(pl,info);
     } else {
@@ -1270,6 +1339,7 @@ void GameScript::exec(const GameScript::DlgChoice &dlg, Npc& player, Npc& npc) {
       }
     }
   vm.call_function(vm.find_symbol_by_index(dlg.scriptFn));
+  PortEngine::ogDiag("runtime.dialog leave fn=%u", unsigned(dlg.scriptFn));
   }
 
 void GameScript::printCannotUseError(Npc& npc, int32_t atr, int32_t nValue) {
@@ -1414,7 +1484,7 @@ int GameScript::invokeState(Npc* npc, Npc* oth, Npc* vic, ScriptFn fn) {
 
   zenkit::DaedalusSymbol* otherSym = vm.global_other();
   if(otherSym->type()==zenkit::DaedalusDataType::INSTANCE) {
-    const auto& inst = otherSym->get_instance();
+    const auto& inst = otherSym->getInstanceFast();
     if(inst!=nullptr && inst->instance_type()==&typeid(zenkit::INpc)) {
       auto oth2 = reinterpret_cast<zenkit::INpc*>(inst.get());
       if(oth!=nullptr && oth2!=&oth->handle()) {
@@ -1604,8 +1674,13 @@ std::string_view GameScript::spellCastAnim(Npc&, Item &it) {
 bool GameScript::aiOutput(Npc &npc, std::string_view outputname, bool overlay) {
   if(outputname.empty())
     return true;
-
+#ifdef __3DS__
+  const uint64_t at0 = uint64_t(svcGetSystemTick());
+#endif
   const auto pos     = npc.mapHeadBone();
+#ifdef __3DS__
+  const uint64_t at1 = uint64_t(svcGetSystemTick());
+#endif
   const auto audible = world().isInSfxRange(pos) && (npc.processPolicy() < NpcProcessPolicy::AiFar);
 
   if(!audible) {
@@ -1618,14 +1693,32 @@ bool GameScript::aiOutput(Npc &npc, std::string_view outputname, bool overlay) {
     }
 
   auto sound = speech.messageSound(outputname);
+#ifdef __3DS__
+  const uint64_t at2 = uint64_t(svcGetSystemTick());
+#endif
   if(!sound)
     return false;
   auto duration = speech.messageTime(outputname);
+#ifdef __3DS__
+  const uint64_t at3 = uint64_t(svcGetSystemTick());
+#endif
   if(overlay)
     svmBarrier = tickCount()+duration;
   npc.setAiOutputBarrier(duration, overlay);
   npc.startFaceAnim("VISEME", 1, duration);
+#ifdef __3DS__
+  const uint64_t at4 = uint64_t(svcGetSystemTick());
+#endif
   world().addDlgSound(*sound, pos, WorldSound::talkRange);
+#ifdef __3DS__
+  const uint64_t at5 = uint64_t(svcGetSystemTick());
+  if(at5-at0>=2*268000)
+    PortEngine::ogDiag("runtime.aout id=%d ms=%.2f head=%.2f sound=%.2f time=%.2f face=%.2f dlg=%.2f dur=%u %.*s",
+                       int(npc.handle().id),double(at5-at0)/268000.0,double(at1-at0)/268000.0,
+                       double(at2-at1)/268000.0,double(at3-at2)/268000.0,double(at4-at3)/268000.0,
+                       double(at5-at4)/268000.0,unsigned(duration),
+                       int(std::min<size_t>(outputname.size(),40)),outputname.data());
+#endif
   return true;
   }
 
@@ -1811,9 +1904,32 @@ void GameScript::tick(uint64_t dt) {
   if (gOgExtCount != 0 || gOgExtMs > 0.0)
     ogExtProfDumpReset();
 #endif
+#ifdef __3DS__
+  const double st0 = g3::sys::timeMs();
+#endif
   speech.tick(tickCount());
+#ifdef __3DS__
+  const double st1 = g3::sys::timeMs();
+#endif
   if(dma!=nullptr)
     dma->tick(dt);
+#ifdef __3DS__
+  const double st2 = g3::sys::timeMs();
+  gOgProfDmaMs = st2 - st1;
+  ogVmProfTick();
+  static double stSpeech = 0, stDma = 0, stTotal = 0;
+  static uint32_t stN = 0;
+  stSpeech += st1-st0;
+  stDma    += st2-st1;
+  stTotal  += st2-st0;
+  if(++stN >= 60) {
+    const double s = 1.0/double(stN);
+    PortEngine::ogDiag("runtime.scripttick n=%u speech=%.2f dma=%.2f total=%.2f",
+                       unsigned(stN), stSpeech*s, stDma*s, stTotal*s);
+    stSpeech = stDma = stTotal = 0;
+    stN = 0;
+    }
+#endif
   }
 
 void GameScript::setUiSize(int w, int h) {
@@ -2394,6 +2510,10 @@ int GameScript::npc_getdisttowp(std::shared_ptr<zenkit::INpc> npcRef, std::strin
 
   if(npc!=nullptr && wp!=nullptr){
     float ret = std::sqrt(npc->qDistTo(wp));
+#ifdef __3DS__
+    if(!wpHit && (wpname=="START_KM" || wpname.starts_with("Q101_BLOCKPATH_")))
+      PortEngine::ogDiag("waynet: Npc_GetDistToWP %s distance=%.1f",wp->name.c_str(),ret);
+#endif
     if(ret<float(std::numeric_limits<int32_t>::max()))
       return int32_t(ret); else
       return std::numeric_limits<int32_t>::max();
@@ -3388,14 +3508,19 @@ void GameScript::ai_gotowp(std::shared_ptr<zenkit::INpc> npcRef, std::string_vie
   if(npc==nullptr)
     return;
 
-  auto to = world().findWayPoint(npc->position(), waypoint);
-  if(to!=nullptr) {
-    npc->aiPush(AiQueue::aiGoToPoint(*to));
-    return;
+  // WayNet waypoints are resolved by name through a spatial scan. Free
+  // points (e.g. SHIP_FINAL_*) are not in WayNet at all; avoid scanning the
+  // whole grid for a name that cannot match any WayNet node.
+  if(world().findWayPoint(waypoint)!=nullptr) {
+    auto to = world().findWayPoint(npc->position(), waypoint);
+    if(to!=nullptr) {
+      npc->aiPush(AiQueue::aiGoToPoint(*to));
+      return;
+      }
     }
 
   // in vanilla 'ai_gotowp' sometimes is used incorrectly, so we need to check all other points
-  to = world().findPoint(waypoint, false);
+  auto to = world().findPoint(waypoint, false);
   if(to!=nullptr)
     npc->aiPush(AiQueue::aiGoToPoint(*to));
   }

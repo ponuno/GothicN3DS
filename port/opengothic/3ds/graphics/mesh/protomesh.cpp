@@ -8,6 +8,18 @@
 
 using namespace Tempest;
 
+namespace {
+void reportMissingTexture(std::string_view name) {
+  // Shared materials occur on many submeshes. Avoid synchronous console
+  // output per occurrence, including when rebuilding the world on load.
+  static bool reported = false;
+  if(reported || name.empty())
+    return;
+  reported = true;
+  Log::d("Missing mesh textures (first: ",name,"); skipping affected submeshes");
+  }
+}
+
 ProtoMesh::Attach::~Attach() {
   }
 
@@ -21,8 +33,7 @@ ProtoMesh::ProtoMesh(PackedMesh&& pm, std::string_view fname)
   size_t count = 0;
   for(size_t r=0;r<att.sub.size();++r) {
     if(att.sub[r].material.tex==nullptr) {
-      if(!att.sub[r].texName.empty())
-        Tempest::Log::e("no texture: ",att.sub[r].texName);
+      reportMissingTexture(att.sub[r].texName);
       continue;
       }
     submeshId[count].id    = 0;
@@ -130,8 +141,7 @@ ProtoMesh::ProtoMesh(const zenkit::Model& library, std::unique_ptr<Skeleton>&& s
       auto& att = attach[i.attachId];
       for(size_t r=0;r<att.sub.size();++r){
         if(att.sub[r].material.tex==nullptr) {
-          if(!att.sub[r].texName.empty())
-            Tempest::Log::e("no texture: ",att.sub[r].texName);
+          reportMissingTexture(att.sub[r].texName);
           continue;
           }
         submeshId[subCount].id    = i.attachId;
@@ -245,8 +255,7 @@ ProtoMesh::ProtoMesh(const zenkit::ModelMesh& library, std::unique_ptr<Skeleton>
       auto& att = attach[i.attachId];
       for(size_t r=0;r<att.sub.size();++r){
         if(att.sub[r].material.tex==nullptr) {
-          if(!att.sub[r].texName.empty())
-            Tempest::Log::e("no texture: ",att.sub[r].texName);
+          reportMissingTexture(att.sub[r].texName);
           continue;
           }
         submeshId[subCount].id    = i.attachId;
@@ -289,8 +298,7 @@ ProtoMesh::ProtoMesh(const Material& mat, std::vector<Resources::Vertex> vbo, st
   size_t count = 0;
   for(size_t r=0;r<att.sub.size();++r) {
     if(att.sub[r].material.tex==nullptr) {
-      if(!att.sub[r].texName.empty())
-        Tempest::Log::e("no texture: ",att.sub[r].texName);
+      reportMissingTexture(att.sub[r].texName);
       continue;
       }
     submeshId[count].id    = 0;

@@ -59,6 +59,10 @@ Vob::Vob(Vob* parent, World& owner, const zenkit::VirtualObject& vob, Flags flag
   }
 
 Vob::~Vob() {
+#ifdef __3DS__
+  if(vobType==zenkit::VirtualObjectType::zCMover)
+    std::erase_if(world.movers,[this](const auto& m){ return m.object==this; });
+#endif
   }
 
 Vec3 Vob::position() const {
@@ -189,8 +193,22 @@ std::unique_ptr<Vob> Vob::load(Vob* parent, World& world, const zenkit::VirtualO
     case zenkit::VirtualObjectType::oCMobWheel:
       return std::unique_ptr<Vob>(new Interactive(parent,world,reinterpret_cast<const zenkit::VMovableObject&>(vob),flags));
 
-    case zenkit::VirtualObjectType::zCMover:
-      return std::unique_ptr<Vob>(new MoveTrigger(parent,world,reinterpret_cast<const zenkit::VMover&>(vob),flags));
+    case zenkit::VirtualObjectType::zCMover: {
+      const auto& mover = static_cast<const zenkit::VMover&>(vob);
+      auto obj = std::make_unique<MoveTrigger>(parent,world,mover,flags);
+#ifdef __3DS__
+      // collectTrigger excludes moving meshes from the static world chunks.
+      if(PortEngine::legacyWorldEnabled() && mover.keyframes.size()>=2 && vob.show_visual &&
+         vob.visual && !vob.visual->name.empty()) {
+        const auto& p = vob.position;
+        const auto& b = vob.bbox;
+        const auto extent = [](float x,float lo,float hi){ return std::max(std::abs(x-lo),std::abs(x-hi)); };
+        const Vec3 r(extent(p.x,b.min.x,b.max.x),extent(p.y,b.min.y,b.max.y),extent(p.z,b.min.z,b.max.z));
+        world.movers.push_back({obj.get(),vob.visual->name,r.length()});
+        }
+#endif
+      return obj;
+      }
     case zenkit::VirtualObjectType::zCCodeMaster:
       return std::unique_ptr<Vob>(new CodeMaster(parent,world,reinterpret_cast<const zenkit::VCodeMaster&>(vob),flags));
     case zenkit::VirtualObjectType::zCTriggerList:

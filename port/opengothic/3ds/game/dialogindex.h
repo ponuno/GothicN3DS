@@ -20,6 +20,7 @@ class DialogIndex final {
       if(!scan(*ar)) {
         input->seek(start,zenkit::Whence::BEG);
         entries.clear();
+        svm.clear();
         return false;
         }
       stream = std::move(input);
@@ -29,20 +30,46 @@ class DialogIndex final {
 
     bool active() const { return archive!=nullptr; }
 
+    bool textLength(std::string_view name, size_t& length) const {
+      if(!name.starts_with("SVM_"))
+        return false;
+      const auto key = hash(name);
+      auto it = std::lower_bound(entries.begin(),entries.end(),key,[](const Entry& e,uint32_t k) {
+        return e.key<k;
+        });
+      for(; it!=entries.end() && it->key==key; ++it) {
+        if(!packed(*it))
+          return false;
+        const auto p = svm.data() + (it->offset & ~tag);
+        if(name.substr(4)==std::string_view(p+2,uint8_t(p[0]))) {
+          length = uint8_t(p[1]);
+          return true;
+          }
+        }
+      return false;
+      }
+
     std::string_view find(std::string_view name) const {
       const auto key = hash(name);
       auto it = std::lower_bound(entries.begin(),entries.end(),key,[](const Entry& e,uint32_t k) {
         return e.key<k;
         });
       for(; it!=entries.end() && it->key==key; ++it) {
-        auto cached = messages.find(it->offset);
+        auto cached = messages.find(it->text);
         if(cached==messages.end()) {
-          stream->seek(it->offset,zenkit::Whence::BEG);
-          auto id = archive->read_string();
+          std::string id;
+          if(packed(*it)) {
+            const auto p = svm.data() + (it->offset & ~tag);
+            id = "SVM_";
+            id.append(p+2,uint8_t(p[0]));
+            } else {
+            stream->seek(it->offset,zenkit::Whence::BEG);
+            id = archive->read_string();
+            }
           if(id!=name)
             continue;
           stream->seek(it->text,zenkit::Whence::BEG);
-          cached = messages.emplace(it->offset,Message{std::move(id),archive->read_string()}).first;
+          cached = messages.emplace(it->text,Message{std::move(id),archive->read_string()}).first;
           }
         if(cached->second.id==name)
           return cached->second.text;
@@ -57,6 +84,8 @@ class DialogIndex final {
     struct Message {
       std::string id,text;
       };
+    static constexpr uint32_t tag = 1u<<31;
+    static bool packed(const Entry& e) { return e.offset>e.text && (e.offset&tag)!=0; }
 
     static uint32_t hash(std::string_view name) {
       return uint32_t(std::hash<std::string_view>{}(name));
@@ -74,7 +103,7 @@ class DialogIndex final {
         if(!ar.read_object_begin(obj) || obj.class_name!="zCCSBlock")
           return false;
         const auto offset = uint32_t(ar.get_stream()->tell());
-        const auto key = hash(ar.read_string());
+        const auto id = ar.read_string();
         if(ar.read_int()!=1)
           return false;
         ar.read_float();
@@ -83,14 +112,24 @@ class DialogIndex final {
           return false;
           }
         ar.read_enum();
-        entries.push_back({key,offset,uint32_t(ar.get_stream()->tell())});
-        ar.read_string();
+        const auto pos  = uint32_t(ar.get_stream()->tell());
+        const auto text = ar.read_string();
+        entries.push_back({hash(id),offset,pos});
+        // Keep exact IDs for collision checks. Distant speech needs only the
+        // decoded byte length, while subtitles still use the archive offset.
+        if(id.starts_with("SVM_") && id.size() - 4 <= 255 && text.size() <= 255 &&
+           pos < tag && svm.size() + id.size() - 2 <= 512 * 1024) {
+          entries.back().offset = tag | uint32_t(svm.size());
+          svm.push_back(char(id.size() - 4));
+          svm.push_back(char(text.size()));
+          svm.insert(svm.end(), id.begin() + 4, id.end());
+          }
         ar.read_string();
         if(!ar.read_object_end() || !ar.read_object_end() || !ar.read_object_end())
           return false;
         }
       std::sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b) {
-        return a.key<b.key || (a.key==b.key && a.offset<b.offset);
+        return a.key<b.key || (a.key==b.key && a.text<b.text);
         });
       return ar.read_object_end();
       }
@@ -98,5 +137,6 @@ class DialogIndex final {
     std::unique_ptr<zenkit::Read>        stream;
     std::unique_ptr<zenkit::ReadArchive> archive;
     std::vector<Entry>                   entries;
+    std::vector<char>                    svm;
     mutable std::unordered_map<uint32_t,Message> messages;
   };

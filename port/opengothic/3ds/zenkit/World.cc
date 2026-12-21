@@ -10,8 +10,40 @@
 #include "og_diag.h"
 #include "og_collision.h"
 #include "og_legacy.h"
+#include <algorithm>
+#include <string_view>
+#include <vector>
 
 namespace zenkit {
+#ifdef __3DS__
+	// ASCII has no section lengths. WayNet is near EOF, so look backwards
+	// for the top-level boundary instead of parsing every VOb twice.
+	static bool seekAfterVobTree(ReadArchive& archive) {
+		if (archive.get_header().format != ArchiveFormat::ASCII || archive.is_save_game()) return false;
+		auto* stream = archive.get_stream();
+		const auto start = stream->tell();
+		stream->seek(0, Whence::END);
+		auto end = stream->tell();
+		constexpr std::string_view boundary = "\n\t[]\n\t[WayNet % 0 0]\n\t\t[% zCWayNet ";
+		std::vector<char> block(65536);
+		while (end > start && end - start >= boundary.size()) {
+			const auto n = std::min(block.size(), end - start);
+			const auto begin = end - n;
+			stream->seek(static_cast<ssize_t>(begin), Whence::BEG);
+			if (stream->read(block.data(), n) != n) break;
+			const auto match = std::string_view(block.data(), n).find(boundary);
+			if (match != std::string_view::npos) {
+				const auto next = begin + match + boundary.find("[WayNet");
+				stream->seek(static_cast<ssize_t>(next), Whence::BEG);
+				if (stream->tell() == next) return true;
+				break;
+			}
+			end = begin + boundary.size() - 1;
+		}
+		stream->seek(static_cast<ssize_t>(start), Whence::BEG);
+		return false;
+	}
+#endif
 	[[maybe_unused]] static constexpr uint32_t BSP_VERSION_G1 = 0x2090000;
 	static constexpr uint32_t BSP_VERSION_G2 = 0x4090000;
 
@@ -129,7 +161,7 @@ namespace zenkit {
 				if (PortEngine::legacyVobStreaming()) {
 					auto* rawStream = r.get_stream();
 					PortEngine::setLegacyVobTreeOffset(uint32_t(rawStream->tell()));
-					r.skip_object(true);
+					if (!seekAfterVobTree(r)) r.skip_object(true);
 					consumedObject = true;
 				} else
 #endif

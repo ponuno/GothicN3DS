@@ -40,6 +40,8 @@ class AiQueue {
     void     pushFront(AiAction&& a);
     AiAction pop();
     int      aiOutputOrderId() const;
+    bool     hasFence(int id) const;
+    static int nextFence();
 
     void     onWldItemRemoved(const Item& itm);
 

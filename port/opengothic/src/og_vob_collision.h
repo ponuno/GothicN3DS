@@ -59,6 +59,7 @@ public:
 	std::size_t dynamicCount() const { return dynRecords.size(); }
 	bool setDynamicTransform(uint32_t vobId, const float m[3][4]);
 	bool setDynamicActive(uint32_t vobId, bool active);
+	uint32_t dynamicVersion() const { return dynVersion_; }
 	void releaseKinds() const;
 
 	bool rayDown(const float from[3], const float to[3], bool water, CollisionHit& out) const;
@@ -129,6 +130,13 @@ public:
 	static constexpr uint32_t kDynInactive  = 1u;
 
 private:
+	struct KindSubGrid {
+		float minX = 0.f, minZ = 0.f, cell = 0.f;
+		int w = 0, h = 0;
+		uint32_t* start = nullptr;
+		uint16_t* items = nullptr;
+		size_t bytes = 0;
+	};
 	struct LoadedKind {
 		uint8_t* data = nullptr;
 		KindBlobHeader hdr {};
@@ -137,15 +145,32 @@ private:
 		const uint8_t* groups = nullptr;
 		const uint32_t* cellStart = nullptr;
 		const uint16_t* cellItems = nullptr;
+		mutable KindSubGrid* sub = nullptr;
+		mutable uint32_t subQueries = 0;
+		mutable uint32_t subLastUse = 0;
 		uint64_t lastUse = 0;
 	};
 
+	struct InvCacheEntry {
+		uint32_t idx = 0xFFFFFFFFu;
+		float inv[3][3] = {};
+		float invT[3] = {};
+		float invScale = 0.f;
+	};
+	mutable InvCacheEntry invCache[1024];
+
+	bool instanceInverse(uint32_t ii, const Instance& inst, bool isDyn, float inv[3][3], float invT[3], float* invScale = nullptr) const;
 	bool readAt(uint32_t offset, void* dst, std::size_t size) const;
 	const LoadedKind* loadKind(uint32_t index) const;
+	KindSubGrid* ensureKindSubGrid(const LoadedKind& kind) const;
+	void freeKindSubGrid(const LoadedKind& kind) const;
 	void evictToFit(std::size_t need, uint32_t keep) const;
 	bool transformInverse(const Instance& inst, float inv[3][3], float invT[3]) const;
 	void gatherBox(float minX, float minZ, float maxX, float maxZ, std::vector<uint32_t>& out) const;
+	void gatherRay(float fromX, float fromZ, float toX, float toZ, std::vector<uint32_t>& out) const;
 	void gatherDynBox(float minX, float minZ, float maxX, float maxZ, std::vector<uint32_t>& out) const;
+	struct DynRange { uint16_t x0 = 0, x1 = 0, z0 = 0, z1 = 0; };
+	void calcDynRange(uint32_t index) const;
 	void rebuildDynGrid() const;
 	bool rayKind(const LoadedKind& kind, const float lf[3], const float lt[3],
 	             int cx0, int cx1, int cz0, int cz1, float& bestT, float bestN[3], uint8_t& bestGroup) const;
@@ -160,6 +185,11 @@ private:
 	std::vector<uint32_t> gridItems;
 	std::vector<DynRecord> dynRecords;
 	std::vector<uint64_t> dynLookup;
+	mutable std::vector<DynRange> dynRanges;
+	mutable std::vector<uint32_t> dynMoved;
+	mutable std::vector<uint8_t>  dynMovedFlag;
+	mutable std::vector<uint32_t> dynCounts;
+	mutable std::vector<uint32_t> dynFill;
 	mutable std::vector<uint32_t> dynGridStart;
 	mutable std::vector<uint32_t> dynGridItems;
 	mutable std::vector<uint32_t> dynVisitStamp;
@@ -170,6 +200,7 @@ private:
 	mutable std::vector<uint32_t> scratch;
 	mutable uint32_t visitGen = 0;
 	mutable uint64_t useCounter = 0;
+	uint32_t dynVersion_ = 0;
 	std::size_t kindBudget = 2u << 20;
 	mutable std::size_t loadedBytes = 0;
 	mutable std::size_t hits = 0;

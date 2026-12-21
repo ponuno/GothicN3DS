@@ -133,6 +133,7 @@ public:
 	bool saveSettings();
 	bool quickSave();
 	bool quickLoad();
+	void trimMemory();
 	bool menuOpen() const;
 	void openMenu();
 	void closeMenu();

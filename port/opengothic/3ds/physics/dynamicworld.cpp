@@ -20,10 +20,56 @@
 #include "utils/dbgpainter.h"
 
 #ifdef __3DS__
+// ARMv6 VFP has no round-to-integral instruction; libm floorf/ceilf calls
+// are expensive in the collision inner loops. Coordinates are well inside
+// the int32 range here.
+static inline int g3dsFloorI(float x) {
+	int i = int(x);
+	return i - (x < float(i) ? 1 : 0);
+	}
+static inline int g3dsCeilI(float x) {
+	int i = int(x);
+	return i + (x > float(i) ? 1 : 0);
+	}
+#define G3DS_FLOOR_CEIL_HELPERS 1
+#endif
+
+#ifdef __3DS__
 #include <3ds.h>
 #include "og_diag.h"
 #include "og_collision.h"
 #include "og_vob_collision.h"
+#include "sys.h"
+
+extern "C" {
+extern uint64_t gOgNpcStageCycles[32];
+extern uint32_t gOgNpcStageCalls[32];
+extern uint64_t gOgNpcCounters[32];
+extern uint32_t gOgNpcProfOn;
+extern uint32_t gOgNpcProfThis;
+double   gOgDynRayMs = 0.0;
+double   gOgDynRayCacheMs = 0.0;
+double   gOgDynRayVobMs = 0.0;
+uint32_t gOgDynRayCalls = 0;
+double   gOgDynCamRayMs = 0.0;
+uint32_t gOgDynCamRayCalls = 0;
+double   gOgColCacheCapMs = 0.0;
+double   gOgColVobCapMs = 0.0;
+double   gOgColRayDownCacheMs = 0.0;
+double   gOgColRayDownVobMs = 0.0;
+double   gOgColRayDownObjMs = 0.0;
+}
+struct OgStage final {
+  int id;
+  uint64_t t0;
+  explicit OgStage(int i):id(i),t0((gOgNpcProfOn && gOgNpcProfThis)?uint64_t(svcGetSystemTick()):0) {}
+  ~OgStage() {
+    if(t0!=0) {
+      gOgNpcStageCycles[id] += uint64_t(svcGetSystemTick()) - t0;
+      ++gOgNpcStageCalls[id];
+      }
+    }
+  };
 #endif
 
 const float DynamicWorld::worldHeight = 20000; //TODO: remove
@@ -219,8 +265,8 @@ struct WaterGrid3ds final {
   std::vector<uint32_t> cellStart, entries;
   bool built=false;
 
-  int cellCoordX(float x) const { return int(std::floor((x-minX)*invCell)); }
-  int cellCoordZ(float z) const { return int(std::floor((z-minZ)*invCell)); }
+  int cellCoordX(float x) const { return g3dsFloorI((x-minX)*invCell); }
+  int cellCoordZ(float z) const { return g3dsFloorI((z-minZ)*invCell); }
   inline void vert(uint32_t i, float out[3]) const {
     const btVector3& v=(*srcVerts)[i];
     out[0]=v.x()*100.f; out[1]=v.y()*100.f; out[2]=v.z()*100.f;
@@ -356,8 +402,8 @@ struct StaticObjGrid final {
       if(o.co==co) { if(calcAabb(co,o)) movDirty=true; return; }
     }
 
-  int cellCoordX(float x) const { return int(std::floor((x-minX)*invCell)); }
-  int cellCoordZ(float z) const { return int(std::floor((z-minZ)*invCell)); }
+  int cellCoordX(float x) const { return g3dsFloorI((x-minX)*invCell); }
+  int cellCoordZ(float z) const { return g3dsFloorI((z-minZ)*invCell); }
 
   bool movDirty=false;
   void clear() {
@@ -582,6 +628,21 @@ struct StaticObjGrid final {
 };
 
 struct DynamicWorld::LandGrid3ds final {
+  struct RayCache final {
+    uint32_t key[6] = {};
+    uint32_t ver    = 0;
+    DynamicWorld::RayLandResult out;
+    bool valid = false;
+    bool has   = false;
+    };
+  mutable RayCache rayCache[32] = {};
+  struct BlockedCache final {
+    uint32_t key[6] = {};
+    uint32_t ver    = 0;
+    bool valid = false;
+    bool has   = false;
+    };
+  mutable BlockedCache blockedCache[32] = {};
   float minX=0.f, minZ=0.f, maxX=0.f, maxZ=0.f, invCell=1.f/128.f;
   int   nx=0, nz=0;
   const std::vector<btVector3>* srcVerts=nullptr;
@@ -706,8 +767,8 @@ struct DynamicWorld::LandGrid3ds final {
     PortEngine::ogDiag("world landgrid tris=%u cells=%dx%d entries=%u",unsigned(nt),nx,nz,unsigned(entries.size()));
     }
 
-  int cellCoordX(float x) const { return int(std::floor((x-minX)*invCell)); }
-  int cellCoordZ(float z) const { return int(std::floor((z-minZ)*invCell)); }
+  int cellCoordX(float x) const { return g3dsFloorI((x-minX)*invCell); }
+  int cellCoordZ(float z) const { return g3dsFloorI((z-minZ)*invCell); }
 
   void build(const PackedMesh& pkg, const std::vector<btVector3>& vbo, const PhysicVbo* landMesh, const PhysicVbo* waterM) {
     srcVerts=&vbo;
@@ -745,7 +806,7 @@ struct DynamicWorld::LandGrid3ds final {
     out.n={hit.n[0],hit.n[1],hit.n[2]};
     out.mat=hit.mat;
     out.hasCol=true;
-    out.movable=false;
+    out.movable=hit.movable;
     out.hitFraction=hit.hitFraction;
     out.sector=hit.sector;
     out.vob=nullptr;
@@ -753,6 +814,10 @@ struct DynamicWorld::LandGrid3ds final {
     }
 
   bool capsule(float cx,float cy,float cz,float R,float halfH,float out[3], Interactive** outVob=nullptr) {
+#ifdef __3DS__
+    OgStage ogLandCap(23);
+    ++gOgNpcCounters[18];
+#endif
     ensureObj();
     ensureLand();
     bool landHit=false;
@@ -760,9 +825,15 @@ struct DynamicWorld::LandGrid3ds final {
     if(cache!=nullptr) {
 #ifdef __3DS__
       OgProf _p(38);
+      OgStage ogCacheCap(24);
+      ++gOgNpcCounters[22];
+      const double t0 = g3::sys::timeMs();
 #endif
       if(cache->capsule(cx,cy,cz,R,halfH,landN))
         landHit=true;
+#ifdef __3DS__
+      gOgColCacheCapMs += g3::sys::timeMs() - t0;
+#endif
       } else
     if(nx>0 && nz>0 && !entries.empty()) {
     float lo=cy-halfH, hi=cy+halfH;
@@ -814,14 +885,25 @@ struct DynamicWorld::LandGrid3ds final {
     Interactive* objVob=nullptr;
 #ifdef __3DS__
     bool objHit=false;
-    { OgProf _p(39); objHit=objGrid.capsule(cx,cy,cz,R,halfH,objN,&objVob); }
+    { OgProf _p(39); OgStage ogObjCap(25); ++gOgNpcCounters[23]; objHit=objGrid.capsule(cx,cy,cz,R,halfH,objN,&objVob); }
 #else
     bool objHit=objGrid.capsule(cx,cy,cz,R,halfH,objN,&objVob);
 #endif
     bool vobHit=false;
     float vobN[3]={0,0,0};
+#ifdef __3DS__
+    {
+      OgStage ogVobCap(26); ++gOgNpcCounters[24];
+      if(vobCache!=nullptr) {
+        const double t0 = g3::sys::timeMs();
+        vobHit=vobCache->capsule(cx,cy,cz,R,halfH,vobN);
+        gOgColVobCapMs += g3::sys::timeMs() - t0;
+      }
+    }
+#else
     if(vobCache!=nullptr)
       vobHit=vobCache->capsule(cx,cy,cz,R,halfH,vobN);
+#endif
     bool any=false;
     float sumN[3]={0,0,0};
     if(landHit) { for(int k=0;k<3;++k) sumN[k]+=landN[k]; any=true; }
@@ -864,6 +946,10 @@ struct DynamicWorld::LandGrid3ds final {
     }
 
   bool waterSurface(const Tempest::Vec3& from, float stepHeight, float& outY) {
+#ifdef __3DS__
+    OgStage ogWaterSurf(29);
+    ++gOgNpcCounters[20];
+#endif
     ensureLand();
     if(cache!=nullptr) {
       if(!cache->hasWater()) return false;
@@ -883,30 +969,117 @@ struct DynamicWorld::LandGrid3ds final {
 
   bool raySegment(const Tempest::Vec3& from, const Tempest::Vec3& to, DynamicWorld::RayLandResult& out) const {
     if(cache==nullptr && vobCache==nullptr) return false;
+#ifdef __3DS__
+    auto bits = [](float v) {
+      uint32_t u = 0;
+      std::memcpy(&u,&v,sizeof(u));
+      return u;
+      };
+    const uint32_t key[6] = {bits(from.x),bits(from.y),bits(from.z),
+                             bits(to.x),bits(to.y),bits(to.z)};
+    uint32_t h = key[0] ^ (key[1]*0x9e3779b1u) ^ (key[2]*0x85ebca77u) ^
+                 (key[3]*0xc2b2ae3du) ^ (key[4]*0x27d4eb2fu) ^ (key[5]*0x165667b1u);
+    const uint32_t ver = vobCache!=nullptr ? vobCache->dynamicVersion() : 0u;
+    auto& slot = rayCache[h & 31u];
+    if(slot.valid && slot.ver==ver && std::memcmp(slot.key,key,sizeof(key))==0) {
+      if(slot.has)
+        out = slot.out;
+      return slot.has;
+      }
+    const double rt0 = g3::sys::timeMs();
+    ++gOgDynRayCalls;
+#endif
     const float f[3]={from.x,from.y,from.z};
     const float t[3]={to.x,to.y,to.z};
     bool have=false;
     PortEngine::CollisionHit hit;
-    if(cache!=nullptr && cache->ray(f,t,false,hit)) {
-      hitToResult(hit,out);
-      have=true;
+    if(cache!=nullptr) {
+#ifdef __3DS__
+      const double rc0 = g3::sys::timeMs();
+#endif
+      if(cache->ray(f,t,false,hit)) {
+        hitToResult(hit,out);
+        have=true;
+        }
+#ifdef __3DS__
+      gOgDynRayCacheMs += g3::sys::timeMs() - rc0;
+#endif
       }
     if(vobCache!=nullptr) {
       PortEngine::CollisionHit vh;
+#ifdef __3DS__
+      const double rv0 = g3::sys::timeMs();
+#endif
       if(vobCache->ray(f,t,false,vh) && (!have || vh.hitFraction<out.hitFraction)) {
         hitToResult(vh,out);
         have=true;
         }
+#ifdef __3DS__
+      gOgDynRayVobMs += g3::sys::timeMs() - rv0;
+#endif
       }
+#ifdef __3DS__
+    gOgDynRayMs += g3::sys::timeMs() - rt0;
+    std::memcpy(slot.key,key,sizeof(key));
+    slot.ver   = ver;
+    slot.has   = have;
+    slot.valid = true;
+    if(have)
+      slot.out = out;
+#endif
+    return have;
+    }
+
+  bool rayBlocked(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
+    if(cache==nullptr && vobCache==nullptr) return false;
+#ifdef __3DS__
+    auto bits = [](float v) {
+      uint32_t u = 0;
+      std::memcpy(&u,&v,sizeof(u));
+      return u;
+      };
+    const uint32_t key[6] = {bits(from.x),bits(from.y),bits(from.z),
+                             bits(to.x),bits(to.y),bits(to.z)};
+    uint32_t h = key[0] ^ (key[1]*0x9e3779b1u) ^ (key[2]*0x85ebca77u) ^
+                 (key[3]*0xc2b2ae3du) ^ (key[4]*0x27d4eb2fu) ^ (key[5]*0x165667b1u);
+    const uint32_t ver = vobCache!=nullptr ? vobCache->dynamicVersion() : 0u;
+    auto& slot = blockedCache[h & 31u];
+    if(slot.valid && slot.ver==ver && std::memcmp(slot.key,key,sizeof(key))==0)
+      return slot.has;
+#endif
+    const float f[3]={from.x,from.y,from.z};
+    const float t[3]={to.x,to.y,to.z};
+    bool have=false;
+    PortEngine::CollisionHit hit;
+    if(cache!=nullptr && cache->ray(f,t,false,hit))
+      have=true;
+    else if(vobCache!=nullptr && vobCache->ray(f,t,false,hit))
+      have=true;
+#ifdef __3DS__
+    std::memcpy(slot.key,key,sizeof(key));
+    slot.ver   = ver;
+    slot.has   = have;
+    slot.valid = true;
+#endif
     return have;
     }
 
   bool rayDown(const Tempest::Vec3& from, const Tempest::Vec3& to, const std::vector<std::string>& sectors, DynamicWorld::RayLandResult& out,
                bool /*terrainFirst*/ = false) {
+#ifdef __3DS__
+    OgStage ogRayDown(28);
+    ++gOgNpcCounters[25];
+#endif
     ensureObj();
     ensureLand();
     DynamicWorld::RayLandResult landRes;
+#ifdef __3DS__
+    const double td0 = g3::sys::timeMs();
+#endif
     bool landHit = rayDownLand(from,to,sectors,landRes);
+#ifdef __3DS__
+    gOgColRayDownCacheMs += g3::sys::timeMs() - td0;
+#endif
     // Query every layer even when the terrain is close below the feet: a low
     // static object (table, dock edge) or mover can still be the nearest hit.
     DynamicWorld::RayLandResult vobRes;
@@ -915,10 +1088,22 @@ struct DynamicWorld::LandGrid3ds final {
       const float f[3]={from.x,from.y,from.z};
       const float t[3]={to.x,to.y,to.z};
       PortEngine::CollisionHit hit;
+#ifdef __3DS__
+      const double tv0 = g3::sys::timeMs();
+#endif
       if(vobCache->rayDown(f,t,false,hit)) { hitToResult(hit,vobRes); vobHit=true; }
+#ifdef __3DS__
+      gOgColRayDownVobMs += g3::sys::timeMs() - tv0;
+#endif
       }
     DynamicWorld::RayLandResult objRes;
+#ifdef __3DS__
+    const double to0 = g3::sys::timeMs();
+#endif
     bool objHit = objGrid.rayDown(from,to,objRes);
+#ifdef __3DS__
+    gOgColRayDownObjMs += g3::sys::timeMs() - to0;
+#endif
     bool have=false;
     DynamicWorld::RayLandResult best;
     if(landHit) { best=landRes; have=true; }
@@ -1196,7 +1381,7 @@ struct DynamicWorld::NpcBodyList final {
     }
 
   static int32_t gridCoord(float v) {
-    return int32_t(std::floor(v / float(GRID_CELL)));
+    return int32_t(g3dsFloorI(v / float(GRID_CELL)));
     }
 
   static uint32_t gridBucket(int32_t cx, int32_t cz) {
@@ -1266,6 +1451,7 @@ struct DynamicWorld::NpcBodyList final {
     body.push_back(r);
     b->bodyOrder = uint32_t(body.size()-1);
     gridInsert(*b);
+    gridDirty = true;
     }
 
   bool del(void* b) {
@@ -1282,6 +1468,7 @@ struct DynamicWorld::NpcBodyList final {
         continue;
       if(preserveOrder) {
         arr.erase(arr.begin()+ptrdiff_t(i));
+        frozenDirty = true;
         } else {
         auto* nb = arr[i].body;
         if(nb!=nullptr)
@@ -1290,6 +1477,7 @@ struct DynamicWorld::NpcBodyList final {
         arr.pop_back();
         if(i<arr.size() && arr[i].body!=nullptr)
           arr[i].body->bodyOrder = uint32_t(i);
+        gridDirty = true;
         }
       return true;
       }
@@ -1320,6 +1508,7 @@ struct DynamicWorld::NpcBodyList final {
       }
 
     fr.body = nullptr;
+    ++frozenNulls;
 
     Record r;
     r.body = &n;
@@ -1329,6 +1518,8 @@ struct DynamicWorld::NpcBodyList final {
 
     n.lastMove = tick;
     n.frozen   = size_t(-1);
+    frozenDirty = true;
+    gridDirty   = true;
     }
 
   float raySphereTest(const Tempest::Vec3& origin, const Tempest::Vec3& dir, const Tempest::Vec3& sphere, float R) const {
@@ -1420,6 +1611,10 @@ struct DynamicWorld::NpcBodyList final {
     }
 
   bool hasCollision(const DynamicWorld::NpcItem& obj, Tempest::Vec3& normal, Npc*& npc, float& colDepth) {
+#ifdef __3DS__
+    OgStage ogNpcCol(22);
+    ++gOgNpcCounters[21];
+#endif
     static bool disable=false;
     if(disable)
       return false;
@@ -1558,6 +1753,7 @@ struct DynamicWorld::NpcBodyList final {
     }
 
   void tickAabbs() {
+    size_t appended = 0;
     for(size_t i=0;i<body.size();) {
       if(body[i].body->lastMove!=tick){
         auto b = body[i];
@@ -1566,40 +1762,76 @@ struct DynamicWorld::NpcBodyList final {
 
         b.x = b.body->pos.x;
         frozen.push_back(b);
+        ++appended;
+        frozenDirty = true;
+        gridDirty   = true;
         } else {
         ++i;
         }
       }
 
-    for(size_t i=0;i<frozen.size();) {
-      if(frozen[i].body==nullptr) {
-        frozen[i]=frozen.back();
-        frozen.pop_back();
+    bool compacted = false;
+    if(frozenNulls != 0) {
+      size_t w = 0;
+      for(size_t i=0;i<frozen.size();++i) {
+        if(frozen[i].body==nullptr) continue;
+        if(w!=i) frozen[w]=frozen[i];
+        ++w;
         }
-      else if(frozen[i].body->lastMove==tick){
-        frozen[i].body->frozen=size_t(-1);
-        body.push_back(frozen[i]);
-        frozen[i]=frozen.back();
-        frozen.pop_back();
-        }
-      else {
-        ++i;
-        }
+      frozen.resize(w);
+      frozenNulls = 0;
+      frozenDirty = true;
+      compacted   = true;
+      gridDirty   = true;
       }
 
-    adjustSort();
-    gridRebuild();
+    if(appended > 0) {
+      // frozen was sorted before this tick; removals above preserved that
+      // order, so only the appended tail needs sorting and merging.
+      const size_t mid = frozen.size() - appended;
+      if(appended > 1)
+        std::sort(frozen.begin()+ptrdiff_t(mid),frozen.end(),[](const Record& a,const Record& b){
+          return a.x < b.x;
+          });
+      if(mid > 0) {
+        frozenScratch.clear();
+        if(frozenScratch.capacity() < frozen.size())
+          frozenScratch.reserve(frozen.size());
+        size_t a = 0, b = mid;
+        const size_t n = frozen.size();
+        while(a < mid && b < n) {
+          if(frozen[b].x < frozen[a].x) frozenScratch.push_back(frozen[b++]);
+          else                          frozenScratch.push_back(frozen[a++]);
+          }
+        while(a < mid) frozenScratch.push_back(frozen[a++]);
+        while(b < n)   frozenScratch.push_back(frozen[b++]);
+        frozen.swap(frozenScratch);
+        }
+      frozenDirty = true;
+      }
+    if(frozenDirty) {
+      for(size_t i=0; i<frozen.size(); ++i)
+        frozen[i].body->frozen = i;
+      frozenDirty = false;
+      }
+    if(gridDirty) {
+      gridRebuild();
+      gridDirty = false;
+      }
     tick++;
     }
 
   DynamicWorld&         wrld;
-  std::vector<Record>   body, frozen;
+  std::vector<Record>   body, frozen, frozenScratch;
 
   uint64_t              tick   = 0;
   float                 maxRXZ = 0;
   float                 maxRY  = 0;
   NpcBody*              gridHead[GRID_BUCKETS] = {};
   uint32_t              gridCount = 0;
+  bool                  frozenDirty = false;
+  bool                  gridDirty   = false;
+  uint32_t              frozenNulls = 0;
   };
 
 struct DynamicWorld::BulletsList final {
@@ -1839,7 +2071,10 @@ DynamicWorld::~DynamicWorld(){
   }
 
 DynamicWorld::RayLandResult DynamicWorld::landRay(const Tempest::Vec3& from, float maxDy) const {
-  world->updateAabbs();
+#ifdef __3DS__
+  OgStage ogLandRay(27);
+  ++gOgNpcCounters[19];
+#endif
   if(maxDy==0)
     maxDy = worldHeight;
 #ifdef __3DS__
@@ -1853,13 +2088,18 @@ DynamicWorld::RayLandResult DynamicWorld::landRay(const Tempest::Vec3& from, flo
     return land;
     }
 #endif
+  world->updateAabbs();
   return ray(from, Tempest::Vec3(from.x,from.y-maxDy,from.z));
   }
 
 DynamicWorld::RayLandResult DynamicWorld::landSweep(const Tempest::Vec3& from, float R, float maxDy) const {
-  world->updateAabbs();
   if(maxDy==0)
     maxDy = worldHeight;
+#ifdef __3DS__
+  if(landGrid!=nullptr && landGrid->hasCache())
+    return ray(from, Tempest::Vec3(from.x,from.y-maxDy,from.z));
+#endif
+  world->updateAabbs();
   return sweep(from, Tempest::Vec3(from.x,from.y-maxDy,from.z), R);
   }
 
@@ -1993,6 +2233,12 @@ DynamicWorld::RayWaterResult DynamicWorld::implWaterRay(const Tempest::Vec3& fro
 
 DynamicWorld::RayCamResult DynamicWorld::cameraRay(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
 #ifdef __3DS__
+  const double cr0 = g3::sys::timeMs();
+  ++gOgDynCamRayCalls;
+  struct CamRayTime final {
+    double t0;
+    ~CamRayTime() { gOgDynCamRayMs += g3::sys::timeMs() - t0; }
+    } crt{cr0};
   if(landGrid!=nullptr && landGrid->hasCache()) {
     RayCamResult ret;
     ret.waterCol = landGrid->waterCrossings(from,to);
@@ -2029,6 +2275,14 @@ DynamicWorld::RayCamResult DynamicWorld::cameraRay(const Tempest::Vec3& from, co
   RayCamResult ret;
   ret.waterCol = int(callback.m_collisionObjects.size());
   return ret;
+  }
+
+bool DynamicWorld::rayBlocked(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
+#ifdef __3DS__
+  if(landGrid!=nullptr && landGrid->hasCache())
+    return landGrid->rayBlocked(from,to);
+#endif
+  return ray(from,to).hasCol;
   }
 
 DynamicWorld::RayLandResult DynamicWorld::ray(const Tempest::Vec3& from, const Tempest::Vec3& to) const {
@@ -2358,9 +2612,26 @@ void DynamicWorld::moveBullet(BulletBody &b, const Tempest::Vec3& dir, uint64_t 
   }
 
 void DynamicWorld::tick(uint64_t dt) {
+#ifdef __3DS__
+  const double t0 = g3::sys::timeMs();
+  npcList   ->tickAabbs();
+  const double t1 = g3::sys::timeMs();
+  bulletList->tick(dt);
+  const double t2 = g3::sys::timeMs();
+  world     ->tick(dt);
+  const double t3 = g3::sys::timeMs();
+  static double an=0, ab=0, aw=0; static uint32_t anN=0;
+  an += t1-t0; ab += t2-t1; aw += t3-t2;
+  if(++anN>=60) {
+    PortEngine::ogDiag("runtime.dyntick n=%u npc=%.2f bullet=%.2f world=%.2f", unsigned(anN),
+                       an/anN, ab/anN, aw/anN);
+    an=ab=aw=0; anN=0;
+  }
+#else
   npcList   ->tickAabbs();
   bulletList->tick(dt);
   world     ->tick(dt);
+#endif
   }
 
 void DynamicWorld::setDynamicVobTransform(uint32_t vobId, const Tempest::Matrix4x4& m) {
@@ -2497,6 +2768,8 @@ std::string_view DynamicWorld::validateSectorName(std::string_view name) const {
 bool DynamicWorld::hasCollision(const NpcItem& it, CollisionTest& out) {
 #ifdef __3DS__
   OgProf _p(48);
+  OgStage ogHasCol(21);
+  ++gOgNpcCounters[17];
 #endif
   bool ret = false;
 
@@ -2714,8 +2987,8 @@ DynamicWorld::MoveCode DynamicWorld::NpcItem::implTryMove(const Tempest::Vec3& t
   auto dp      = to-initial;
 
   if((dp.x*dp.x+dp.z*dp.z)>r*r || dp.y>obj->h*0.5f) {
-    const int countXZ = int(std::ceil(std::sqrt(dp.x*dp.x+dp.z*dp.z)/r));
-    const int countY  = int(std::ceil(std::abs(dp.y)/(obj->h*0.5f)));
+    const int countXZ = g3dsCeilI(std::sqrt(dp.x*dp.x+dp.z*dp.z)/r);
+    const int countY  = g3dsCeilI(std::abs(dp.y)/(obj->h*0.5f));
 
     count = std::max(countXZ,countY);
     }
@@ -2760,10 +3033,14 @@ DynamicWorld::MoveCode DynamicWorld::NpcItem::implTryMove(const Tempest::Vec3& t
   }
 
 bool DynamicWorld::NpcItem::hasCollision() const {
+  CollisionTest info;
+  return collisionInfo(info);
+  }
+
+bool DynamicWorld::NpcItem::collisionInfo(CollisionTest& out) const {
   if(!obj)
     return false;
-  CollisionTest info;
-  return owner->hasCollision(*this,info);
+  return owner->hasCollision(*this,out);
   }
 
 DynamicWorld::Item::~Item() {

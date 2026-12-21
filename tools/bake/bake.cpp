@@ -431,6 +431,21 @@ BakeResult bakeWorlds(std::vector<BakeWorld>& worlds, const std::vector<SrcModel
 		}
 	}
 
+	// ---- 2D world impostors (--impostor-world): before the materials and textures are counted ----
+	if (opt.impostorWorld.enabled) {
+		for (size_t w = 0; w < worlds.size(); ++w) {
+			WorldImpostorStats ws;
+			buildWorldImpostors(worlds[w].scene, opt.impostorWorld, ws);
+			if (ws.cells || ws.candidates)
+				line(format("2D world impostors (--impostor-world, %s): %u of %u cells, %llu -> %llu triangles (%.1f%%), %u textures; "
+				            "%u too small, %u too low, %u not rendered",
+				            worlds[w].name.c_str(), ws.cells, ws.candidates, static_cast<unsigned long long>(ws.fullTriangles),
+				            static_cast<unsigned long long>(ws.billboardTriangles),
+				            ws.fullTriangles ? 100.0 * double(ws.billboardTriangles) / double(ws.fullTriangles) : 0.0, ws.textures,
+				            ws.skippedSmall, ws.skippedLow, ws.skippedTexture));
+		}
+	}
+
 	// ---- which materials and textures are referenced, by any world ----
 	std::vector<std::vector<char>> used(worlds.size());
 	std::vector<std::vector<u32>> materialTriangles(worlds.size());
@@ -573,10 +588,18 @@ BakeResult bakeWorlds(std::vector<BakeWorld>& worlds, const std::vector<SrcModel
 					} else {
 						std::lock_guard<std::mutex> g(loadLock);
 						const SrcScene& scene = worlds[jobs[i].world].scene;
-						found = scene.loadTexture && scene.loadTexture(jobs[i].source, img);
+						const auto gi = scene.images.find(jobs[i].source);
+						if (gi != scene.images.end()) {
+							img = gi->second;
+							found = true;
+						} else {
+							found = scene.loadTexture && scene.loadTexture(jobs[i].source, img);
+						}
 					}
 					if (!found) continue;
-					jobs[i].data = bakeTexture(img, serialTex, &jobs[i].info);
+					TexBakeOptions jobTex = serialTex;
+					if (jobs[i].pakName.rfind("tex/g3imp", 0) == 0) jobTex.keepCoverage = true;
+					jobs[i].data = bakeTexture(img, jobTex, &jobs[i].info);
 					averageColour(img, jobs[i].average, jobs[i].coverage);
 					jobs[i].ok = true;
 				} catch (const std::exception& ex) {
@@ -738,8 +761,9 @@ BakeResult bakeWorlds(std::vector<BakeWorld>& worlds, const std::vector<SrcModel
 			if (wm.flags & MATF_TRANSLUCENT) wm.opacity = sm.opacity;
 			if (sm.noCollision) wm.flags |= MATF_NO_COLLISION;
 			if (windy[i]) wm.flags |= MATF_WIND;
-			// Glow and glass are not seen from afar; water is, as a plain surface.
-			farInclude[i] = !(wm.flags & MATF_ADD) && (!(wm.flags & MATF_BLEND) || (wm.flags & MATF_WATER));
+			// Glow and glass are not seen from afar; water is, as a plain surface. 2D impostors are
+			// already the far LOD of their objects: not duplicated in the coarse far layer.
+			farInclude[i] = !sm.impostor && !(wm.flags & MATF_ADD) && (!(wm.flags & MATF_BLEND) || (wm.flags & MATF_WATER));
 			if (tex >= 0) {
 				const TexJob& tj = jobs[jobIndex[texturePakName(sm.texture)]];
 				farColor[i] = {tj.average[0], tj.average[1], tj.average[2]};
@@ -979,6 +1003,7 @@ BakeResult bakeWorlds(std::vector<BakeWorld>& worlds, const std::vector<SrcModel
 		if (hasWind) wh.flags |= WORLDF_WIND;
 		if (waterGrid && cs.water.fineTiles > 0) wh.flags |= WORLDF_WATER_GRID;
 		if (chunkerOpt.splitDetail) wh.flags |= WORLDF_TIERS;
+		if (scene.hasImpostors) wh.flags |= WORLDF_LOD;
 		// ---- the far layer (G10) ----
 		if (opt.far.enabled && !scene.indoor) {
 			FarStats fs;
@@ -1138,6 +1163,11 @@ BakeResult bakeWorlds(std::vector<BakeWorld>& worlds, const std::vector<SrcModel
 		} else if (opt.grass.enabled && !scene.indoor) {
 			line("grass (--grass): none: " + grassWhy);
 		}
+		if (scene.hasImpostors)
+			line(format("2D impostors (--impostor): %u objects, %u textures, %llu full triangles -> %llu billboard triangles (%.1f%%), drawn as the far LOD",
+			            scene.impostorObjects, scene.impostorTextures, static_cast<unsigned long long>(scene.impostorFullTriangles),
+			            static_cast<unsigned long long>(scene.impostorTriangles),
+			            scene.impostorFullTriangles ? 100.0 * double(scene.impostorTriangles) / double(scene.impostorFullTriangles) : 0.0));
 		// ---- --simplify: fewer triangles in the geometry itself ----
 		if (opt.simplify.enabled) {
 			SimplifyStats ss;

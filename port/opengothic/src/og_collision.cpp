@@ -1,6 +1,7 @@
 #include "og_collision.h"
 #ifdef __3DS__
 #include "og_diag.h"
+#include <3ds.h>
 #endif
 
 #include <zenkit/Mesh.hh>
@@ -24,10 +25,37 @@
 #include <vector>
 
 #ifdef __3DS__
+// ARMv6 VFP has no round-to-integral instruction; libm floorf/ceilf calls
+// are expensive in the collision inner loops. Coordinates are well inside
+// the int32 range here.
+static inline int g3dsFloorI(float x) {
+	int i = int(x);
+	return i - (x < float(i) ? 1 : 0);
+	}
+static inline int g3dsCeilI(float x) {
+	int i = int(x);
+	return i + (x > float(i) ? 1 : 0);
+	}
+#define G3DS_FLOOR_CEIL_HELPERS 1
+#endif
+
+#ifdef __3DS__
 #include "og_diag.h"
+
 extern "C" uint64_t gOgColHits = 0;
 extern "C" uint64_t gOgColMisses = 0;
 extern "C" uint64_t gOgColCapsuleCalls = 0;
+extern "C" uint64_t gOgColCandCount = 0;
+extern "C" uint64_t gOgColRayCalls = 0;
+extern "C" uint64_t gOgColSubBuilt = 0;
+extern "C" uint64_t gOgColSubUsed = 0;
+extern "C" uint64_t gOgColTriTests = 0;
+extern "C" uint64_t gOgColSubBytes = 0;
+extern "C" uint64_t gOgColCapTris = 0;
+extern "C" uint64_t gOgColDownTris = 0;
+extern "C" uint64_t gOgColCapLoop = 0;
+extern "C" uint64_t gOgColCapBlobs = 0;
+extern "C" uint64_t gOgColCapCand = 0;
 #endif
 
 namespace PortEngine {
@@ -164,11 +192,15 @@ bool capsuleTri(const float cx, const float cy, const float cz, const float lo, 
 	vcross(ab, ac, n);
 	float nl2 = vdot(n, n);
 	if (nl2 < 1e-12f) return false;
+	const float dx = cx - a[0], dz = cz - a[2];
+	const float d0u = n[0] * dx + n[1] * (lo - a[1]) + n[2] * dz;
+	const float d1u = n[0] * dx + n[1] * (hi - a[1]) + n[2] * dz;
+	const float r2n = R * R * nl2;
+	if ((d0u > 0.f && d1u > 0.f && d0u * d0u > r2n && d1u * d1u > r2n) ||
+	    (d0u < 0.f && d1u < 0.f && d0u * d0u > r2n && d1u * d1u > r2n))
+		return false;
 	float invn = 1.f / std::sqrt(nl2);
 	n[0] *= invn; n[1] *= invn; n[2] *= invn;
-	const float d0 = n[0] * (cx - a[0]) + n[1] * (lo - a[1]) + n[2] * (cz - a[2]);
-	const float d1 = n[0] * (cx - a[0]) + n[1] * (hi - a[1]) + n[2] * (cz - a[2]);
-	if ((d0 > R && d1 > R) || (d0 < -R && d1 < -R)) return false;
 	const float seg0[3] = {cx, lo, cz};
 	const float seg1[3] = {cx, hi, cz};
 	if (std::fabs(n[1]) > 1e-5f) {
@@ -348,8 +380,8 @@ bool bakeWorldCollision(const zenkit::Mesh& mesh, const char* worldName, const c
 	if (!(gridCellCm > 0.0f) || !std::isfinite(gridCellCm)) return fail("invalid collision grid cell size");
 	const float gridMinX = std::floor(bbMin[0] / chunkSize) * chunkSize;
 	const float gridMinZ = std::floor(bbMin[2] / chunkSize) * chunkSize;
-	const int gridW = std::max(1, int(std::floor((bbMax[0] - gridMinX) / chunkSize)) + 1);
-	const int gridH = std::max(1, int(std::floor((bbMax[2] - gridMinZ) / chunkSize)) + 1);
+	const int gridW = std::max(1, g3dsFloorI((bbMax[0] - gridMinX) / chunkSize) + 1);
+	const int gridH = std::max(1, g3dsFloorI((bbMax[2] - gridMinZ) / chunkSize) + 1);
 	if (gridW > 2048 || gridH > 2048) return fail("collision grid is too large");
 
 	std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
@@ -361,8 +393,8 @@ bool bakeWorldCollision(const zenkit::Mesh& mesh, const char* worldName, const c
 		const auto& c = vbo[t.i2];
 		const float cx = (a.x + b.x + c.x) / 3.0f;
 		const float cz = (a.z + b.z + c.z) / 3.0f;
-		int gx = int(std::floor((cx - gridMinX) / chunkSize));
-		int gz = int(std::floor((cz - gridMinZ) / chunkSize));
+		int gx = g3dsFloorI((cx - gridMinX) / chunkSize);
+		int gz = g3dsFloorI((cz - gridMinZ) / chunkSize);
 		gx = std::clamp(gx, 0, gridW - 1);
 		gz = std::clamp(gz, 0, gridH - 1);
 		const uint64_t key = (uint64_t(uint32_t(gx)) << 32) | uint32_t(gz);
@@ -784,9 +816,9 @@ bool bakeWaypointGround(const zenkit::WayNet& net, const std::vector<WaypointGro
 
 	const float cs = std::max(1.0f, cache.chunkSizeXZ());
 	std::sort(queries.begin(), queries.end(), [cs](const Query& a, const Query& b) {
-		const int ax = int(std::floor(a.x / cs)), bx = int(std::floor(b.x / cs));
+		const int ax = g3dsFloorI(a.x / cs), bx = g3dsFloorI(b.x / cs);
 		if (ax != bx) return ax < bx;
-		const int az = int(std::floor(a.z / cs)), bz = int(std::floor(b.z / cs));
+		const int az = g3dsFloorI(a.z / cs), bz = g3dsFloorI(b.z / cs);
 		if (az != bz) return az < bz;
 		if (a.group != b.group) return a.group < b.group;
 		return a.index < b.index;
@@ -925,9 +957,9 @@ bool bakeLegacyWorldCollision(const char* pakPath, const char* worldName, const 
 		if (terrainMesh == nullptr) return false;
 		const float p[3][3] = {{a.x, a.y, a.z}, {b.x, b.y, b.z}, {c.x, c.y, c.z}};
 		const float cx = (a.x + b.x + c.x) / 3.0f, cy = (a.y + b.y + c.y) / 3.0f, cz = (a.z + b.z + c.z) / 3.0f;
-		const int x0 = int(std::floor((cx - 0.75f) / 16.0f)), x1 = int(std::floor((cx + 0.75f) / 16.0f));
-		const int y0 = int(std::floor((cy - 0.75f) / 16.0f)), y1 = int(std::floor((cy + 0.75f) / 16.0f));
-		const int z0 = int(std::floor((cz - 0.75f) / 16.0f)), z1 = int(std::floor((cz + 0.75f) / 16.0f));
+		const int x0 = g3dsFloorI((cx - 0.75f) / 16.0f), x1 = g3dsFloorI((cx + 0.75f) / 16.0f);
+		const int y0 = g3dsFloorI((cy - 0.75f) / 16.0f), y1 = g3dsFloorI((cy + 0.75f) / 16.0f);
+		const int z0 = g3dsFloorI((cz - 0.75f) / 16.0f), z1 = g3dsFloorI((cz + 0.75f) / 16.0f);
 		for (int gx = x0; gx <= x1; ++gx)
 			for (int gy = y0; gy <= y1; ++gy)
 				for (int gz = z0; gz <= z1; ++gz) {
@@ -1324,15 +1356,160 @@ bool WorldCollisionCache::readAt(uint32_t offset, void* dst, std::size_t size) c
 		return true;
 	}
 
+namespace {
+size_t gColSubGridBytes = 0;
+uint32_t gColSubClock = 0;
+constexpr size_t kColSubGridCap = 6u << 20;
+}
+
+void WorldCollisionCache::destroyBlob(Blob* b) const {
+	if (b == nullptr) return;
+	if (b->sub != nullptr) {
+		gColSubGridBytes = gColSubGridBytes >= b->sub->bytes ? gColSubGridBytes - b->sub->bytes : 0;
+#ifdef __3DS__
+		gOgColSubBytes = gColSubGridBytes;
+#endif
+		std::free(b->sub->start);
+		std::free(b->sub->items);
+		delete b->sub;
+		b->sub = nullptr;
+		for(size_t i=0;i<subBlobs.size();++i) {
+			if(subBlobs[i] == b) {
+				subBlobs[i] = subBlobs.back();
+				subBlobs.pop_back();
+				break;
+				}
+			}
+	}
+	std::free(b->data);
+	delete b;
+}
+
+WorldCollisionCache::SubGrid* WorldCollisionCache::ensureSubGrid(Blob* b) const {
+	if (b == nullptr) return nullptr;
+	if (b->sub != nullptr) {
+		b->subLastUse = ++gColSubClock;
+		return b->sub;
+		}
+	if (b->subQueries & 0x80000000u) return nullptr;
+	if (++b->subQueries < 3) return nullptr;
+	const BlobHeader& h = b->hdr;
+	if (h.triangleCount < 48 || h.gridW == 0 || h.gridH == 0) return nullptr;
+	const uint64_t baseCells = uint64_t(h.gridW) * uint64_t(h.gridH);
+	// Dense VOB chunks can hold >2000 triangles in a 2x2 base grid.  A fixed
+	// 4x split still leaves 30+ candidates per cell; choose a finer split
+	// adaptively so cell scans stay short, while sparse terrain chunks keep
+	// using their base grid (where cells already hold only a few triangles).
+	if (uint64_t(h.triangleCount) <= 4ull * baseCells) return nullptr;
+	int f = 1;
+	for (int cand = 2; cand <= 32; cand *= 2) {
+		const uint64_t sw = uint64_t(h.gridW) * uint64_t(cand);
+		const uint64_t sh = uint64_t(h.gridH) * uint64_t(cand);
+		if (sw * sh > 4096ull) break;
+		f = cand;
+		if (uint64_t(h.triangleCount) <= 4ull * sw * sh) break;
+		}
+	if (f <= 1) return nullptr;
+	const int sw = int(h.gridW) * f;
+	const int sh = int(h.gridH) * f;
+	const float scell = h.gridCell / float(f);
+	if (!(scell > 0.f)) return nullptr;
+	const uint32_t cells = uint32_t(sw) * uint32_t(sh);
+	uint32_t* start = static_cast<uint32_t*>(std::calloc(cells + 1, sizeof(uint32_t)));
+	if (start == nullptr) return nullptr;
+	const int32_t minX = h.gridX0, minZ = h.gridZ0;
+	const uint16_t* idx = b->indices;
+	const int16_t* pos = b->positions;
+	const uint32_t tc = h.triangleCount;
+	const uint32_t vc = h.vertexCount;
+	std::vector<uint32_t> fill;
+	try {
+		fill.resize(cells, 0);
+		} catch(const std::bad_alloc&) {
+		std::free(start);
+		return nullptr;
+		}
+	auto triRange = [&](uint32_t t, int& x0, int& x1, int& z0, int& z1) -> bool {
+		const uint16_t i0 = idx[t * 3 + 0], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
+		if (i0 >= vc || i1 >= vc || i2 >= vc) return false;
+		const int16_t* p0 = &pos[size_t(i0) * 3];
+		const int16_t* p1 = &pos[size_t(i1) * 3];
+		const int16_t* p2 = &pos[size_t(i2) * 3];
+		const int mnx = std::min(int(p0[0]), std::min(int(p1[0]), int(p2[0])));
+		const int mxx = std::max(int(p0[0]), std::max(int(p1[0]), int(p2[0])));
+		const int mnz = std::min(int(p0[2]), std::min(int(p1[2]), int(p2[2])));
+		const int mxz = std::max(int(p0[2]), std::max(int(p1[2]), int(p2[2])));
+		x0 = std::clamp(int(float(mnx - minX) / scell), 0, sw - 1);
+		x1 = std::clamp(int(float(mxx - minX) / scell), 0, sw - 1);
+		z0 = std::clamp(int(float(mnz - minZ) / scell), 0, sh - 1);
+		z1 = std::clamp(int(float(mxz - minZ) / scell), 0, sh - 1);
+		return true;
+	};
+	for (uint32_t t = 0; t < tc; ++t) {
+		int x0, x1, z0, z1;
+		if (!triRange(t, x0, x1, z0, z1)) continue;
+		for (int z = z0; z <= z1; ++z)
+			for (int x = x0; x <= x1; ++x) ++start[size_t(x) * size_t(sh) + size_t(z) + 1];
+	}
+	for (uint32_t i = 1; i <= cells; ++i) start[i] += start[i - 1];
+	const uint32_t total = start[cells];
+	const size_t bytes = size_t(cells + 1) * sizeof(uint32_t) + size_t(total) * sizeof(uint16_t);
+	if (gColSubGridBytes + bytes > kColSubGridCap) {
+		b->subQueries = 0x80000000u;
+		std::free(start);
+		return nullptr;
+		}
+	uint16_t* items = static_cast<uint16_t*>(std::malloc(size_t(total) * sizeof(uint16_t)));
+	if (items == nullptr) { b->subQueries = 0x80000000u; std::free(start); return nullptr; }
+	std::memcpy(fill.data(), start, cells * sizeof(uint32_t));
+	for (uint32_t t = 0; t < tc; ++t) {
+		int x0, x1, z0, z1;
+		if (!triRange(t, x0, x1, z0, z1)) continue;
+		for (int z = z0; z <= z1; ++z)
+			for (int x = x0; x <= x1; ++x) {
+				const size_t ci = size_t(x) * size_t(sh) + size_t(z);
+				items[fill[ci]++] = uint16_t(t);
+			}
+	}
+	SubGrid* sg = new (std::nothrow) SubGrid();
+	if (sg == nullptr) { b->subQueries = 0x80000000u; std::free(start); std::free(items); return nullptr; }
+	sg->minX = float(minX);
+	sg->minZ = float(minZ);
+	sg->cell = scell;
+	sg->w = sw;
+	sg->h = sh;
+	sg->start = start;
+	sg->items = items;
+	sg->bytes = bytes;
+	b->sub = sg;
+	b->subLastUse = ++gColSubClock;
+	gColSubGridBytes += bytes;
+	try {
+		subBlobs.push_back(b);
+		} catch(const std::bad_alloc&) {
+		b->sub = nullptr;
+		gColSubGridBytes -= bytes;
+		std::free(start);
+		std::free(items);
+		delete sg;
+		return nullptr;
+		}
+#ifdef __3DS__
+	gOgColSubBytes = gColSubGridBytes;
+	++gOgColSubBuilt;
+#endif
+	return sg;
+}
+
 void WorldCollisionCache::close() {
 	for (auto& st : states) {
 		if (st.blob != nullptr) {
-			std::free(st.blob->data);
-			delete st.blob;
+			destroyBlob(st.blob);
 			st.blob = nullptr;
 		}
 	}
 	states.clear();
+	subBlobs.clear();
 	visitStamp.clear();
 	gridStart.clear();
 	gridItems.clear();
@@ -1355,6 +1532,7 @@ void WorldCollisionCache::close() {
 	}
 	loadedBytes = 0;
 	useCounter = 0;
+	clockHand = 0;
 	hits = misses = 0;
 	bytesRead = reads = evictions = 0;
 	missSolidOnlyCount = missWaterOnlyCount = missMixedCount = 0;
@@ -1431,9 +1609,22 @@ bool WorldCollisionCache::open(const char* path, std::string* error) {
 	states.resize(entries.size());
 	visitStamp.assign(entries.size(), 0);
 	visitGen = 0;
+	// Runtime broadphase: 20 m cells cut chunk-candidate checks in dense
+	// areas without changing the on-disk 40 m chunk layout.
+	if (header.chunkSize > 2000.f) {
+		const float rc = 2000.f;
+		const int rgw = std::max(1, g3dsFloorI((header.bbMax[0] - header.gridMinX) / rc) + 1);
+		const int rgh = std::max(1, g3dsFloorI((header.bbMax[2] - header.gridMinZ) / rc) + 1);
+		if (rgw > 0 && rgh > 0 && rgw <= 4096 && rgh <= 4096) {
+			header.chunkSize = rc;
+			header.gridW = rgw;
+			header.gridH = rgh;
+		}
+	}
 	buildBroadphase();
 	loadedBytes = 0;
 	useCounter = 0;
+	clockHand = 0;
 	return true;
 }
 
@@ -1447,10 +1638,10 @@ void WorldCollisionCache::buildBroadphase() {
 	std::vector<uint32_t> counts(cells, 0);
 	std::vector<uint8_t> isBig(entries.size(), 0);
 	auto cellRange = [&](const ChunkEntry& e, int& x0, int& x1, int& z0, int& z1) {
-		x0 = std::clamp(int(std::floor((e.bbMin[0] - header.gridMinX) / header.chunkSize)), 0, gw - 1);
-		x1 = std::clamp(int(std::floor((e.bbMax[0] - header.gridMinX) / header.chunkSize)), 0, gw - 1);
-		z0 = std::clamp(int(std::floor((e.bbMin[2] - header.gridMinZ) / header.chunkSize)), 0, gh - 1);
-		z1 = std::clamp(int(std::floor((e.bbMax[2] - header.gridMinZ) / header.chunkSize)), 0, gh - 1);
+		x0 = std::clamp(g3dsFloorI((e.bbMin[0] - header.gridMinX) / header.chunkSize), 0, gw - 1);
+		x1 = std::clamp(g3dsFloorI((e.bbMax[0] - header.gridMinX) / header.chunkSize), 0, gw - 1);
+		z0 = std::clamp(g3dsFloorI((e.bbMin[2] - header.gridMinZ) / header.chunkSize), 0, gh - 1);
+		z1 = std::clamp(g3dsFloorI((e.bbMax[2] - header.gridMinZ) / header.chunkSize), 0, gh - 1);
 	};
 	for (uint32_t i = 0; i < uint32_t(entries.size()); ++i) {
 		int x0, x1, z0, z1;
@@ -1486,10 +1677,10 @@ void WorldCollisionCache::gatherBox(float minX, float minZ, float maxX, float ma
 	if (entries.empty()) return;
 	const int gw = std::max(1, header.gridW);
 	const int gh = std::max(1, header.gridH);
-	int x0 = int(std::floor((minX - header.gridMinX) / header.chunkSize));
-	int x1 = int(std::floor((maxX - header.gridMinX) / header.chunkSize));
-	int z0 = int(std::floor((minZ - header.gridMinZ) / header.chunkSize));
-	int z1 = int(std::floor((maxZ - header.gridMinZ) / header.chunkSize));
+	int x0 = g3dsFloorI((minX - header.gridMinX) / header.chunkSize);
+	int x1 = g3dsFloorI((maxX - header.gridMinX) / header.chunkSize);
+	int z0 = g3dsFloorI((minZ - header.gridMinZ) / header.chunkSize);
+	int z1 = g3dsFloorI((maxZ - header.gridMinZ) / header.chunkSize);
 	x0 = std::clamp(x0, 0, gw - 1);
 	x1 = std::clamp(x1, 0, gw - 1);
 	z0 = std::clamp(z0, 0, gh - 1);
@@ -1561,8 +1752,8 @@ void WorldCollisionCache::gatherSegment(const float from[3], const float to[3],
 	const float ax = from[0] + dx * t0, az = from[2] + dz * t0;
 	const float bx = from[0] + dx * t1, bz = from[2] + dz * t1;
 	float u = (ax - minX) / cs, v = (az - minZ) / cs;
-	int cx = std::clamp(int(std::floor(u)), 0, gw - 1);
-	int cz = std::clamp(int(std::floor(v)), 0, gh - 1);
+	int cx = std::clamp(g3dsFloorI(u), 0, gw - 1);
+	int cz = std::clamp(g3dsFloorI(v), 0, gh - 1);
 	const float sdx = bx - ax, sdz = bz - az;
 	const int stepX = sdx > 0.f ? 1 : (sdx < 0.f ? -1 : 0);
 	const int stepZ = sdz > 0.f ? 1 : (sdz < 0.f ? -1 : 0);
@@ -1601,26 +1792,34 @@ void WorldCollisionCache::gatherSegment(const float from[3], const float to[3],
 }
 
 void WorldCollisionCache::evictToFit(std::size_t extra, uint32_t keep) const {
+	if (states.empty()) return;
+	const uint32_t n = uint32_t(states.size());
 	while (loadedBytes + extra > budget) {
 		Blob* victim = nullptr;
 		uint32_t victimIdx = 0;
-		uint64_t oldest = std::numeric_limits<uint64_t>::max();
-		for (uint32_t i = 0; i < uint32_t(states.size()); ++i) {
+		// Second-chance clock: hits set ref, the hand clears it on the first
+		// pass and evicts on the next. Amortized O(1) per eviction instead of
+		// scanning all chunk states for every loaded blob.
+		for (uint32_t scanned = 0; scanned < n * 2u; ++scanned) {
+			const uint32_t i = clockHand;
+			clockHand = (i + 1u == n) ? 0u : (i + 1u);
 			if (i == keep || states[i].blob == nullptr) continue;
-			if (states[i].blob->lastUse < oldest) {
-				oldest = states[i].blob->lastUse;
-				victim = states[i].blob;
-				victimIdx = i;
+			if (states[i].ref) {
+				states[i].ref = 0;
+				continue;
 			}
+			victim = states[i].blob;
+			victimIdx = i;
+			break;
 		}
 		if (victim == nullptr) break;
 		const ChunkEntry& e = entries[victimIdx];
 		const std::size_t victimBytes = std::size_t(e.size) + sizeof(Blob);
 		loadedBytes = loadedBytes >= victimBytes ? loadedBytes - victimBytes : 0;
 		++evictions;
-		std::free(victim->data);
-		delete victim;
+		destroyBlob(victim);
 		states[victimIdx].blob = nullptr;
+		states[victimIdx].ref = 0;
 	}
 }
 
@@ -1630,7 +1829,7 @@ WorldCollisionCache::Blob* WorldCollisionCache::loadBlob(uint32_t index) const {
 #endif
 	if (index >= states.size()) return nullptr;
 	if (states[index].blob != nullptr) {
-		states[index].blob->lastUse = ++useCounter;
+		states[index].ref = 1;
 		++hits;
 #ifdef __3DS__
 		++gOgColHits;
@@ -1650,10 +1849,18 @@ WorldCollisionCache::Blob* WorldCollisionCache::loadBlob(uint32_t index) const {
 	// the cache budget.
 	const std::size_t needBytes = std::size_t(e.size) + sizeof(Blob);
 	if (needBytes > budget) return nullptr;
-	evictToFit(needBytes, index);
+	std::size_t extra = needBytes;
+#ifdef __3DS__
+	// A single post-load tick can visit the whole world before the next
+	// frame-level memory check. Evict cold chunks while there is still
+	// room for VM, animation and GPU allocations.
+	if (linearSpaceFree() < (4u << 20))
+		extra += budget - std::min<std::size_t>(budget, 3u << 20);
+#endif
+	evictToFit(extra, index);
 	uint8_t* data = static_cast<uint8_t*>(std::malloc(e.size));
 	if (data == nullptr) return nullptr;
-	const bool ok = readAt(e.offset, data, e.size);
+	const bool ok = readBlockCached(e.offset, data, e.size);
 	if (!ok) {
 		std::free(data);
 		return nullptr;
@@ -1696,6 +1903,7 @@ WorldCollisionCache::Blob* WorldCollisionCache::loadBlob(uint32_t index) const {
 	blob->lastUse = ++useCounter;
 
 	states[index].blob = blob;
+	states[index].ref = 1;
 	loadedBytes += needBytes;
 	return blob;
 }
@@ -1703,12 +1911,13 @@ WorldCollisionCache::Blob* WorldCollisionCache::loadBlob(uint32_t index) const {
 void WorldCollisionCache::releaseLoaded() const {
 	for (auto& st : states) {
 		if (st.blob != nullptr) {
-			std::free(st.blob->data);
-			delete st.blob;
+			destroyBlob(st.blob);
 			st.blob = nullptr;
 		}
+		st.ref = 0;
 	}
 	loadedBytes = 0;
+	clockHand = 0;
 }
 
 std::string_view WorldCollisionCache::validateSectorName(std::string_view name) const {
@@ -1748,29 +1957,60 @@ bool WorldCollisionCache::rayDown(const float from[3], const float to[3], bool w
 		Blob* b = loadBlob(ei);
 		if (b == nullptr) continue;
 		if (water ? (b->hdr.flags & kBlobFlagWater) == 0 : (b->hdr.flags & kBlobFlagSolid) == 0) continue;
-		const float qx = (dx - b->hdr.origin[0]) / b->hdr.posScale;
-		const float qz = (dz - b->hdr.origin[2]) / b->hdr.posScale;
-		const int cx = int(std::floor((qx - float(b->hdr.gridX0)) / b->hdr.gridCell));
-		const int cz = int(std::floor((qz - float(b->hdr.gridZ0)) / b->hdr.gridCell));
+		const float invSc = 1.f / b->hdr.posScale;
+		const float qx = (dx - b->hdr.origin[0]) * invSc;
+		const float qz = (dz - b->hdr.origin[2]) * invSc;
+		const float invGCell = 1.f / b->hdr.gridCell;
+		const int cx = g3dsFloorI((qx - float(b->hdr.gridX0)) * invGCell);
+		const int cz = g3dsFloorI((qz - float(b->hdr.gridZ0)) * invGCell);
 		if (cx < 0 || cz < 0 || cx >= int(b->hdr.gridW) || cz >= int(b->hdr.gridH)) continue;
-		const uint32_t ci = uint32_t(cx) * uint32_t(b->hdr.gridH) + uint32_t(cz);
-		const uint32_t e0 = b->cellStart[ci], e1 = b->cellStart[ci + 1];
 		const float o[3] = {b->hdr.origin[0], b->hdr.origin[1], b->hdr.origin[2]};
 		const float sc = b->hdr.posScale;
 		const float margin = b->rayMargin;
-		const int qx0i = margin > 0.f ? int(std::floor((double(dx - margin) - o[0]) / sc)) - 2 : 0;
-		const int qx1i = margin > 0.f ? int(std::ceil ((double(dx + margin) - o[0]) / sc)) + 2 : 0;
-		const int qz0i = margin > 0.f ? int(std::floor((double(dz - margin) - o[2]) / sc)) - 2 : 0;
-		const int qz1i = margin > 0.f ? int(std::ceil ((double(dz + margin) - o[2]) / sc)) + 2 : 0;
+		const bool mixed = (b->hdr.flags & (kBlobFlagWater | kBlobFlagSolid)) == (kBlobFlagWater | kBlobFlagSolid);
+		const int qx0i = margin > 0.f ? g3dsFloorI((dx - margin - o[0]) * invSc) - 2 : 0;
+		const int qx1i = margin > 0.f ? g3dsCeilI((dx + margin - o[0]) * invSc) + 2 : 0;
+		const int qz0i = margin > 0.f ? g3dsFloorI((dz - margin - o[2]) * invSc) - 2 : 0;
+		const int qz1i = margin > 0.f ? g3dsCeilI((dz + margin - o[2]) * invSc) + 2 : 0;
+		SubGrid* sg = margin > 0.f ? ensureSubGrid(b) : nullptr;
+		int c0x = cx, c1x = cx, c0z = cz, c1z = cz, ghLoop = int(b->hdr.gridH);
+		const uint32_t* gridStart = b->cellStart;
+		const uint16_t* gridItems = b->cellItems;
+		if (sg != nullptr) {
+			const int f = sg->w / int(b->hdr.gridW);
+			const float mq = margin * invSc + 1.f;
+			const float invSgCell = 1.f / sg->cell;
+			const float loX = (qx - mq - sg->minX) * invSgCell;
+			const float hiX = (qx + mq - sg->minX) * invSgCell;
+			const float loZ = (qz - mq - sg->minZ) * invSgCell;
+			const float hiZ = (qz + mq - sg->minZ) * invSgCell;
+			c0x = std::clamp(g3dsFloorI(loX), cx * f, cx * f + f - 1);
+			c1x = std::clamp(g3dsFloorI(hiX), cx * f, cx * f + f - 1);
+			c0z = std::clamp(g3dsFloorI(loZ), cz * f, cz * f + f - 1);
+			c1z = std::clamp(g3dsFloorI(hiZ), cz * f, cz * f + f - 1);
+			ghLoop = sg->h;
+			gridStart = sg->start;
+			gridItems = sg->items;
+		}
+		for (int gx = c0x; gx <= c1x; ++gx) {
+		for (int gz = c0z; gz <= c1z; ++gz) {
+		const uint32_t ci = uint32_t(gx) * uint32_t(ghLoop) + uint32_t(gz);
+		const uint32_t e0 = gridStart[ci], e1 = gridStart[ci + 1];
 		for (uint32_t k = e0; k < e1; ++k) {
-			const uint16_t t = b->cellItems[k];
+			const uint16_t t = gridItems[k];
 			if (t >= b->hdr.triangleCount) continue;
-			const uint16_t mi = b->materials[t];
-			if (mi >= materials.size()) continue;
-			const bool isWater = materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER);
-			if (isWater != water) continue;
+			uint16_t mi = 0;
+			if (mixed) {
+				mi = b->materials[t];
+				if (mi >= materials.size()) continue;
+				const bool isWater = materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER);
+				if (isWater != water) continue;
+			}
 			const uint16_t i0 = b->indices[t * 3 + 0], i1 = b->indices[t * 3 + 1], i2 = b->indices[t * 3 + 2];
 			if (i0 >= b->hdr.vertexCount || i1 >= b->hdr.vertexCount || i2 >= b->hdr.vertexCount) continue;
+#ifdef __3DS__
+			++gOgColDownTris;
+#endif
 			const int16_t* p0 = &b->positions[size_t(i0) * 3];
 			const int16_t* p1 = &b->positions[size_t(i1) * 3];
 			const int16_t* p2 = &b->positions[size_t(i2) * 3];
@@ -1796,32 +2036,33 @@ bool WorldCollisionCache::rayDown(const float from[3], const float to[3], bool w
 			const float y0 = o[1] + p0[1] * sc;
 			const float y1 = o[1] + p1[1] * sc;
 			const float y2 = o[1] + p2[1] * sc;
-			const float a[3] = {x0, y0, z0};
-			const float bb[3] = {x1, y1, z1};
-			const float c[3] = {x2, y2, z2};
-			float ab[3] = {bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]};
-			float ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-			float n[3];
-			vcross(ab, ac, n);
-			if (std::fabs(n[1]) < 1e-9f) continue;
-			const float y = a[1] - (n[0] * (dx - a[0]) + n[2] * (dz - a[2])) / n[1];
+			const float abx = x1 - x0, aby = y1 - y0, abz = z1 - z0;
+			const float acx = x2 - x0, acy = y2 - y0, acz = z2 - z0;
+			const float D = abx * acz - abz * acx;
+			if (std::fabs(D) < 1e-9f) continue;
+			const float dxa = dx - x0, dza = dz - z0;
+			const float invD = 1.f / D;
+			const float w1 = (dxa * acz - acx * dza) * invD;
+			const float w2 = (abx * dza - abz * dxa) * invD;
+			const float w0 = 1.f - w1 - w2;
+			if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+			const float y = w0 * y0 + w1 * y1 + w2 * y2;
 			if (y > yHi || y < yLo) continue;
 			if (up ? y >= bestY : y <= bestY) continue;
-			const float da = n[0] * (dx - a[0]) + n[1] * (fy - a[1]) + n[2] * (dz - a[2]);
-			if (da <= 0.f) continue;
-			const float pt[3] = {dx, y, dz};
-			const float a0[3] = {a[0] - pt[0], a[1] - pt[1], a[2] - pt[2]};
-			const float b0[3] = {bb[0] - pt[0], bb[1] - pt[1], bb[2] - pt[2]};
-			const float c0[3] = {c[0] - pt[0], c[1] - pt[1], c[2] - pt[2]};
-			float cp0[3], cp1[3], cp2[3];
-			vcross(a0, b0, cp0); vcross(b0, c0, cp1); vcross(c0, a0, cp2);
-			const float nl2 = vdot(n, n);
-			const float tol = -1e-4f * nl2;
-			if (vdot(cp0, n) < tol || vdot(cp1, n) < tol || vdot(cp2, n) < tol) continue;
+			const float ny = -D;
+			if (ny * (fy - y) <= 0.f) continue;
+			if (!mixed) {
+				mi = b->materials[t];
+				if (mi >= materials.size()) continue;
+			}
 			bestY = y;
-			bestN[0] = n[0]; bestN[1] = n[1]; bestN[2] = n[2];
+			bestN[0] = aby * acz - abz * acy;
+			bestN[1] = ny;
+			bestN[2] = abx * acy - aby * acx;
 			bestMat = mi;
 			found = true;
+		}
+		}
 		}
 	}
 	if (!found) return false;
@@ -1851,12 +2092,21 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 	const float dir[3] = {to[0] - from[0], to[1] - from[1], to[2] - from[2]};
 	const float o[3] = {b->hdr.origin[0], b->hdr.origin[1], b->hdr.origin[2]};
 	const float sc = b->hdr.posScale;
+	const float segMinX = std::min(from[0], to[0]) - 0.01f, segMaxX = std::max(from[0], to[0]) + 0.01f;
+	const float segMinY = std::min(from[1], to[1]) - 0.01f, segMaxY = std::max(from[1], to[1]) + 0.01f;
+	const float segMinZ = std::min(from[2], to[2]) - 0.01f, segMaxZ = std::max(from[2], to[2]) + 0.01f;
+	const bool mixed = (b->hdr.flags & (kBlobFlagWater | kBlobFlagSolid)) == (kBlobFlagWater | kBlobFlagSolid);
 	bool hit = false;
+	uint32_t tested = 0;
 	auto testTri = [&](uint32_t t) {
-		const uint16_t mi = b->materials[t];
-		if (mi >= materials.size()) return;
-		const bool isWater = materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER);
-		if (isWater != water) return;
+		++tested;
+		uint16_t mi = 0;
+		if (mixed) {
+			mi = b->materials[t];
+			if (mi >= materials.size()) return;
+			const bool isWater = materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER);
+			if (isWater != water) return;
+		}
 		const uint16_t i0 = b->indices[t * 3 + 0], i1 = b->indices[t * 3 + 1], i2 = b->indices[t * 3 + 2];
 		if (i0 >= b->hdr.vertexCount || i1 >= b->hdr.vertexCount || i2 >= b->hdr.vertexCount) return;
 		const int16_t* p0 = &b->positions[size_t(i0) * 3];
@@ -1865,6 +2115,10 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 		const float a[3] = {o[0] + p0[0] * sc, o[1] + p0[1] * sc, o[2] + p0[2] * sc};
 		const float bb[3] = {o[0] + p1[0] * sc, o[1] + p1[1] * sc, o[2] + p1[2] * sc};
 		const float c[3] = {o[0] + p2[0] * sc, o[1] + p2[1] * sc, o[2] + p2[2] * sc};
+		if (std::max(a[0], std::max(bb[0], c[0])) < segMinX || std::min(a[0], std::min(bb[0], c[0])) > segMaxX ||
+		    std::max(a[1], std::max(bb[1], c[1])) < segMinY || std::min(a[1], std::min(bb[1], c[1])) > segMaxY ||
+		    std::max(a[2], std::max(bb[2], c[2])) < segMinZ || std::min(a[2], std::min(bb[2], c[2])) > segMaxZ)
+			return;
 		float ab[3] = {bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]};
 		float ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
 		float n[3];
@@ -1883,6 +2137,10 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 		const float nl2 = vdot(n, n);
 		const float tol = -1e-4f * nl2;
 		if (vdot(cp0, n) < tol || vdot(cp1, n) < tol || vdot(cp2, n) < tol) return;
+		if (!mixed) {
+			mi = b->materials[t];
+			if (mi >= materials.size()) return;
+		}
 		best.hasCol = true;
 		best.v[0] = pt[0]; best.v[1] = pt[1]; best.v[2] = pt[2];
 		const float inv = 1.f / std::sqrt(nl2);
@@ -1896,12 +2154,22 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 	};
 	// Walk only the blob cells overlapped by the segment's xz projection instead
 	// of testing every triangle of the 40 m chunk.
-	const int gw = int(b->hdr.gridW), gh = int(b->hdr.gridH);
-	const float cs = b->hdr.gridCell;
-	const float minX = float(b->hdr.gridX0), minZ = float(b->hdr.gridZ0);
+	SubGrid* sg = ensureSubGrid(b);
+#ifdef __3DS__
+	if (sg != nullptr) ++gOgColSubUsed;
+#endif
+	const int gw = sg != nullptr ? sg->w : int(b->hdr.gridW);
+	const int gh = sg != nullptr ? sg->h : int(b->hdr.gridH);
+	const float cs = sg != nullptr ? sg->cell : b->hdr.gridCell;
+	const float minX = sg != nullptr ? sg->minX : float(b->hdr.gridX0);
+	const float minZ = sg != nullptr ? sg->minZ : float(b->hdr.gridZ0);
+	const uint32_t* gridStart = sg != nullptr ? sg->start : b->cellStart;
+	const uint16_t* gridItems = sg != nullptr ? sg->items : b->cellItems;
+	const float invSc = 1.f / sc;
+	const float invCs = 1.f / cs;
 	const float maxX = minX + float(gw) * cs, maxZ = minZ + float(gh) * cs;
-	const float qfx = (from[0] - o[0]) / sc, qfz = (from[2] - o[2]) / sc;
-	const float qtx = (to[0] - o[0]) / sc, qtz = (to[2] - o[2]) / sc;
+	const float qfx = (from[0] - o[0]) * invSc, qfz = (from[2] - o[2]) * invSc;
+	const float qtx = (to[0] - o[0]) * invSc, qtz = (to[2] - o[2]) * invSc;
 	const float dxq = qtx - qfx, dzq = qtz - qfz;
 	float t0 = 0.f, t1 = 1.f;
 	auto clip = [&](float p, float q) {
@@ -1921,21 +2189,23 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 		return false;
 	const float ax = qfx + dxq * t0, az = qfz + dzq * t0;
 	const float bx = qfx + dxq * t1, bz = qfz + dzq * t1;
-	int cx = std::clamp(int(std::floor((ax - minX) / cs)), 0, gw - 1);
-	int cz = std::clamp(int(std::floor((az - minZ) / cs)), 0, gh - 1);
+	int cx = std::clamp(g3dsFloorI((ax - minX) * invCs), 0, gw - 1);
+	int cz = std::clamp(g3dsFloorI((az - minZ) * invCs), 0, gh - 1);
 	const float sdx = bx - ax, sdz = bz - az;
 	const int stepX = sdx > 0.f ? 1 : (sdx < 0.f ? -1 : 0);
 	const int stepZ = sdz > 0.f ? 1 : (sdz < 0.f ? -1 : 0);
 	const float INF = std::numeric_limits<float>::infinity();
-	const float deltaX = stepX != 0 ? std::fabs(cs / sdx) : INF;
-	const float deltaZ = stepZ != 0 ? std::fabs(cs / sdz) : INF;
+	const float invSdx = stepX != 0 ? 1.f / sdx : INF;
+	const float invSdz = stepZ != 0 ? 1.f / sdz : INF;
+	const float deltaX = stepX != 0 ? std::fabs(cs * invSdx) : INF;
+	const float deltaZ = stepZ != 0 ? std::fabs(cs * invSdz) : INF;
 	auto distToEdgeX = [&](int cell) {
-		if (stepX > 0) return (minX + float(cell + 1) * cs - ax) / sdx;
-		return (minX + float(cell) * cs - ax) / sdx;
+		if (stepX > 0) return (minX + float(cell + 1) * cs - ax) * invSdx;
+		return (minX + float(cell) * cs - ax) * invSdx;
 	};
 	auto distToEdgeZ = [&](int cell) {
-		if (stepZ > 0) return (minZ + float(cell + 1) * cs - az) / sdz;
-		return (minZ + float(cell) * cs - az) / sdz;
+		if (stepZ > 0) return (minZ + float(cell + 1) * cs - az) * invSdz;
+		return (minZ + float(cell) * cs - az) * invSdz;
 	};
 	float tMaxX = stepX != 0 ? distToEdgeX(cx) : INF;
 	float tMaxZ = stepZ != 0 ? distToEdgeZ(cz) : INF;
@@ -1943,8 +2213,8 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 	if (tMaxZ < 0.f) tMaxZ = 0.f;
 	for (int guard = 0; guard < gw + gh + 8; ++guard) {
 		const size_t ci = size_t(cx) * size_t(gh) + size_t(cz);
-		for (uint32_t k = b->cellStart[ci]; k < b->cellStart[ci + 1]; ++k) {
-			const uint16_t t = b->cellItems[k];
+		for (uint32_t k = gridStart[ci]; k < gridStart[ci + 1]; ++k) {
+			const uint16_t t = gridItems[k];
 			if (t < b->hdr.triangleCount) testTri(t);
 		}
 		if ((stepX == 0 || tMaxX > 1.f) && (stepZ == 0 || tMaxZ > 1.f)) break;
@@ -1960,6 +2230,9 @@ bool WorldCollisionCache::rayChunkSegment(uint32_t entryIndex, const float from[
 			tMaxZ += deltaZ;
 		}
 	}
+#ifdef __3DS__
+	gOgColTriTests += tested;
+#endif
 	return hit;
 }
 
@@ -1968,6 +2241,10 @@ bool WorldCollisionCache::ray(const float from[3], const float to[3], bool water
 	if (entries.empty()) return false;
 	std::vector<uint32_t>& cand = scratch;
 	gatherSegment(from, to, cand);
+#ifdef __3DS__
+	gOgColCandCount += cand.size();
+	++gOgColRayCalls;
+#endif
 	for (uint32_t ei : cand)
 		rayChunkSegment(ei, from, to, water, out);
 	return out.hasCol;
@@ -1975,6 +2252,7 @@ bool WorldCollisionCache::ray(const float from[3], const float to[3], bool water
 
 int WorldCollisionCache::rayCrossings(const float from[3], const float to[3], bool water) const {
 	if (entries.empty()) return 0;
+	if (from[0] == to[0] && from[1] == to[1] && from[2] == to[2]) return 0;
 	const float minX = std::min(from[0], to[0]), maxX = std::max(from[0], to[0]);
 	const float minZ = std::min(from[2], to[2]), maxZ = std::max(from[2], to[2]);
 	std::vector<uint32_t>& cand = scratch;
@@ -1994,11 +2272,14 @@ int WorldCollisionCache::rayCrossings(const float from[3], const float to[3], bo
 		if (water ? (b->hdr.flags & kBlobFlagWater) == 0 : (b->hdr.flags & kBlobFlagSolid) == 0) continue;
 		const float o[3] = {b->hdr.origin[0], b->hdr.origin[1], b->hdr.origin[2]};
 		const float sc = b->hdr.posScale;
+		const bool mixed = (b->hdr.flags & (kBlobFlagWater | kBlobFlagSolid)) == (kBlobFlagWater | kBlobFlagSolid);
 		for (uint32_t t = 0; t < b->hdr.triangleCount; ++t) {
-			const uint16_t mi = b->materials[t];
-			if (mi >= materials.size()) continue;
-			const bool isWater = materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER);
-			if (isWater != water) continue;
+			if (mixed) {
+				const uint16_t mi = b->materials[t];
+				if (mi >= materials.size()) continue;
+				const bool isWater = materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER);
+				if (isWater != water) continue;
+			}
 			const uint16_t i0 = b->indices[t * 3 + 0], i1 = b->indices[t * 3 + 1], i2 = b->indices[t * 3 + 2];
 			if (i0 >= b->hdr.vertexCount || i1 >= b->hdr.vertexCount || i2 >= b->hdr.vertexCount) continue;
 			const int16_t* p0 = &b->positions[size_t(i0) * 3];
@@ -2040,6 +2321,9 @@ bool WorldCollisionCache::capsule(float cx, float cy, float cz, float R, float h
 	const float lo = cy - halfH, hi = cy + halfH;
 	std::vector<uint32_t>& cand = scratch;
 	gatherBox(cx - R, cz - R, cx + R, cz + R, cand);
+#ifdef __3DS__
+	gOgColCapCand += cand.size();
+#endif
 	for (uint32_t ei : cand) {
 		const ChunkEntry& e = entries[ei];
 		if (e.bbMax[0] < cx - R || e.bbMin[0] > cx + R || e.bbMax[2] < cz - R || e.bbMin[2] > cz + R ||
@@ -2049,39 +2333,58 @@ bool WorldCollisionCache::capsule(float cx, float cy, float cz, float R, float h
 		Blob* b = loadBlob(ei);
 		if (b == nullptr) continue;
 		if ((b->hdr.flags & kBlobFlagSolid) == 0) continue;
+#ifdef __3DS__
+		++gOgColCapBlobs;
+#endif
 		const float o[3] = {b->hdr.origin[0], b->hdr.origin[1], b->hdr.origin[2]};
 		const float sc = b->hdr.posScale;
 		const float bx = cx - R, bX = cx + R;
 		const float bz = cz - R, bZ = cz + R;
 		const float by = lo - R, bY = hi + R;
+		const bool mixed = (b->hdr.flags & (kBlobFlagWater | kBlobFlagSolid)) == (kBlobFlagWater | kBlobFlagSolid);
 		// Conservative quantized bounds reject distant triangles with integer
 		// comparisons before converting vertices to world floats.
-		const int qx0i = int(std::floor((double(bx) - o[0]) / sc)) - 2;
-		const int qx1i = int(std::ceil ((double(bX) - o[0]) / sc)) + 2;
-		const int qz0i = int(std::floor((double(bz) - o[2]) / sc)) - 2;
-		const int qz1i = int(std::ceil ((double(bZ) - o[2]) / sc)) + 2;
-		const int qy0i = int(std::floor((double(by) - o[1]) / sc)) - 2;
-		const int qy1i = int(std::ceil ((double(bY) - o[1]) / sc)) + 2;
-		const float qminX = (cx - R - o[0]) / sc, qmaxX = (cx + R - o[0]) / sc;
-		const float qminZ = (cz - R - o[2]) / sc, qmaxZ = (cz + R - o[2]) / sc;
-		int c0x = int(std::floor((qminX - float(b->hdr.gridX0)) / b->hdr.gridCell));
-		int c1x = int(std::floor((qmaxX - float(b->hdr.gridX0)) / b->hdr.gridCell));
-		int c0z = int(std::floor((qminZ - float(b->hdr.gridZ0)) / b->hdr.gridCell));
-		int c1z = int(std::floor((qmaxZ - float(b->hdr.gridZ0)) / b->hdr.gridCell));
-		c0x = std::clamp(c0x, 0, int(b->hdr.gridW) - 1);
-		c1x = std::clamp(c1x, 0, int(b->hdr.gridW) - 1);
-		c0z = std::clamp(c0z, 0, int(b->hdr.gridH) - 1);
-		c1z = std::clamp(c1z, 0, int(b->hdr.gridH) - 1);
+		const float invSc = 1.f / sc;
+		const int qx0i = g3dsFloorI((bx - o[0]) * invSc) - 2;
+		const int qx1i = g3dsCeilI((bX - o[0]) * invSc) + 2;
+		const int qz0i = g3dsFloorI((bz - o[2]) * invSc) - 2;
+		const int qz1i = g3dsCeilI((bZ - o[2]) * invSc) + 2;
+		const int qy0i = g3dsFloorI((by - o[1]) * invSc) - 2;
+		const int qy1i = g3dsCeilI((bY - o[1]) * invSc) + 2;
+		const float qminX = (bx - o[0]) * invSc, qmaxX = (bX - o[0]) * invSc;
+		const float qminZ = (bz - o[2]) * invSc, qmaxZ = (bZ - o[2]) * invSc;
+		SubGrid* sg = ensureSubGrid(b);
+		const int gw = sg != nullptr ? sg->w : int(b->hdr.gridW);
+		const int gh = sg != nullptr ? sg->h : int(b->hdr.gridH);
+		const float cell = sg != nullptr ? sg->cell : b->hdr.gridCell;
+		const float invCell = 1.f / cell;
+		const float gx0 = sg != nullptr ? sg->minX : float(b->hdr.gridX0);
+		const float gz0 = sg != nullptr ? sg->minZ : float(b->hdr.gridZ0);
+		const uint32_t* gridStart = sg != nullptr ? sg->start : b->cellStart;
+		const uint16_t* gridItems = sg != nullptr ? sg->items : b->cellItems;
+		int c0x = g3dsFloorI((qminX - gx0) * invCell);
+		int c1x = g3dsFloorI((qmaxX - gx0) * invCell);
+		int c0z = g3dsFloorI((qminZ - gz0) * invCell);
+		int c1z = g3dsFloorI((qmaxZ - gz0) * invCell);
+		c0x = std::clamp(c0x, 0, gw - 1);
+		c1x = std::clamp(c1x, 0, gw - 1);
+		c0z = std::clamp(c0z, 0, gh - 1);
+		c1z = std::clamp(c1z, 0, gh - 1);
 		for (int gx = c0x; gx <= c1x; ++gx) {
 			for (int gz = c0z; gz <= c1z; ++gz) {
-				const uint32_t ci = uint32_t(gx) * uint32_t(b->hdr.gridH) + uint32_t(gz);
-				const uint32_t e0 = b->cellStart[ci], e1 = b->cellStart[ci + 1];
+				const uint32_t ci = uint32_t(gx) * uint32_t(gh) + uint32_t(gz);
+				const uint32_t e0 = gridStart[ci], e1 = gridStart[ci + 1];
 				for (uint32_t k = e0; k < e1; ++k) {
-					const uint16_t t = b->cellItems[k];
+					const uint16_t t = gridItems[k];
 					if (t >= b->hdr.triangleCount) continue;
-					const uint16_t mi = b->materials[t];
-					if (mi >= materials.size()) continue;
-					if (materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER)) continue;
+#ifdef __3DS__
+					++gOgColCapLoop;
+#endif
+					if (mixed) {
+						const uint16_t mi = b->materials[t];
+						if (mi >= materials.size()) continue;
+						if (materials[mi].group == uint32_t(zenkit::MaterialGroup::WATER)) continue;
+					}
 					const uint16_t i0 = b->indices[t * 3 + 0], i1 = b->indices[t * 3 + 1], i2 = b->indices[t * 3 + 2];
 					if (i0 >= b->hdr.vertexCount || i1 >= b->hdr.vertexCount || i2 >= b->hdr.vertexCount) continue;
 					const int16_t* p0 = &b->positions[size_t(i0) * 3];
@@ -2114,6 +2417,9 @@ bool WorldCollisionCache::capsule(float cx, float cy, float cz, float R, float h
 					const float a[3] = {x0, y0, z0};
 					const float bb[3] = {x1, y1, z1};
 					const float c[3] = {x2, y2, z2};
+#ifdef __3DS__
+					++gOgColCapTris;
+#endif
 					if (capsuleTri(cx, cy, cz, lo, hi, R, a, bb, c, outN)) return true;
 				}
 			}
@@ -2140,22 +2446,43 @@ bool WorldCollisionCache::waterSurface(float x, float y, float z, float stepHeig
 		const float o[3] = {b->hdr.origin[0], b->hdr.origin[1], b->hdr.origin[2]};
 		const float sc = b->hdr.posScale;
 		const float qx = (x - o[0]) / sc, qz = (z - o[2]) / sc;
-		const int cx = int(std::floor((qx - float(b->hdr.gridX0)) / b->hdr.gridCell));
-		const int cz = int(std::floor((qz - float(b->hdr.gridZ0)) / b->hdr.gridCell));
+		const int cx = g3dsFloorI((qx - float(b->hdr.gridX0)) / b->hdr.gridCell);
+		const int cz = g3dsFloorI((qz - float(b->hdr.gridZ0)) / b->hdr.gridCell);
 		if (cx < 0 || cz < 0 || cx >= int(b->hdr.gridW) || cz >= int(b->hdr.gridH)) continue;
-		const uint32_t ci = uint32_t(cx) * uint32_t(b->hdr.gridH) + uint32_t(cz);
-		const uint32_t e0 = b->cellStart[ci], e1 = b->cellStart[ci + 1];
 		const float margin = b->rayMargin;
-		const int qx0i = margin > 0.f ? int(std::floor((double(x - margin) - o[0]) / sc)) - 2 : 0;
-		const int qx1i = margin > 0.f ? int(std::ceil ((double(x + margin) - o[0]) / sc)) + 2 : 0;
-		const int qz0i = margin > 0.f ? int(std::floor((double(z - margin) - o[2]) / sc)) - 2 : 0;
-		const int qz1i = margin > 0.f ? int(std::ceil ((double(z + margin) - o[2]) / sc)) + 2 : 0;
+		const bool mixed = (b->hdr.flags & (kBlobFlagWater | kBlobFlagSolid)) == (kBlobFlagWater | kBlobFlagSolid);
+		const float invSc = 1.f / sc;
+		const int qx0i = margin > 0.f ? g3dsFloorI((x - margin - o[0]) * invSc) - 2 : 0;
+		const int qx1i = margin > 0.f ? g3dsCeilI((x + margin - o[0]) * invSc) + 2 : 0;
+		const int qz0i = margin > 0.f ? g3dsFloorI((z - margin - o[2]) * invSc) - 2 : 0;
+		const int qz1i = margin > 0.f ? g3dsCeilI((z + margin - o[2]) * invSc) + 2 : 0;
+		SubGrid* sg = margin > 0.f ? ensureSubGrid(b) : nullptr;
+		int c0x = cx, c1x = cx, c0z = cz, c1z = cz, ghLoop = int(b->hdr.gridH);
+		const uint32_t* gridStart = b->cellStart;
+		const uint16_t* gridItems = b->cellItems;
+		if (sg != nullptr) {
+			const int f = sg->w / int(b->hdr.gridW);
+			const float mq = margin / sc + 1.f;
+			c0x = std::clamp(g3dsFloorI((qx - mq - sg->minX) / sg->cell), cx * f, cx * f + f - 1);
+			c1x = std::clamp(g3dsFloorI((qx + mq - sg->minX) / sg->cell), cx * f, cx * f + f - 1);
+			c0z = std::clamp(g3dsFloorI((qz - mq - sg->minZ) / sg->cell), cz * f, cz * f + f - 1);
+			c1z = std::clamp(g3dsFloorI((qz + mq - sg->minZ) / sg->cell), cz * f, cz * f + f - 1);
+			ghLoop = sg->h;
+			gridStart = sg->start;
+			gridItems = sg->items;
+		}
+		for (int gx = c0x; gx <= c1x; ++gx) {
+		for (int gz = c0z; gz <= c1z; ++gz) {
+		const uint32_t ci = uint32_t(gx) * uint32_t(ghLoop) + uint32_t(gz);
+		const uint32_t e0 = gridStart[ci], e1 = gridStart[ci + 1];
 		for (uint32_t k = e0; k < e1; ++k) {
-			const uint16_t t = b->cellItems[k];
+			const uint16_t t = gridItems[k];
 			if (t >= b->hdr.triangleCount) continue;
-			const uint16_t mi = b->materials[t];
-			if (mi >= materials.size()) continue;
-			if (materials[mi].group != uint32_t(zenkit::MaterialGroup::WATER)) continue;
+			if (mixed) {
+				const uint16_t mi = b->materials[t];
+				if (mi >= materials.size()) continue;
+				if (materials[mi].group != uint32_t(zenkit::MaterialGroup::WATER)) continue;
+			}
 			const uint16_t i0 = b->indices[t * 3 + 0], i1 = b->indices[t * 3 + 1], i2 = b->indices[t * 3 + 2];
 			if (i0 >= b->hdr.vertexCount || i1 >= b->hdr.vertexCount || i2 >= b->hdr.vertexCount) continue;
 			const int16_t* p0 = &b->positions[size_t(i0) * 3];
@@ -2179,32 +2506,29 @@ bool WorldCollisionCache::waterSurface(float x, float y, float z, float stepHeig
 			if (margin > 0.f &&
 			    (std::max(z0, std::max(z1, z2)) < z - margin || std::min(z0, std::min(z1, z2)) > z + margin))
 				continue;
-			const float a[3] = {x0, o[1] + p0[1] * sc, z0};
-			const float bb[3] = {x1, o[1] + p1[1] * sc, z1};
-			const float c[3] = {x2, o[1] + p2[1] * sc, z2};
-			const float ymin = std::min(a[1], std::min(bb[1], c[1]));
-			const float ymax = std::max(a[1], std::max(bb[1], c[1]));
+			const float y0 = o[1] + p0[1] * sc;
+			const float y1 = o[1] + p1[1] * sc;
+			const float y2 = o[1] + p2[1] * sc;
+			const float ymin = std::min(y0, std::min(y1, y2));
+			const float ymax = std::max(y0, std::max(y1, y2));
 			if (ymin > ty || ymax < sy) continue;
-			float ab[3] = {bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]};
-			float ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-			float n[3];
-			vcross(ab, ac, n);
-			if (std::fabs(n[1]) < 1e-9f) continue;
-			const float wy = a[1] - (n[0] * (x - a[0]) + n[2] * (z - a[2])) / n[1];
+			const float abx = x1 - x0, abz = z1 - z0;
+			const float acx = x2 - x0, acz = z2 - z0;
+			const float D = abx * acz - abz * acx;
+			if (std::fabs(D) < 1e-9f) continue;
+			const float dxa = x - x0, dza = z - z0;
+			const float invD = 1.f / D;
+			const float w1 = (dxa * acz - acx * dza) * invD;
+			const float w2 = (abx * dza - abz * dxa) * invD;
+			const float w0 = 1.f - w1 - w2;
+			if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+			const float wy = w0 * y0 + w1 * y1 + w2 * y2;
 			if (wy < sy || wy > ty || wy >= bestY) continue;
-			const float da = n[0] * (x - a[0]) + n[1] * (sy - a[1]) + n[2] * (z - a[2]);
-			if (da <= 0.f) continue;
-			const float pt[3] = {x, wy, z};
-			const float a0[3] = {a[0] - pt[0], a[1] - pt[1], a[2] - pt[2]};
-			const float b0[3] = {bb[0] - pt[0], bb[1] - pt[1], bb[2] - pt[2]};
-			const float c0[3] = {c[0] - pt[0], c[1] - pt[1], c[2] - pt[2]};
-			float cp0[3], cp1[3], cp2[3];
-			vcross(a0, b0, cp0); vcross(b0, c0, cp1); vcross(c0, a0, cp2);
-			const float nl2 = vdot(n, n);
-			const float tol = -1e-4f * nl2;
-			if (vdot(cp0, n) < tol || vdot(cp1, n) < tol || vdot(cp2, n) < tol) continue;
+			if ((-D) * (sy - wy) <= 0.f) continue;
 			bestY = wy;
 			found = true;
+		}
+		}
 		}
 	}
 	if (!found) return false;

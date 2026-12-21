@@ -53,6 +53,7 @@ bool World::open(Pak* pak, u32 entryHash) {
 	          u64(e->size) == sizeof(WorldHeader) + matBytes + texBytes + portalBytes + ladderBytes + chunkBytes + tierBytes;
 	if (ok) {
 		_materials = static_cast<WorldMaterial*>(malloc(size_t(matBytes) + 1));
+		_matFlags = static_cast<u16*>(malloc(size_t(_hdr.materialCount) * sizeof(u16) + 1));
 		_textures = static_cast<u32*>(malloc(size_t(texBytes) + 1));
 		_portals = static_cast<WorldPortal*>(malloc(size_t(portalBytes) + 1));
 		_ladders = static_cast<WorldLadder*>(malloc(size_t(ladderBytes) + 1));
@@ -63,12 +64,13 @@ bool World::open(Pak* pak, u32 entryHash) {
 		_order = static_cast<u32*>(malloc((size_t(_hdr.chunkCount) + 1) * sizeof(u32)));
 		_orderKey = static_cast<float*>(malloc((size_t(_hdr.chunkCount) + 1) * sizeof(float)));
 		_tier = tierBytes ? static_cast<u8*>(malloc(size_t(tierBytes))) : nullptr;
-		ok = _materials && _textures && _portals && _ladders && _chunks && _loaded && _tex && _resident && _order &&
+		ok = _materials && _matFlags && _textures && _portals && _ladders && _chunks && _loaded && _tex && _resident && _order &&
 		     _orderKey && (_tier || !tierBytes);
 	}
 	if (ok) {
 		const u8* p = blob + sizeof(WorldHeader);
 		memcpy(_materials, p, size_t(matBytes));
+		for (u32 i = 0; i < _hdr.materialCount; ++i) _matFlags[i] = _materials[i].flags;
 		p += matBytes;
 		memcpy(_textures, p, size_t(texBytes));
 		p += texBytes;
@@ -130,6 +132,7 @@ void World::close() {
 	}
 	_solidNext = 0;
 	free(_materials);
+	free(_matFlags);
 	free(_textures);
 	free(_portals);
 	free(_ladders);
@@ -152,6 +155,7 @@ void World::close() {
 	_sunHdr = {};
 	freeGrid();
 	_materials = nullptr;
+	_matFlags = nullptr;
 	_textures = nullptr;
 	_portals = nullptr;
 	_ladders = nullptr;
@@ -176,6 +180,13 @@ static float aabbDistance(const float mn[3], const float mx[3], Vec3 c) {
 	const float dy = max(max(mn[1] - c.y, c.y - mx[1]), 0.0f);
 	const float dz = max(max(mn[2] - c.z, c.z - mx[2]), 0.0f);
 	return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+static float aabbDistanceSq(const float mn[3], const float mx[3], Vec3 c) {
+	const float dx = max(max(mn[0] - c.x, c.x - mx[0]), 0.0f);
+	const float dy = max(max(mn[1] - c.y, c.y - mx[1]), 0.0f);
+	const float dz = max(max(mn[2] - c.z, c.z - mx[2]), 0.0f);
+	return dx * dx + dy * dy + dz * dz;
 }
 
 bool World::pointShown(Vec3 p, Vec3 eye, int& chunk, bool wasOn) const {
@@ -1816,6 +1827,11 @@ static float aabbFarDistance(const float mn[3], const float mx[3], Vec3 c) {
 	return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
+static float aabbFarDistanceSq(const float mn[3], const float mx[3], Vec3 c) {
+	const float dx = max(c.x - mn[0], mx[0] - c.x), dy = max(c.y - mn[1], mx[1] - c.y), dz = max(c.z - mn[2], mx[2] - c.z);
+	return dx * dx + dy * dy + dz * dz;
+}
+
 // Looks at the boxes of a chunk once; drawBatches() then knows of most
 // batches what to do without looking at them.
 void World::classify(const Loaded& l, u32 index, bool count) {
@@ -1823,27 +1839,60 @@ void World::classify(const Loaded& l, u32 index, bool count) {
 		Cluster& k = l.clusters[c];
 		if (k.bbMin[0] > k.bbMax[0]) {
 			_clusterState[c] = CLUSTER_OUT; // nothing in it
+			if (!_reflMode) {
+				k.stateCache = CLUSTER_OUT;
+				k.nearCache = 0.0f;
+				k.farCache = 0.0f;
+				k.cacheFrame = _drawFrame;
+			}
 			continue;
 		}
 		// Hidden from the camera's cell (the baked table) counts as out of view.
 		const bool hidden = _visRow && visHidden(index, c);
 		_stats.clustersHidden += count && hidden;
-		const int where = hidden ? 0 : _cfg.clusterCulling ? aabbFrustumClass(_frustum, k.bbMin, k.bbMax) : 1;
+		const float cx = (k.bbMin[0] + k.bbMax[0]) * 0.5f;
+		const float cy = (k.bbMin[1] + k.bbMax[1]) * 0.5f;
+		const float cz = (k.bbMin[2] + k.bbMax[2]) * 0.5f;
+		const float ex = (k.bbMax[0] - k.bbMin[0]) * 0.5f;
+		const float ey = (k.bbMax[1] - k.bbMin[1]) * 0.5f;
+		const float ez = (k.bbMax[2] - k.bbMin[2]) * 0.5f;
+		int where = 1;
+		if (hidden) {
+			where = 0;
+		} else if (_cfg.clusterCulling) {
+			for (int i = 0; i < 6; ++i) {
+				const float* pl = _frustum.p[i];
+				const float dist = pl[0] * cx + pl[1] * cy + pl[2] * cz + pl[3];
+				const float ext = std::fabs(pl[0]) * ex + std::fabs(pl[1]) * ey + std::fabs(pl[2]) * ez;
+				if (dist + ext < 0.0f) { where = 0; break; }
+				if (dist - ext < 0.0f) where = 2;
+			}
+		}
 		_clusterState[c] = where == 0 ? u8(CLUSTER_OUT) : where == 1 ? u8(CLUSTER_IN) : u8(CLUSTER_PARTLY);
 		_stats.clustersTested += count;
 		_stats.clustersCulled += count && where == 0 && !hidden;
 		// (Also out of view: whether its objects are within their distance is
 		// kept up to date there too, so that turning the view finds them as
 		// they should be, not dissolving in.)
-		_clusterNear[c] = aabbDistance(k.bbMin, k.bbMax, _camera);
+		const float dx = std::fabs(_camera.x - cx), dy = std::fabs(_camera.y - cy), dz = std::fabs(_camera.z - cz);
+		const float ndx = max(dx - ex, 0.0f), ndy = max(dy - ey, 0.0f), ndz = max(dz - ez, 0.0f);
+		_clusterNear[c] = ndx * ndx + ndy * ndy + ndz * ndz;
 		// Reflection uses the current LOD state, but must not advance or
 		// retarget the main camera's transitions (including mixFrame).
 		if (_reflMode) {
-			if (where != 0) _clusterFar[c] = aabbFarDistance(k.bbMin, k.bbMax, _camera);
+			if (where != 0) {
+				const float fx = dx + ex, fy = dy + ey, fz = dz + ez;
+				_clusterFar[c] = fx * fx + fy * fy + fz * fz;
+			}
 			continue;
 		}
+		k.stateCache = _clusterState[c];
+		k.nearCache = _clusterNear[c];
+		k.farCache = 0.0f;
+		k.cacheFrame = _drawFrame;
 		// Far enough from the camera for the stand-ins (a cluster's own distance: a chunk is 40 m wide).
-		bool wantLod = l.hasLod && _cfg.lodDistance > 0.0f && _clusterNear[c] > (k.lod ? _cfg.lodDistance * _cfg.lodHysteresis : _cfg.lodDistance);
+		const float lodLimit = k.lod ? _cfg.lodDistance * _cfg.lodHysteresis : _cfg.lodDistance;
+		bool wantLod = l.hasLod && _cfg.lodDistance > 0.0f && _clusterNear[c] > lodLimit * lodLimit;
 		// Near enough for the full batches, but their textures have not come: the stand-ins stay (a chunk shows white, or
 		// its mean colours, until then). At most a few seconds: a texture that never comes must not keep them for ever.
 		if (l.hasLod && _cfg.lodDistance > 0.0f) {
@@ -1875,12 +1924,52 @@ void World::classify(const Loaded& l, u32 index, bool count) {
 				k.lodMix = u8(max(int(k.lodMix) - _lodStep, 0));
 		}
 		if (where == 0) continue;
-		_clusterFar[c] = aabbFarDistance(k.bbMin, k.bbMax, _camera);
+		const float fx = dx + ex, fy = dy + ey, fz = dz + ez;
+		_clusterFar[c] = fx * fx + fy * fy + fz * fz;
+		k.farCache = _clusterFar[c];
 	}
 }
 
+bool World::restoreClassified(const Loaded& l) {
+	if (l.clusterCount == 0) return true;
+	if (l.clusters[0].cacheFrame != _drawFrame) return false;
+	for (u32 c = 0; c < l.clusterCount; ++c) {
+		const Cluster& k = l.clusters[c];
+		_clusterState[c] = k.stateCache;
+		_clusterNear[c] = k.nearCache;
+		_clusterFar[c] = k.farCache;
+	}
+	return true;
+}
+
+#ifdef __3DS__
+namespace {
+uint64_t gOgWdBatchCount = 0;
+uint64_t gOgWdClassifyCycles = 0;
+uint64_t gOgWdChunkCycles = 0;
+uint64_t gOgWdSampSetupCycles = 0;
+uint64_t gOgWdSampDrawCycles = 0;
+uint64_t gOgWdSampChunkCycles = 0;
+uint64_t gOgWdSampClassCycles = 0;
+uint32_t gOgWdSampDraws = 0;
+}
+#endif
+
 void World::drawBatches(Loaded& l, bool blended, int phase) {
+#ifdef __3DS__
+	gOgWdBatchCount += l.batchCount;
+	const bool sampFlush = ((_drawFrame % 60u) == 1u);
+#endif
 	const u32 ms = _timeMs;
+	float reachTab[DETAIL_COUNT][4];
+	for (u32 d = 0; d < DETAIL_COUNT; ++d) {
+		const float base = _cfg.detailDistance[d] * _cfg.detailScale;
+		reachTab[d][0] = base;
+		for (u32 b = 1; b < 4; ++b)
+			reachTab[d][b] = (_cfg.sizePixels > 0.0f)
+			    ? min(base, 2.0f * sizeBandRadius(u8(b)) * _cfg.focalPx / _cfg.sizePixels)
+			    : base;
+	}
 	bool transformSet = false;
 	// A chunk that was not drawn the frame before (it has just come into view,
 	// or just been loaded) shows its objects as they are, without dissolving;
@@ -1923,6 +2012,9 @@ void World::drawBatches(Loaded& l, bool blended, int phase) {
 	auto flush = [&]() {
 		gap = 0;
 		if (!runCount) return;
+#ifdef __3DS__
+		const uint64_t sf0 = sampFlush ? svcGetSystemTick() : 0;
+#endif
 		if (!transformSet) {
 			gfx::ChunkFx fx;
 			fx.occlusion = _fxOcclusion;
@@ -1991,7 +2083,18 @@ void World::drawBatches(Loaded& l, bool blended, int phase) {
 		} else {
 			gfx::setLamps(nullptr);
 		}
+#ifdef __3DS__
+		const uint64_t sd0 = sampFlush ? svcGetSystemTick() : 0;
+#endif
 		gfx::draw(l.mesh, runFirst, runCount);
+#ifdef __3DS__
+		if (sampFlush) {
+			const uint64_t sd1 = svcGetSystemTick();
+			gOgWdSampSetupCycles += sd0 - sf0;
+			gOgWdSampDrawCycles  += sd1 - sd0;
+			++gOgWdSampDraws;
+		}
+#endif
 		++_stats.drawCalls;
 		_stats.blendedDrawCalls += blended;
 		_stats.trianglesDrawn += runCount / 3;
@@ -1999,14 +2102,14 @@ void World::drawBatches(Loaded& l, bool blended, int phase) {
 	};
 	for (u32 b = 0; b < l.batchCount; ++b) {
 		Batch& batch = l.batches[b];
-		const WorldMaterial& m = _materials[batch.material];
-		if (((m.flags & MATF_TRANSLUCENT) != 0) != blended || batch.indexCount == 0) continue;
+		const u16 bflags = _matFlags[batch.material];
+		if (((bflags & MATF_TRANSLUCENT) != 0) != blended || batch.indexCount == 0) continue;
 		// Отражение: воду не рисуем вовсе, равно как и то, что целиком под её
 		// поверхностью (в зеркале видно только то, что над водой).
-		if (_reflMode && ((m.flags & MATF_WATER) || batch.bbMax[1] <= _reflWater)) continue;
+		if (_reflMode && ((bflags & MATF_WATER) || batch.bbMax[1] <= _reflWater)) continue;
 		// What sways is drawn after everything else: on the console it is a different vertex shader, and a change
 		// of shader between two draw calls costs more than the calls do.
-		if (phase != 0 && ((m.flags & MATF_WIND) != 0) != (phase == 2)) {
+		if (phase != 0 && ((bflags & MATF_WIND) != 0) != (phase == 2)) {
 			l.windBatches += phase == 1;
 			continue;
 		}
@@ -2028,15 +2131,21 @@ void World::drawBatches(Loaded& l, bool blended, int phase) {
 		if (batch.detail != DETAIL_ALWAYS && _clusterState[c] != CLUSTER_OUT) {
 			// Too far for its size? Mostly the box's distance says so already.
 			// What is drawn goes a little farther out than it comes in.
-			const float limit = detailReach(batch);
+			const float limit = reachTab[batch.detail][batch.band];
 			const float reach = batch.shown ? limit * _cfg.detailHysteresis : limit;
+			const float reach2 = reach * reach;
 			bool inRange = true;
-			if ((batch.detail == DETAIL_SMALL && batch.layer >= _cfg.smallLayers) || _clusterNear[c] > reach)
+			if ((batch.detail == DETAIL_SMALL && batch.layer >= _cfg.smallLayers) || _clusterNear[c] > reach2)
 				inRange = false;
-			else if (_clusterFar[c] > reach)
-				inRange = aabbDistance(batch.bbMin, batch.bbMax, _camera) <= reach;
+			else if (_clusterFar[c] > reach2) {
+				const float dx = max(max(batch.bbMin[0] - _camera.x, _camera.x - batch.bbMax[0]), 0.0f);
+				const float dy = max(max(batch.bbMin[1] - _camera.y, _camera.y - batch.bbMax[1]), 0.0f);
+				const float dz = max(max(batch.bbMin[2] - _camera.z, _camera.z - batch.bbMax[2]), 0.0f);
+				inRange = dx * dx + dy * dy + dz * dz <= reach2;
+			}
 			// (Counted where the size alone keeps it away: within its class's distance, beyond its band's.)
-			if (!inRange && batch.band && batch.shown == 0 && _clusterNear[c] <= _cfg.detailDistance[batch.detail] * _cfg.detailScale &&
+			const float detailLimit = _cfg.detailDistance[batch.detail] * _cfg.detailScale;
+			if (!inRange && batch.band && batch.shown == 0 && _clusterNear[c] <= detailLimit * detailLimit &&
 			    !(batch.detail == DETAIL_SMALL && batch.layer >= _cfg.smallLayers))
 				++_stats.sizeCulled;
 			const int target = inRange ? 255 : 0;
@@ -2054,9 +2163,10 @@ void World::drawBatches(Loaded& l, bool blended, int phase) {
 			visible = shown > 0;
 		} else if (batch.detail != DETAIL_ALWAYS) {
 			// Out of view: in or out at once, by the nearest point of the box.
-			const float limit = detailReach(batch);
+			const float limit = reachTab[batch.detail][batch.band];
+			const float lim = batch.shown ? limit * _cfg.detailHysteresis : limit;
 			const bool thinned = batch.detail == DETAIL_SMALL && batch.layer >= _cfg.smallLayers;
-			if (!_reflMode) batch.shown = !thinned && _clusterNear[c] <= (batch.shown ? limit * _cfg.detailHysteresis : limit) ? 255 : 0;
+			if (!_reflMode) batch.shown = !thinned && _clusterNear[c] <= lim * lim ? 255 : 0;
 		}
 		if (lodShare != 255) {
 			shown = u8(int(shown) * int(lodShare) / 255);
@@ -2072,8 +2182,8 @@ void World::drawBatches(Loaded& l, bool blended, int phase) {
 		if (visible && !blended) {
 			const u32 t = batch.indexCount / 3;
 			_stats.trisByDetail[batch.detail & 3u] += t;
-			const float nd = _clusterNear[c];
-			_stats.trisByDist[nd < 1200.0f ? 0 : nd < 2500.0f ? 1 : 2] += t;
+			const float nd2 = _clusterNear[c];
+			_stats.trisByDist[nd2 < 1200.0f * 1200.0f ? 0 : nd2 < 2500.0f * 2500.0f ? 1 : 2] += t;
 			if (batch.lodMode == BATCH_LOD_FAR_ONLY) _stats.lodTriangles += t;
 		}
 		const bool contiguous = runCount && batch.material == runMaterial && batch.firstIndex == runFirst + runCount + gap;
@@ -2174,7 +2284,13 @@ void World::draw(const Mat4& viewProj, Vec3 camera, u32 timeMs, bool reflection,
 	_stats.clustersHidden = 0;
 	_visible = 0;
 	if (!_pak) return;
+#ifdef __3DS__
+	const double wt0 = sys::timeMs();
+#endif
 	updateVisibility(camera);
+#ifdef __3DS__
+	const double wtVis = sys::timeMs();
+#endif
 
 	_frustum = frustumFromViewProj(viewProj);
 	const Frustum whole = _frustum;
@@ -2253,7 +2369,18 @@ void World::draw(const Mat4& viewProj, Vec3 camera, u32 timeMs, bool reflection,
 		_orderKey[k] = d;
 	}
 	_visible = n;
+#ifdef __3DS__
+	const double wtSort = sys::timeMs();
+	uint64_t wtBatch0 = gOgWdBatchCount;
+#endif
 
+	const bool sampFrame = ((_drawFrame % 60u) == 1u);
+#ifdef __3DS__
+	if (sampFrame) {
+		gOgWdSampSetupCycles = gOgWdSampDrawCycles = gOgWdSampChunkCycles = gOgWdSampClassCycles = 0;
+		gOgWdSampDraws = 0;
+	}
+#endif
 	const float band = edgeBand();
 	for (u32 k = 0; k < n; ++k) {
 		Loaded& l = _loaded[_order[k]];
@@ -2263,21 +2390,77 @@ void World::draw(const Mat4& viewProj, Vec3 camera, u32 timeMs, bool reflection,
 			if (left < band) l.edgeShare = u8(clamp(left / band, 0.0f, 1.0f) * 255.0f);
 		}
 		_stats.chunksEdgeFading += l.edgeShare != 255;
+#ifdef __3DS__
+		const uint64_t ct0 = svcGetSystemTick();
+#endif
 		classify(l, _order[k], true);
+#ifdef __3DS__
+		const uint64_t ct1 = svcGetSystemTick();
+		gOgWdClassifyCycles += ct1 - ct0;
+		if (sampFrame) gOgWdSampClassCycles += ct1 - ct0;
+		const uint64_t bt0 = svcGetSystemTick();
+#endif
 		drawBatches(l, false, 1);
+#ifdef __3DS__
+		const uint64_t bt1 = svcGetSystemTick();
+		gOgWdChunkCycles += bt1 - bt0;
+		if (sampFrame) gOgWdSampChunkCycles += bt1 - bt0;
+#endif
 		++_stats.chunksDrawn;
 		_stats.trianglesInChunks += l.triangles;
 	}
 	// The colour-only far layer has no material flags to exclude its water.
 	// Stage 1 reflects resident geometry only, rather than reflecting water into itself.
+#ifdef __3DS__
+	const double wtPass1 = sys::timeMs();
+#endif
 	if (!_reflMode && farActive()) drawFar(whole);
+#ifdef __3DS__
+	const double wtFar = sys::timeMs();
+#endif
 	for (u32 k = 0; k < n; ++k) {
 		Loaded& l = _loaded[_order[k]];
 		if (!l.windBatches) continue;
-		// The shared cluster arrays still hold the last chunk of the first pass: classify this one again.
-		classify(l, _order[k], false);
+		// The shared cluster arrays still hold the last chunk of the first pass: restore this one's cached state.
+		if (!restoreClassified(l)) classify(l, _order[k], false);
 		drawBatches(l, false, 2);
 	}
+#ifdef __3DS__
+	const double wtEnd = sys::timeMs();
+	if (!_reflMode) {
+		static double aVis=0, aSort=0, aP1=0, aWind=0, aFar=0, aAll=0;
+		static uint32_t aN=0;
+		static uint64_t aBatches=0, aClassCyc=0, aChunkCyc=0;
+		static uint64_t aChunks=0, aDC=0, aCull=0, aMerge=0, aLamp=0, aFade=0, aSizeCull=0, aClusters=0, aClCull=0;
+		aVis += wtVis-wt0; aSort += wtSort-wtVis; aP1 += wtPass1-wtSort;
+		aWind += wtEnd-wtFar; aFar += wtFar-wtPass1;
+		aChunks += _stats.chunksDrawn; aDC += _stats.drawCalls;
+		aCull += _stats.batchesCulled; aMerge += _stats.batchesMerged;
+		aLamp += _stats.lampDrawCalls; aFade += _stats.batchesFading; aSizeCull += _stats.sizeCulled;
+		aClusters += _stats.clustersTested; aClCull += _stats.clustersCulled;
+		aBatches += gOgWdBatchCount-wtBatch0;
+		aClassCyc += gOgWdClassifyCycles; aChunkCyc += gOgWdChunkCycles;
+		gOgWdClassifyCycles = gOgWdChunkCycles = 0;
+		aAll += wtEnd-wt0;
+		if (++aN >= 60) {
+			const double inv = 1.0/double(aN);
+			const double cyc = 1.0/(268000.0*double(aN));
+			const double scyc = 1.0 / 268000.0;
+			PortEngine::ogDiag("runtime.wdraw vis=%.2f sort=%.2f p1=%.2f wind=%.2f far=%.2f all=%.2f batches=%.0f chunk=%.2f classify=%.2f ch=%.0f dc=%.0f cull=%.0f merge=%.0f lamp=%.0f fade=%.0f scull=%.0f cl=%.0f clcull=%.0f sChunk=%.2f sClass=%.2f sSetup=%.2f sDraw=%.2f sN=%u",
+			                   aVis*inv, aSort*inv, aP1*inv, aWind*inv, aFar*inv, aAll*inv,
+			                   double(aBatches)*inv, double(aChunkCyc)*cyc, double(aClassCyc)*cyc,
+			                   double(aChunks)*inv, double(aDC)*inv, double(aCull)*inv, double(aMerge)*inv,
+			                   double(aLamp)*inv, double(aFade)*inv, double(aSizeCull)*inv,
+			                   double(aClusters)*inv, double(aClCull)*inv,
+			                   double(gOgWdSampChunkCycles)*scyc, double(gOgWdSampClassCycles)*scyc,
+			                   double(gOgWdSampSetupCycles)*scyc, double(gOgWdSampDrawCycles)*scyc,
+			                   unsigned(gOgWdSampDraws));
+			aVis=aSort=aP1=aWind=aFar=aAll=0; aN=0; aBatches=0;
+			aClassCyc=aChunkCyc=0;
+			aChunks=aDC=aCull=aMerge=aLamp=aFade=aSizeCull=aClusters=aClCull=0;
+		}
+	}
+#endif
 }
 
 void World::grassFx(const float origin[3], gfx::ChunkFx& fx) const {
@@ -2401,7 +2584,7 @@ void World::drawBlended() {
 	for (u32 k = _visible; k-- > 0;) {
 		Loaded& l = _loaded[_order[k]];
 		if (!l.mesh || !l.hasBlended) continue;
-		classify(l, _order[k], false);
+		if (!restoreClassified(l)) classify(l, _order[k], false);
 		drawBatches(l, true);
 	}
 }

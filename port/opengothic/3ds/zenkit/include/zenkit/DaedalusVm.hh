@@ -12,7 +12,9 @@
 #include <stack>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace zenkit {
@@ -80,8 +82,7 @@ namespace zenkit {
 		DaedalusInstance* context = nullptr;
 		DaedalusSymbol*   sym     = nullptr;
 		std::shared_ptr<DaedalusInstance> inst;
-		std::int32_t ival = 0;
-		float        fval = 0.0f;
+		union { std::int32_t ival = 0; float fval; };
 		std::uint16_t index {0};
 		std::uint8_t  kind  {K_Int};
 #else
@@ -337,6 +338,95 @@ namespace zenkit {
 			sym->set_instance(instance);
 		}
 
+#ifdef __3DS__
+		struct FastRef {
+			DaedalusSymbol* sym;
+			std::uint16_t   index;
+			DaedalusInstance* context;
+		};
+
+		__attribute__((always_inline)) inline void pushIntFast(std::int32_t value) {
+			if (_m_stack_ptr == stack_size) { push_int(value); return; }
+			auto& f = _m_stack[_m_stack_ptr++];
+			f.kind    = DaedalusStackFrame::K_Int;
+			f.ival    = value;
+		}
+		__attribute__((always_inline)) inline void pushFloatFast(float value) {
+			if (_m_stack_ptr == stack_size) { push_float(value); return; }
+			auto& f = _m_stack[_m_stack_ptr++];
+			f.kind    = DaedalusStackFrame::K_Float;
+			f.fval    = value;
+		}
+		__attribute__((always_inline)) inline void pushInstanceFast(std::shared_ptr<DaedalusInstance> value) {
+			if (_m_stack_ptr == stack_size) { push_instance(std::move(value)); return; }
+			auto& f = _m_stack[_m_stack_ptr++];
+			f.context = nullptr;
+			f.sym     = nullptr;
+			f.kind    = DaedalusStackFrame::K_Inst;
+			f.inst    = std::move(value);
+		}
+		__attribute__((always_inline)) inline void pushRefFast(DaedalusSymbol* value, std::uint8_t index = 0) {
+			if (_m_stack_ptr == stack_size) { push_reference(value, index); return; }
+			auto& f = _m_stack[_m_stack_ptr++];
+			f.context = _m_instance.get();
+			f.sym     = value;
+			f.index   = index;
+			f.kind    = DaedalusStackFrame::K_Ref;
+		}
+		__attribute__((always_inline)) inline std::int32_t popIntFast() {
+			if (_m_stack_ptr != 0) {
+				auto& v = _m_stack[_m_stack_ptr - 1];
+				if (v.kind == DaedalusStackFrame::K_Int) {
+					--_m_stack_ptr;
+					return v.ival;
+				}
+				if (v.kind == DaedalusStackFrame::K_Ref) {
+					auto* s = v.sym;
+					if (!s->is_member() || v.context != nullptr) {
+						--_m_stack_ptr;
+						return s->getIntFast(v.index, v.context);
+					}
+				}
+			}
+			return pop_int();
+		}
+		__attribute__((always_inline)) inline float popFloatFast() {
+			if (_m_stack_ptr != 0) {
+				auto& v = _m_stack[_m_stack_ptr - 1];
+				if (v.kind == DaedalusStackFrame::K_Float) {
+					--_m_stack_ptr;
+					return v.fval;
+				}
+				if (v.kind == DaedalusStackFrame::K_Int) {
+					--_m_stack_ptr;
+					float r = 0.0f;
+					std::memcpy(&r, &v.ival, sizeof(r));
+					return r;
+				}
+				if (v.kind == DaedalusStackFrame::K_Ref) {
+					auto* s = v.sym;
+					if (!s->is_member() || v.context != nullptr) {
+						--_m_stack_ptr;
+						return s->getFloatFast(v.index, v.context);
+					}
+				}
+			}
+			return pop_float();
+		}
+		[[nodiscard]] FastRef popRefSlow();
+		__attribute__((always_inline)) inline FastRef popRefFast() {
+			if (_m_stack_ptr != 0) {
+				auto& v = _m_stack[_m_stack_ptr - 1];
+				if (v.kind == DaedalusStackFrame::K_Ref) {
+					--_m_stack_ptr;
+					auto* s = v.sym;
+					if (s == _m_temporary_strings) mark_free_string(v.index);
+					return {s, v.index, v.context};
+				}
+			}
+			return popRefSlow();
+		}
+#endif
 		ZKAPI void push_int(std::int32_t value);
 		ZKAPI void push_float(float value);
 		ZKAPI void push_instance(std::shared_ptr<DaedalusInstance> value);
@@ -612,6 +702,13 @@ namespace zenkit {
 			_m_function_overrides[sym->address()] = [callback](DaedalusVm& machine) { callback(machine); };
 		}
 
+		// 3DS: low-overhead raw overrides. The callback receives the opaque user
+		// pointer registered here, so no std::function/tuple argument wrapper is
+		// built per call.
+		using RawOverrideFn = void (*)(DaedalusVm&, void*);
+		void override_function_raw(std::string_view name, RawOverrideFn callback, void* user);
+		void override_function_raw_naked(std::string_view name, RawOverrideFn callback, void* user);
+
 		/// \brief Overrides a function in Daedalus code with an external definition.
 		///
 		/// Same as #override_function(std::string_view, std::function). This method is here to bypass a template
@@ -729,11 +826,20 @@ namespace zenkit {
 		                      DaedalusSymbol* ref,
 		                      uint16_t index,
 		                      std::string_view value);
+#ifdef __3DS__
+		ZKAPI void set_int_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context, std::int32_t value);
+		ZKAPI void set_float_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context, float value);
+		ZKAPI void set_string_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context, std::string_view value);
+		[[nodiscard]] ZKAPI std::int32_t get_int_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context) const;
+#endif
 
 	protected:
 		/// \brief Runs the instruction at the current program counter and advances it properly.
 		/// \return false, the instruction executed was a op_return instruction, otherwise true.
 		ZKINT bool exec();
+#ifdef __3DS__
+		ZKINT bool runLoop(std::size_t baseDepth);
+#endif
 
 		/// \brief Validates the given address and jumps to it (sets the program counter).
 		/// \param address The address to jump to.
@@ -833,7 +939,7 @@ namespace zenkit {
 						                           std::string {r->_m_type->name()} + ", expected " + expected.name()};
 					}
 
-					if (*r->_m_type != expected) {
+					if (r->_m_type != &expected && *r->_m_type != expected) {
 						throw DaedalusVmException {"Popping instance of wrong type: " +
 						                           std::string {r->_m_type->name()} + ", expected " + expected.name()};
 					}
@@ -851,7 +957,7 @@ namespace zenkit {
 						                           std::string {r->_m_type->name()} + ", expected " + expected.name()};
 					}
 
-					if (*r->_m_type != expected) {
+					if (r->_m_type != &expected && *r->_m_type != expected) {
 						throw DaedalusVmException {"Popping instance of wrong type: " +
 						                           std::string {r->_m_type->name()} + ", expected " + expected.name()};
 					}
@@ -859,15 +965,31 @@ namespace zenkit {
 
 				return reinterpret_cast<T>(r.get());
 			} else if constexpr (std::same_as<float, T>) {
+#ifdef __3DS__
+				return popFloatFast();
+#else
 				return pop_float();
+#endif
 			} else if constexpr (std::same_as<std::int32_t, T>) {
+#ifdef __3DS__
+				return popIntFast();
+#else
 				return pop_int();
+#endif
 			} else if constexpr (std::same_as<bool, T>) {
+#ifdef __3DS__
+				return popIntFast() != 0;
+#else
 				return pop_int() != 0;
+#endif
 			} else if constexpr (std::same_as<std::string_view, T>) {
 				return pop_string();
 			} else if constexpr (std::same_as<DaedalusSymbol*, T>) {
+#ifdef __3DS__
+				return popRefFast().sym;
+#else
 				return std::get<0>(pop_reference());
+#endif
 			} else if constexpr (std::same_as<DaedalusFunction, T>) {
 				auto symbol_id = static_cast<uint32_t>(pop_int());
 
@@ -905,11 +1027,23 @@ namespace zenkit {
 			if constexpr (DaedalusInstancePointer<T>) {
 				push_instance(std::static_pointer_cast<DaedalusInstance>(v));
 			} else if constexpr (std::floating_point<T>) {
+#ifdef __3DS__
+				pushFloatFast(static_cast<float>(v));
+#else
 				push_float(static_cast<float>(v));
+#endif
 			} else if constexpr (std::convertible_to<std::int32_t, T>) {
+#ifdef __3DS__
+				pushIntFast(static_cast<std::int32_t>(v));
+#else
 				push_int(static_cast<std::int32_t>(v));
+#endif
 			} else if constexpr (std::same_as<DaedalusFunction, T>) {
+#ifdef __3DS__
+				pushIntFast(static_cast<std::int32_t>(v.value->index()));
+#else
 				push_int(static_cast<std::int32_t>(v.value->index()));
+#endif
 			} else if constexpr (std::same_as<T, std::string> || std::same_as<T, std::string_view>) {
 				push_string(v);
 			} else {
@@ -931,13 +1065,29 @@ namespace zenkit {
 		std::tuple<P, Px...> pop_values_for_external() {
 			// TODO: find a way to actually retain constref-ness of strings and instances through this chain of
 			//  tuple-making
+#ifdef __3DS__
+			std::tuple<P, Px...> out;
+			pop_values_impl(out, std::index_sequence_for<P, Px...>{});
+			return out;
+#else
 			if constexpr (sizeof...(Px) > 0) {
 				auto v = pop_values_for_external<Px...>();
 				return std::tuple_cat(std::make_tuple(pop_value_for_external<P>()), std::move(v));
 			} else {
 				return {pop_value_for_external<P>()};
 			}
+#endif
 		}
+
+#ifdef __3DS__
+		template <typename... P, std::size_t... I>
+		void pop_values_impl(std::tuple<P...>& out, std::index_sequence<I...>) {
+			constexpr std::size_t N = sizeof...(P);
+			((std::get<N - 1 - I>(out) =
+			      pop_value_for_external<std::tuple_element_t<N - 1 - I, std::tuple<P...>>>()),
+			 ...);
+		}
+#endif
 
 		template <typename R>
 		    requires(DaedalusInstancePointer<R> ||        //
@@ -1042,6 +1192,11 @@ namespace zenkit {
 		std::vector<DaedalusCallStackFrame> _m_call_stack;
 		std::unordered_map<DaedalusSymbol*, std::function<void(DaedalusVm&)>> _m_externals;
 		std::unordered_map<uint32_t, std::function<void(DaedalusVm&)>> _m_function_overrides;
+#ifdef __3DS__
+		struct RawOverrideEntry { RawOverrideFn fn; void* user; };
+		std::unordered_map<uint32_t, RawOverrideEntry> _m_raw_overrides;
+		std::uint32_t _m_override_gen {0};
+#endif
 		std::optional<std::function<void(DaedalusVm&, DaedalusSymbol&)>> _m_default_external {std::nullopt};
 		std::function<void(DaedalusSymbol&)> _m_access_trap;
 		std::optional<std::function<

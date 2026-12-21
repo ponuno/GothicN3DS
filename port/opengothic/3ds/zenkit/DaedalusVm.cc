@@ -7,16 +7,25 @@
 #include <utility>
 #ifdef __3DS__
 #include <Tempest/Log>
+#include <3ds.h>
 #include "og_diag.h"
+#include "sys.h"
 #ifdef G3DS_OG_PROFILE
 extern "C" double gOgExtMs = 0.0;
 extern "C" uint32_t gOgExtCount = 0;
 #endif
+namespace zenkit { extern std::uint64_t gOgInstrHit, gOgInstrMiss; }
+extern "C" std::uint64_t gOgMemPlain, gOgMemCb;
+extern "C" double gOgProfDmaMs;
 namespace {
 struct BlCacheEntry {
 	const void*     owner = nullptr;
 	std::uint32_t   addr  = 0;
 	zenkit::DaedalusSymbol* sym = nullptr;
+	std::function<void(zenkit::DaedalusVm&)>* over = nullptr;
+	zenkit::DaedalusVm::RawOverrideFn rawFn = nullptr;
+	void*           rawUser = nullptr;
+	std::size_t     overN = ~std::size_t(0);
 };
 constexpr std::uint32_t kBlCacheSize = 512;
 BlCacheEntry gBlCache[kBlCacheSize];
@@ -24,12 +33,208 @@ struct ExtCacheEntry {
 	const void*                             owner = nullptr;
 	zenkit::DaedalusSymbol*                 sym   = nullptr;
 	std::function<void(zenkit::DaedalusVm&)>* fn   = nullptr;
-#ifdef G3DS_OG_PROFILE
 	double                                  ms    = 0.0;
 	std::uint32_t                           count = 0;
-#endif
 };
 ExtCacheEntry gExtCache[kBlCacheSize];
+double gVmExtMs = 0.0;
+std::uint32_t gVmExtCalls = 0, gVmProfTicks = 0;
+std::uint64_t gVmInstr = 0, gVmInstrBase = 0;
+std::uint32_t gOpCount[256] = {};
+double gOvrMs = 0.0;
+std::uint32_t gOvrCalls = 0;
+struct OvrProfEntry {
+	std::uint32_t addr = 0;
+	std::uint32_t calls = 0;
+	double        ms = 0.0;
+	char          name[28] = {};
+};
+OvrProfEntry gOvrProf[256];
+double gOvrStackStart[64];
+double gOvrStackChild[64];
+int    gOvrDepth = 0;
+struct FnProfEntry {
+	const zenkit::DaedalusSymbol* sym = nullptr;
+	uint64_t instr = 0;
+	double   ms = 0.0;
+	uint32_t calls = 0;
+	char     name[28] = {};
+};
+constexpr int kFnProfSize = 512;
+FnProfEntry gFnProf[kFnProfSize];
+double gFnChild[64];
+int    gFnDepth = 0;
+bool     gProfActive = false;
+uint32_t gProfFrameCount = 0;
+double   gProfStart[64] = {};
+double   gProfChild[64] = {};
+int      gProfDepth = 0;
+void profAdd(uint32_t key, const zenkit::DaedalusSymbol* sym, double selfMs) {
+	if(sym==nullptr || gProfDepth>=64) return;
+	uint32_t base = (key*2654435761u) & 255u;
+	for(int p=0;p<256;++p) {
+		auto& e = gOvrProf[(base+uint32_t(p))&255u];
+		if(e.calls==0 || e.addr==key) {
+			if(e.calls==0) {
+				e.addr = key;
+				const auto sv = sym->name();
+				const size_t n = sv.size()<sizeof(e.name)-1 ? sv.size() : sizeof(e.name)-1;
+				for(size_t k=0;k<n;++k) e.name[k]=sv.data()[k];
+				e.name[n]='\0';
+			}
+			++e.calls;
+			e.ms += selfMs;
+			return;
+		}
+	}
+}
+struct ProfScope {
+	uint32_t key;
+	const zenkit::DaedalusSymbol* sym;
+	bool on;
+	explicit ProfScope(uint32_t k, const zenkit::DaedalusSymbol* s)
+		: key(k), sym(s), on(gProfActive && gProfDepth<64) {
+		if(on) {
+			const int d = gProfDepth++;
+			gProfStart[d] = g3::sys::timeMs();
+			gProfChild[d] = 0.0;
+		}
+	}
+	~ProfScope() {
+		if(!on) return;
+		const int d = --gProfDepth;
+		const double dt = g3::sys::timeMs() - gProfStart[d];
+		if(d>0) gProfChild[d-1] += dt;
+		profAdd(key, sym, dt - gProfChild[d]);
+	}
+};
+}
+
+extern "C" void ogVmProfTick() {
+	if(gProfActive) {
+		gProfActive = false;
+		gProfFrameCount = 0;
+		PortEngine::ogDiag("runtime.vmprof dma=%.2f instr=%llu", gOgProfDmaMs, (unsigned long long)gVmInstr);
+		gVmInstr = 0;
+		for(int rank=0; rank<8; ++rank) {
+			int best = -1;
+			for(int i=0; i<256; ++i) {
+				if(gOpCount[i]==0) continue;
+				if(best<0 || gOpCount[i]>gOpCount[best]) best=i;
+			}
+			if(best<0) break;
+			PortEngine::ogDiag("runtime.vmop %d op=%d n=%u", rank, best, unsigned(gOpCount[best]));
+			gOpCount[best] = 0;
+		}
+		for(auto& v : gOpCount) v = 0;
+		for(int rank=0; rank<14; ++rank) {
+			int best = -1;
+			for(int i=0; i<256; ++i) {
+				if(gOvrProf[i].calls==0) continue;
+				if(best<0 || gOvrProf[i].ms>gOvrProf[best].ms) best=i;
+			}
+			if(best<0) break;
+			PortEngine::ogDiag("runtime.vmtop %d ms=%.3f n=%u %s", rank,
+			                   gOvrProf[best].ms, unsigned(gOvrProf[best].calls), gOvrProf[best].name);
+			gOvrProf[best].calls = 0;
+			gOvrProf[best].ms = 0.0;
+		}
+		for(auto& e : gOvrProf) { e.calls = 0; e.ms = 0.0; }
+		return;
+	}
+	if(++gProfFrameCount >= 60) {
+		gProfFrameCount = 0;
+		gProfActive = true;
+	}
+	return;
+#if 0
+	++gVmProfTicks;
+	if(gVmProfTicks < 60) return;
+	const double s = 1.0/double(gVmProfTicks);
+	const std::uint64_t instr = gVmInstr - gVmInstrBase;
+	PortEngine::ogDiag("runtime.vmprof n=%u instr=%.0f extCalls=%.0f extMs=%.2f ovrCalls=%.0f ovrMs=%.2f memPlain=%.0f memCb=%.0f hit=%.0f miss=%.0f",
+	                   unsigned(gVmProfTicks), double(instr)*s, double(gVmExtCalls)*s, gVmExtMs*s,
+	                   double(gOvrCalls)*s, gOvrMs*s, double(gOgMemPlain)*s, double(gOgMemCb)*s,
+	                   double(zenkit::gOgInstrHit)*s, double(zenkit::gOgInstrMiss)*s);
+	gOgMemPlain = 0;
+	gOgMemCb = 0;
+	for(int rank=0; rank<14; ++rank) {
+		int best = -1;
+		for(int i=0; i<256; ++i) {
+			if(gOvrProf[i].calls==0) continue;
+			if(best<0 || gOvrProf[i].ms>gOvrProf[best].ms) best=i;
+		}
+		if(best<0) break;
+		PortEngine::ogDiag("runtime.ovrtop %d ms=%.2f n=%.0f %s", rank,
+		                   gOvrProf[best].ms*s, double(gOvrProf[best].calls)*s, gOvrProf[best].name);
+		gOvrProf[best].ms = 0.0;
+		gOvrProf[best].calls = 0;
+	}
+	gOvrMs = 0.0;
+	gOvrCalls = 0;
+	for(int rank=0; rank<16; ++rank) {
+		int best = -1;
+		for(int i=0; i<kFnProfSize; ++i) {
+			if(gFnProf[i].calls==0) continue;
+			if(best<0 || gFnProf[i].ms>gFnProf[best].ms) best=i;
+		}
+		if(best<0) break;
+		PortEngine::ogDiag("runtime.fnms %d ms=%.2f n=%.0f ins=%.0f %s", rank,
+		                   gFnProf[best].ms*s, double(gFnProf[best].calls)*s,
+		                   double(gFnProf[best].instr)*s, gFnProf[best].name);
+		gFnProf[best].ms = 0.0;
+		gFnProf[best].calls = 0;
+		gFnProf[best].instr = 0;
+	}
+	for(int rank=0; rank<16; ++rank) {
+		int best = -1;
+		for(int i=0; i<kFnProfSize; ++i) {
+			if(gFnProf[i].instr==0) continue;
+			if(best<0 || gFnProf[i].instr>gFnProf[best].instr) best=i;
+		}
+		if(best<0) break;
+		PortEngine::ogDiag("runtime.fnins %d ins=%.0f ms=%.2f n=%.0f %s", rank,
+		                   double(gFnProf[best].instr)*s, gFnProf[best].ms*s,
+		                   double(gFnProf[best].calls)*s, gFnProf[best].name);
+		gFnProf[best].instr = 0;
+		gFnProf[best].calls = 0;
+	}
+	for(auto& e : gFnProf) { e.sym = nullptr; e.ms = 0.0; e.instr = 0; e.calls = 0; }
+	for(int rank=0; rank<16; ++rank) {
+		int best = -1;
+		for(int i=0; i<256; ++i) {
+			if(gOpCount[i]==0) continue;
+			if(best<0 || gOpCount[i]>gOpCount[best]) best=i;
+		}
+		if(best<0) break;
+		PortEngine::ogDiag("runtime.optop %d op=%d n=%.0f", rank, best, double(gOpCount[best])*s);
+		gOpCount[best]=0;
+	}
+	for(auto& v : gOpCount) v=0;
+	zenkit::gOgInstrHit = 0;
+	zenkit::gOgInstrMiss = 0;
+	for(int rank=0; rank<14; ++rank) {
+		int best = -1;
+		for(int i=0; i<int(kBlCacheSize); ++i) {
+			if(gExtCache[i].sym==nullptr || gExtCache[i].ms<=0.0) continue;
+			if(best<0 || gExtCache[i].ms>gExtCache[best].ms) best=i;
+		}
+		if(best<0) break;
+		char name[48] = {};
+		const auto sv = gExtCache[best].sym->name();
+		const size_t n = sv.size()<sizeof(name)-1 ? sv.size() : sizeof(name)-1;
+		for(size_t i=0;i<n;++i) name[i]=sv.data()[i];
+		PortEngine::ogDiag("runtime.exttop %d ms=%.2f n=%.0f %s", rank,
+		                   gExtCache[best].ms*s, double(gExtCache[best].count)*s, name);
+		gExtCache[best].ms = 0.0;
+		gExtCache[best].count = 0;
+	}
+	for(auto& e : gExtCache) { e.ms=0.0; e.count=0; }
+	gVmExtMs = 0.0;
+	gVmExtCalls = 0;
+	gVmInstrBase = gVmInstr;
+	gVmProfTicks = 0;
+#endif
 }
 #ifdef G3DS_OG_PROFILE
 extern "C" void ogExtProfDumpReset() {
@@ -138,6 +343,7 @@ namespace zenkit {
 		for (auto& e : gExtCache) e.owner = nullptr;
 #endif
 		_m_temporary_strings = add_temporary_strings_symbol();
+		_m_call_stack.reserve(64);
 		_m_temporary_strings_free.reserve(128);
 		_m_temporary_strings_free.push_back(0);
 
@@ -166,6 +372,20 @@ namespace zenkit {
 	}
 
 	void DaedalusVm::unsafe_call(DaedalusSymbol const* sym) {
+#ifdef __3DS__
+		if(gProfActive) {
+			ProfScope ps(sym->address(), sym);
+			const std::size_t baseDepth = _m_call_stack.size();
+			push_call(sym);
+			jump(sym->address());
+			runLoop(baseDepth);
+		} else {
+			const std::size_t baseDepth = _m_call_stack.size();
+			push_call(sym);
+			jump(sym->address());
+			runLoop(baseDepth);
+		}
+#else
 		push_call(sym);
 		jump(sym->address());
 
@@ -173,6 +393,7 @@ namespace zenkit {
 		while (exec())
 			;
 		pop_call();
+#endif
 	}
 
 	void DaedalusVm::unsafe_jump(uint32_t address) {
@@ -187,14 +408,65 @@ namespace zenkit {
 		_m_instance = std::move(i);
 	}
 
+	void DaedalusVm::override_function_raw(std::string_view name, RawOverrideFn callback, void* user) {
+		auto* sym = find_symbol_by_name(name);
+		if (sym == nullptr) throw DaedalusSymbolNotFound {std::string {name}};
+		if (sym->is_external()) throw DaedalusVmException {"symbol " + sym->name() + " is already an external"};
+#ifdef __3DS__
+		_m_raw_overrides.erase(sym->address());
+		++_m_override_gen;
+#endif
+		_m_function_overrides[sym->address()] = [callback, user, sym](DaedalusVm& machine) {
+			StackGuard guard {&machine, sym->rtype()};
+			machine.push_call(sym);
+			callback(machine, user);
+			machine.pop_call();
+			guard.inhibit();
+		};
+	}
+
+	void DaedalusVm::override_function_raw_naked(std::string_view name, RawOverrideFn callback, void* user) {
+		auto* sym = find_symbol_by_name(name);
+		if (sym == nullptr) throw DaedalusSymbolNotFound {std::string {name}};
+		if (sym->is_external()) throw DaedalusVmException {"symbol " + sym->name() + " is already an external"};
+#ifdef __3DS__
+		_m_function_overrides.erase(sym->address());
+		_m_raw_overrides[sym->address()] = RawOverrideEntry {callback, user};
+		++_m_override_gen;
+#else
+		_m_function_overrides[sym->address()] = [callback, user](DaedalusVm& machine) {
+			callback(machine, user);
+		};
+#endif
+	}
+
+#ifdef __3DS__
+#define push_int(v)       pushIntFast(v)
+#define pop_int()         popIntFast()
+#define push_float(v)     pushFloatFast(v)
+#define pop_float()       popFloatFast()
+#define push_reference(a,b) pushRefFast(a,b)
+#endif
+#ifdef __3DS__
+	bool DaedalusVm::runLoop(std::size_t baseDepth) {
+		const std::uint32_t codeSize = size();
+		const auto& syms = symbols();
+#else
 	bool DaedalusVm::exec() {
-		auto instr = instruction_at(_m_pc);
+#endif
+		for (;;) {
+			auto instr = instruction_at(_m_pc);
+#ifdef __3DS__
+			if (gProfActive) {
+				++gVmInstr;
+				++gOpCount[static_cast<std::uint8_t>(instr.op)];
+			}
+#endif
+			try {
+				std::int32_t a, b;
+				DaedalusSymbol* sym;
 
-		try {
-			std::int32_t a, b;
-			DaedalusSymbol* sym;
-
-			switch (instr.op) {
+				switch (instr.op) {
 			case DaedalusOpcode::ADD:
 				push_int(pop_int() + pop_int());
 				break;
@@ -290,40 +562,89 @@ namespace zenkit {
 				// Do nothing
 				break;
 			case DaedalusOpcode::RSR:
+#ifdef __3DS__
+				pop_call();
+				if(_m_call_stack.size() <= baseDepth)
+					return false;
+				_m_pc += 5; // caller return address always points at a BL instruction
+				continue;
+#else
 				return false;
+#endif
 			case DaedalusOpcode::BL: {
 				// Check if the function is overridden and if it is, call the resulting external.
 				const std::uint32_t bidx = (instr.address >> 1) & (kBlCacheSize - 1);
-				if (gBlCache[bidx].owner == this && gBlCache[bidx].addr == instr.address) {
-					sym = gBlCache[bidx].sym;
+				auto& ce = gBlCache[bidx];
+				if (ce.owner == this && ce.addr == instr.address) {
+					sym = ce.sym;
 				} else {
 					sym = find_symbol_by_address(instr.address);
-					gBlCache[bidx] = {this, instr.address, sym};
+					ce = {this, instr.address, sym, nullptr, nullptr, nullptr, ~std::size_t(0)};
 				}
-				if (!_m_function_overrides.empty()) {
-					if (auto cb = _m_function_overrides.find(instr.address); cb != _m_function_overrides.end()) {
-						// Guard against exceptions during external invocation.
-						StackGuard guard {this, sym->rtype()};
-						// Call maybe naked.
-						cb->second(*this);
-						// The stack is left intact.
-						guard.inhibit();
-						break;
+#ifdef __3DS__
+				if (ce.overN != std::size_t(_m_override_gen)) {
+					ce.over = nullptr;
+					ce.rawFn = nullptr;
+					ce.rawUser = nullptr;
+					auto cb = _m_function_overrides.find(instr.address);
+					if (cb != _m_function_overrides.end()) ce.over = &cb->second;
+					auto rb = _m_raw_overrides.find(instr.address);
+					if (rb != _m_raw_overrides.end()) {
+						ce.rawFn = rb->second.fn;
+						ce.rawUser = rb->second.user;
 					}
+					ce.overN = std::size_t(_m_override_gen);
+				}
+				if (ce.rawFn != nullptr) {
+					if(gProfActive) {
+						ProfScope ps(instr.address, sym);
+						ce.rawFn(*this, ce.rawUser);
+					} else {
+						ce.rawFn(*this, ce.rawUser);
+					}
+					break;
+				}
+#else
+				const std::size_t overN = _m_function_overrides.size();
+				if (ce.overN != overN) {
+					auto cb = _m_function_overrides.find(instr.address);
+					ce.over = cb != _m_function_overrides.end() ? &cb->second : nullptr;
+					ce.overN = overN;
+				}
+#endif
+				if (ce.over != nullptr) {
+					// Guard against exceptions during external invocation.
+					StackGuard guard {this, sym->rtype()};
+					(*ce.over)(*this);
+					// The stack is left intact.
+					guard.inhibit();
+					break;
 				}
 				{
 					if (sym == nullptr) {
 						throw DaedalusVmException {"bl: no symbol found for address " + std::to_string(instr.address)};
 					}
-
+#ifdef __3DS__
+					push_call(sym);
+					const std::uint32_t addr = sym->address();
+					if (addr >= codeSize)
+						throw DaedalusVmException {"Cannot jump to " + std::to_string(addr) + ": illegal address"};
+					_m_pc = addr;
+					continue;
+#else
 					unsafe_call(sym);
+#endif
 				}
 
 				break;
 			}
 			case DaedalusOpcode::BE: {
+#ifdef __3DS__
+				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#else
 				const auto& syms = symbols();
 				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#endif
 				if (sym == nullptr) {
 					throw DaedalusVmException {"be: no external found for index"};
 				}
@@ -353,21 +674,12 @@ namespace zenkit {
 				}
 
 				push_call(sym);
-#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
-				const double extT0 = g3::sys::timeMs();
-#endif
-				(*fn)(*this);
-#if defined(__3DS__) && defined(G3DS_OG_PROFILE)
-				{
-					const double dtExt = g3::sys::timeMs() - extT0;
-					gOgExtMs += dtExt;
-					++gOgExtCount;
-					if (gExtCache[eidx].owner == this && gExtCache[eidx].sym == sym) {
-						gExtCache[eidx].ms += dtExt;
-						++gExtCache[eidx].count;
-					}
+				if(gProfActive) {
+					ProfScope ps(0x80000000u ^ sym->index(), sym);
+					(*fn)(*this);
+				} else {
+					(*fn)(*this);
 				}
-#endif
 				pop_call();
 
 				// The stack is left intact.
@@ -379,8 +691,12 @@ namespace zenkit {
 				break;
 			case DaedalusOpcode::PUSHVI:
 			case DaedalusOpcode::PUSHV: {
+#ifdef __3DS__
+				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#else
 				const auto& syms = symbols();
 				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#endif
 				if (sym == nullptr) {
 					throw DaedalusVmException {"pushv: no symbol found for index"};
 				}
@@ -393,29 +709,71 @@ namespace zenkit {
 			}
 			case DaedalusOpcode::MOVI:
 			case DaedalusOpcode::MOVVF: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto value = pop_int();
+				if (r.sym->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER))
+					throw DaedalusIllegalConstAccess {r.sym};
+				if (!r.sym->is_member() || r.context != nullptr ||
+				    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS))
+					r.sym->setIntFast(r.index, r.context, value);
+				else if (r.sym->is_member())
+					ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", r.sym->name().c_str());
+#else
 				auto [ref, idx, context] = pop_reference();
 				auto value = pop_int();
 
 				this->set_int(context, ref, idx, value);
+#endif
 				break;
 			}
 			case DaedalusOpcode::MOVF: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto value = pop_float();
+				if (r.sym->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER))
+					throw DaedalusIllegalConstAccess {r.sym};
+				if (!r.sym->is_member() || r.context != nullptr ||
+				    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS))
+					r.sym->setFloatFast(r.index, r.context, value);
+				else if (r.sym->is_member())
+					ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", r.sym->name().c_str());
+#else
 				auto [ref, idx, context] = pop_reference();
 				auto value = pop_float();
 
 				this->set_float(context, ref, idx, value);
+#endif
 				break;
 			}
 			case DaedalusOpcode::MOVS: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto source = pop_string();
+				set_string_raw(r.sym, r.index, r.context, source);
+#else
 				auto [target, target_idx, context] = pop_reference();
 				auto source = pop_string();
 
 				this->set_string(context, target, target_idx, source);
+#endif
 				break;
 			}
 			case DaedalusOpcode::MOVSS:
 				throw DaedalusVmException {"not implemented: movss"};
 			case DaedalusOpcode::ADDMOVI: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto value = pop_int();
+				if (r.sym->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER))
+					throw DaedalusIllegalConstAccess {r.sym};
+				auto cur = (r.sym->is_member() && r.context == nullptr)
+				    ? get_int_raw(r.sym, r.index, r.context)
+				    : r.sym->getIntFast(r.index, r.context);
+				if (!r.sym->is_member() || r.context != nullptr ||
+				    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS))
+					r.sym->setIntFast(r.index, r.context, cur + value);
+#else
 				auto [ref, idx, context] = pop_reference();
 				auto value = pop_int();
 
@@ -430,10 +788,23 @@ namespace zenkit {
 				} else if (ref->is_member()) {
 					ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
 				}
+#endif
 
 				break;
 			}
 			case DaedalusOpcode::SUBMOVI: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto value = pop_int();
+				if (r.sym->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER))
+					throw DaedalusIllegalConstAccess {r.sym};
+				auto cur = (r.sym->is_member() && r.context == nullptr)
+				    ? get_int_raw(r.sym, r.index, r.context)
+				    : r.sym->getIntFast(r.index, r.context);
+				if (!r.sym->is_member() || r.context != nullptr ||
+				    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS))
+					r.sym->setIntFast(r.index, r.context, cur - value);
+#else
 				auto [ref, idx, context] = pop_reference();
 				auto value = pop_int();
 
@@ -448,9 +819,22 @@ namespace zenkit {
 				} else if (ref->is_member()) {
 					ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
 				}
+#endif
 				break;
 			}
 			case DaedalusOpcode::MULMOVI: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto value = pop_int();
+				if (r.sym->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER))
+					throw DaedalusIllegalConstAccess {r.sym};
+				auto cur = (r.sym->is_member() && r.context == nullptr)
+				    ? get_int_raw(r.sym, r.index, r.context)
+				    : r.sym->getIntFast(r.index, r.context);
+				if (!r.sym->is_member() || r.context != nullptr ||
+				    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS))
+					r.sym->setIntFast(r.index, r.context, cur * value);
+#else
 				auto [ref, idx, context] = pop_reference();
 				auto value = pop_int();
 
@@ -465,10 +849,27 @@ namespace zenkit {
 				} else if (ref->is_member()) {
 					ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
 				}
+#endif
 
 				break;
 			}
 			case DaedalusOpcode::DIVMOVI: {
+#ifdef __3DS__
+				auto r = popRefFast();
+				auto value = pop_int();
+
+				if (value == 0) {
+					throw DaedalusVmException {"vm: division by zero"};
+				}
+				if (r.sym->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER))
+					throw DaedalusIllegalConstAccess {r.sym};
+				auto cur = (r.sym->is_member() && r.context == nullptr)
+				    ? get_int_raw(r.sym, r.index, r.context)
+				    : r.sym->getIntFast(r.index, r.context);
+				if (!r.sym->is_member() || r.context != nullptr ||
+				    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS))
+					r.sym->setIntFast(r.index, r.context, cur / value);
+#else
 				auto [ref, idx, context] = pop_reference();
 				auto value = pop_int();
 
@@ -487,35 +888,65 @@ namespace zenkit {
 				} else if (ref->is_member()) {
 					ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
 				}
+#endif
 
 				break;
 			}
 			case DaedalusOpcode::MOVVI: {
+#ifdef __3DS__
+				auto target = popRefFast();
+				target.sym->set_instance(pop_instance());
+#else
 				auto [target, target_idx, _] = pop_reference();
 				target->set_instance(pop_instance());
+#endif
 				break;
 			}
 			case DaedalusOpcode::B:
+#ifdef __3DS__
+				if(instr.address >= codeSize)
+					throw DaedalusVmException {"Cannot jump to " + std::to_string(instr.address) + ": illegal address"};
+				_m_pc = instr.address;
+#else
 				jump(instr.address);
-				return true;
+#endif
+				continue;
 			case DaedalusOpcode::BZ:
 				if (pop_int() == 0) {
+#ifdef __3DS__
+					if(instr.address >= codeSize)
+						throw DaedalusVmException {"Cannot jump to " + std::to_string(instr.address) + ": illegal address"};
+					_m_pc = instr.address;
+#else
 					jump(instr.address);
-					return true;
+#endif
+					continue;
 				}
 				break;
 			case DaedalusOpcode::GMOVI: {
+#ifdef __3DS__
+				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#else
 				const auto& syms = symbols();
 				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#endif
 				if (sym == nullptr) {
 					throw DaedalusVmException {"gmovi: no symbol found for index"};
 				}
-				_m_instance = sym->get_instance();
+				{
+					const auto& inst = sym->getInstanceFast();
+					if (_m_instance.get() != inst.get())
+						_m_instance = inst;
+				}
 				break;
 			}
 			case DaedalusOpcode::PUSHVV: {
+#ifdef __3DS__
+				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#else
 				const auto& syms = symbols();
 				sym = instr.symbol < syms.size() ? const_cast<DaedalusSymbol*>(&syms[instr.symbol]) : nullptr;
+#endif
 				if (sym == nullptr) {
 					throw DaedalusVmException {"pushvv: no symbol found for index"};
 				}
@@ -539,7 +970,15 @@ namespace zenkit {
 				}
 
 				if (strategy == DaedalusVmExceptionStrategy::RETURN) {
+#ifdef __3DS__
+					pop_call();
+					if(_m_call_stack.size() <= baseDepth)
+						return false;
+					_m_pc += 5;
+					continue;
+#else
 					return false;
+#endif
 				}
 			} else {
 				ZKLOGE("DaedalusVm", "+++ Error while executing script: %s +++", err.what());
@@ -551,9 +990,15 @@ namespace zenkit {
 				_m_pc += instr.size;
 			}
 		}
-
-		return true;
+		}
 	}
+#ifdef __3DS__
+#undef push_int
+#undef pop_int
+#undef push_float
+#undef pop_float
+#undef push_reference
+#endif
 
 	void DaedalusVm::push_call(DaedalusSymbol const* sym) {
 		if (sym->has_local_variables_enabled()) {
@@ -751,8 +1196,6 @@ namespace zenkit {
 			throw DaedalusVmException {"stack overflow"};
 		}
 		auto& f = _m_stack[_m_stack_ptr++];
-		f.context = nullptr;
-		f.sym     = nullptr;
 		f.kind    = DaedalusStackFrame::K_Int;
 		f.ival    = value;
 	}
@@ -812,8 +1255,6 @@ namespace zenkit {
 			throw DaedalusVmException {"stack overflow"};
 		}
 		auto& f = _m_stack[_m_stack_ptr++];
-		f.context = nullptr;
-		f.sym     = nullptr;
 		f.kind    = DaedalusStackFrame::K_Float;
 		f.fval    = value;
 	}
@@ -845,7 +1286,11 @@ namespace zenkit {
 				ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", sym->name().c_str());
 				return 0;
 			}
+#ifdef __3DS__
+			return sym->getIntFast(v.index, v.context);
+#else
 			return sym->get_int(v.index, v.context);
+#endif
 		}
 
 		if (v.kind == DaedalusStackFrame::K_Int) {
@@ -871,7 +1316,11 @@ namespace zenkit {
 				ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", sym->name().c_str());
 				return 0.0f;
 			}
+#ifdef __3DS__
+			return sym->getFloatFast(v.index, v.context);
+#else
 			return sym->get_float(v.index, v.context);
+#endif
 		}
 
 		if (v.kind == DaedalusStackFrame::K_Float) {
@@ -910,6 +1359,13 @@ namespace zenkit {
 		std::shared_ptr<DaedalusInstance> context(std::shared_ptr<DaedalusInstance>(), v.context);
 		return {sym, v.index, std::move(context)};
 	}
+
+#ifdef __3DS__
+	DaedalusVm::FastRef DaedalusVm::popRefSlow() {
+		auto [sym, idx, ctx] = pop_reference();
+		return {sym, idx, ctx.get()};
+	}
+#endif
 
 	bool DaedalusVm::top_is_reference() const {
 		if (_m_stack_ptr == 0) {
@@ -1349,7 +1805,11 @@ namespace zenkit {
 
 		if (!ref->is_member() || context != nullptr ||
 		    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS)) {
+#ifdef __3DS__
+			ref->setIntFast(index, context.get(), value);
+#else
 			ref->set_int(value, index, context.get());
+#endif
 		} else if (ref->is_member()) {
 			ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
 		}
@@ -1365,11 +1825,64 @@ namespace zenkit {
 
 		if (!ref->is_member() || context != nullptr ||
 		    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS)) {
+#ifdef __3DS__
+			ref->setFloatFast(index, context.get(), value);
+#else
 			ref->set_float(value, index, context.get());
+#endif
 		} else if (ref->is_member()) {
 			ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
 		}
 	}
+
+#ifdef __3DS__
+	void DaedalusVm::set_int_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context, std::int32_t value) {
+		if (ref->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER)) {
+			throw DaedalusIllegalConstAccess {ref};
+		}
+		if (!ref->is_member() || context != nullptr ||
+		    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS)) {
+			ref->setIntFast(index, context, value);
+		} else if (ref->is_member()) {
+			ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
+		}
+	}
+
+	void DaedalusVm::set_float_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context, float value) {
+		if (ref->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER)) {
+			throw DaedalusIllegalConstAccess {ref};
+		}
+		if (!ref->is_member() || context != nullptr ||
+		    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS)) {
+			ref->setFloatFast(index, context, value);
+		} else if (ref->is_member()) {
+			ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
+		}
+	}
+
+	void DaedalusVm::set_string_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context, std::string_view value) {
+		if (ref->is_const() && !(_m_flags & DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER)) {
+			throw DaedalusIllegalConstAccess {ref};
+		}
+		if (!ref->is_member() || context != nullptr ||
+		    !(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS)) {
+			ref->set_string(value, index, context);
+		} else if (ref->is_member()) {
+			ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
+		}
+	}
+
+	std::int32_t DaedalusVm::get_int_raw(DaedalusSymbol* ref, uint16_t index, DaedalusInstance* context) const {
+		if (ref->is_member() && context == nullptr) {
+			if (!(_m_flags & DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS)) {
+				throw DaedalusNoContextError {ref};
+			}
+			ZKLOGE("DaedalusVm", "Accessing member \"%s\" without an instance set", ref->name().c_str());
+			return 0;
+		}
+		return ref->getIntFast(index, context);
+	}
+#endif
 
 	void DaedalusVm::set_string(std::shared_ptr<DaedalusInstance> const& context,
 	                            DaedalusSymbol* ref,

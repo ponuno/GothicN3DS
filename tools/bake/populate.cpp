@@ -104,6 +104,147 @@ bool sameSkeleton(const SrcModel& a, const SrcModel& b) {
 	return true;
 }
 
+// The standing pose of a skeleton's first idle frame: rest position -> posed position per node,
+// for the 2D character impostors (--npc-impostor). False if the rig has no usable clip.
+bool npcStandSkin(const SrcModel& model, std::vector<Mat34>& skin) {
+	// Standing idle: S_STAND if a model has it, otherwise the idle stance Gothic calls S_RUN
+	// (or its weapon variants / S_WALK); never a lying, sitting or dead pose.
+	const SrcClip* clip = nullptr;
+	auto findClip = [&](const char* name) -> const SrcClip* {
+		for (const SrcClip& c : model.clips)
+			if (upper(c.name) == name && !c.samples.empty()) return &c;
+		return nullptr;
+	};
+	for (const SrcClip& c : model.clips) {
+		const std::string n = upper(c.name);
+		if ((n == "S_STAND" || n.compare(0, 7, "S_STAND") == 0) && !c.samples.empty()) { clip = &c; break; }
+	}
+	for (const char* name : {"S_RUN", "S_FISTRUN", "S_WALK", "S_FISTWALK"})
+		if (!clip) clip = findClip(name);
+	if (!clip)
+		for (const SrcClip& c : model.clips) {
+			const std::string n = upper(c.name);
+			if (n.size() < 3 || n[0] != 'S' || n[1] != '_' || c.samples.empty()) continue;
+			if (n.find("DEAD") != std::string::npos || n.find("SLEEP") != std::string::npos || n.find("SIT") != std::string::npos ||
+			    n.find("LIE") != std::string::npos || n.find("SWIM") != std::string::npos || n.find("DIVE") != std::string::npos)
+				continue;
+			clip = &c;
+			break;
+		}
+	if (!clip && !model.clips.empty()) clip = &model.clips.front();
+	if (!clip || clip->samples.empty() || clip->nodes.empty()) return false;
+	const size_t n = model.nodes.size();
+	if (n == 0) return false;
+	std::vector<int> order, newIndex(n, -1);
+	for (size_t pass = 0; pass < n && order.size() < n; ++pass)
+		for (size_t i = 0; i < n; ++i) {
+			if (newIndex[i] >= 0) continue;
+			const int p = model.nodes[i].parent;
+			if (p >= int(n)) return false;
+			if (p >= 0 && newIndex[size_t(p)] < 0) continue;
+			newIndex[i] = int(order.size());
+			order.push_back(int(i));
+		}
+	if (order.size() != n) return false;
+	std::vector<Mat34> restLocal(n), restWorld(n), invBind(n), poseLocal(n), poseWorld(n);
+	for (int oi : order) {
+		const SrcNode& nd = model.nodes[size_t(oi)];
+		const Quat q = quatNormalize({nd.rot[0], nd.rot[1], nd.rot[2], nd.rot[3]});
+		restLocal[size_t(oi)] = mat34From(q, {nd.pos[0], nd.pos[1], nd.pos[2]});
+		restWorld[size_t(oi)] = nd.parent < 0 ? restLocal[size_t(oi)] : mul(restWorld[size_t(nd.parent)], restLocal[size_t(oi)]);
+		invBind[size_t(oi)] = invertRigid(restWorld[size_t(oi)]);
+		poseLocal[size_t(oi)] = restLocal[size_t(oi)];
+	}
+	const size_t tracks = clip->nodes.size();
+	for (size_t t = 0; t < tracks; ++t) {
+		const int node = clip->nodes[t];
+		if (node < 0 || size_t(node) >= n) continue;
+		const SrcClipSample& smp = clip->samples[t]; // frame 0
+		const Quat q = quatNormalize({smp.rot[0], smp.rot[1], smp.rot[2], smp.rot[3]});
+		poseLocal[size_t(node)] = mat34From(q, {smp.pos[0], smp.pos[1], smp.pos[2]});
+	}
+	for (int oi : order) {
+		const SrcNode& nd = model.nodes[size_t(oi)];
+		poseWorld[size_t(oi)] = nd.parent < 0 ? poseLocal[size_t(oi)] : mul(poseWorld[size_t(nd.parent)], poseLocal[size_t(oi)]);
+	}
+	skin.resize(n);
+	for (size_t i = 0; i < n; ++i) skin[i] = mul(poseWorld[i], invBind[i]);
+	return true;
+}
+
+// Builds the crossed-quad billboard model for a character atlas (model/npc.impN).
+std::vector<u8> npcImpostorModelBlob(const ImpostorAtlas& atlas, u32 textureHash) {
+	const float h = std::max(atlas.half * 1.04f, 1.0f);
+	const float c0 = atlas.center[0], c1 = atlas.center[1], c2 = atlas.center[2];
+	const float posScale = 1.0f / 256.0f;
+	WorldVertex v[8] {};
+	auto setV = [&](int i, float x, float y, float z, float u, float vv) {
+		WorldVertex& o = v[i];
+		o.x = i16(std::lround(x / posScale));
+		o.y = i16(std::lround(y / posScale));
+		o.z = i16(std::lround(z / posScale));
+		o.w = 1;
+		o.u = i16(std::lround(u / WORLD_UV_SCALE));
+		o.v = i16(std::lround(vv / WORLD_UV_SCALE));
+		o.r = 0; // bone slot 0, first bone
+		o.g = 0; // bone slot 0, second bone
+		o.b = 0; // weight of the second bone
+		o.a = 255; // shade
+	};
+	// Plane A (view from +Z): the left tile. Plane B (view from +X): the right tile.
+	setV(0, c0 - h, c1 + h, c2, 0.0f, 0.0f);
+	setV(1, c0 + h, c1 + h, c2, 0.5f, 0.0f);
+	setV(2, c0 + h, c1 - h, c2, 0.5f, 1.0f);
+	setV(3, c0 - h, c1 - h, c2, 0.0f, 1.0f);
+	setV(4, c0, c1 + h, c2 - h, 0.5f, 0.0f);
+	setV(5, c0, c1 + h, c2 + h, 1.0f, 0.0f);
+	setV(6, c0, c1 - h, c2 + h, 1.0f, 1.0f);
+	setV(7, c0, c1 - h, c2 - h, 0.5f, 1.0f);
+	const u16 idx[24] = {0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 4, 6, 5, 4, 7, 6};
+	ModelHeader mh {};
+	mh.magic = MODEL_MAGIC;
+	mh.version = MODEL_VERSION;
+	mh.nodeCount = 1;
+	mh.partCount = 1;
+	mh.clipCount = 0;
+	mh.flags = 0;
+	mh.vertexCount = 8;
+	mh.indexCount = 24;
+	mh.posScale = posScale;
+	mh.uvScale = WORLD_UV_SCALE;
+	for (int a = 0; a < 3; ++a) {
+		mh.bbMin[a] = (a == 0 ? c0 : a == 1 ? c1 : c2) - h;
+		mh.bbMax[a] = (a == 0 ? c0 : a == 1 ? c1 : c2) + h;
+	}
+	mh.blendCount = 0;
+	mh.reserved = 0;
+	ModelNode node {};
+	node.parent = -1;
+	node.flags = 0;
+	node.nameHash = hashName("root");
+	node.restPos[0] = node.restPos[1] = node.restPos[2] = 0;
+	node.restRot[0] = node.restRot[1] = node.restRot[2] = 0;
+	node.restRot[3] = 1;
+	const Mat34 ident = mat34Identity();
+	std::memcpy(node.invBind, ident.m, sizeof(node.invBind));
+	ModelPart part {};
+	part.texture = textureHash;
+	part.flags = MATF_ALPHA_TEST;
+	part.boneCount = 1;
+	part.firstIndex = 0;
+	part.indexCount = 24;
+	part.bones[0] = 0;
+	const u32 size = modelBlobSize(mh);
+	std::vector<u8> blob(size, 0);
+	u8* p = blob.data();
+	std::memcpy(p, &mh, sizeof(mh)); p += sizeof(mh);
+	std::memcpy(p, &node, sizeof(node)); p += sizeof(node);
+	std::memcpy(p, &part, sizeof(part)); p += sizeof(part);
+	std::memcpy(p, v, sizeof(v)); p += sizeof(v);
+	std::memcpy(p, idx, sizeof(idx));
+	return blob;
+}
+
 
 // For the report: what a skeleton has for using each kind of thing the
 // scripts name - the steps into it, the states, the steps out - and how
@@ -1091,6 +1232,7 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	}
 	// Fighting: the engine names those animations itself (fight_clips.h).
 	std::set<std::string> rigNames = aniNames;
+	if (opt.npcImpostor) rigNames.insert("S_STAND");
 	size_t fightNames = 0;
 	for (const std::string& name : fightClipNames(false)) fightNames += rigNames.insert(name).second;
 	// Archers and mages among them: the bow and the magic stance, aiming, shooting, casting (what a skeleton does not
@@ -1129,6 +1271,8 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	struct Rig {
 		SrcModel model; // kept: bodies are checked against its skeleton
 		u32 hash = 0;
+		std::vector<Mat34> standSkin; // rest -> standing pose (--npc-impostor)
+		bool haveStand = false;
 	};
 	std::map<std::string, Rig> rigs;
 	std::map<std::string, u32> requested; // body or head as asked for -> model hash (0: cannot be had)
@@ -1139,6 +1283,10 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	std::map<u32, size_t> meshSize;      // mesh entry -> bytes
 	size_t meshModels = 0;               // models that use a shared mesh
 	std::vector<LookEntry> entries;
+	std::vector<NpcLodEntry> npcLodEntries;
+	std::map<std::pair<u32, u32>, u32> npcImpostorCache; // (body, head) -> billboard model hash
+	std::map<std::string, SrcImage> npcImpostorTextures; // source texture -> pixels
+	size_t npcImpostors = 0, npcImpostorTriangles = 0, npcImpostorTexturesMade = 0;
 	struct LookNamesRaw {
 		u32 key;
 		std::string script, body, head, armor;
@@ -1184,7 +1332,7 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 			textures += mr.textures;
 			missingTextures.insert(mr.missingTextures.begin(), mr.missingTextures.end());
 			out = hashName(("model/" + m.name).c_str());
-			if (kind == "body" && opt.npcLod) sources[out] = m;
+			if ((kind == "body" && (opt.npcLod || opt.npcImpostor)) || (kind == "head" && opt.npcImpostor)) sources[out] = m;
 			bySignature[sig] = out;
 			return out;
 		} catch (const std::exception& ex) {
@@ -1236,6 +1384,7 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 					rig.model.parts.clear();
 					rig.model.blends.clear();
 					rig.model.name = "npc.rig" + std::to_string(rigs.size());
+					if (opt.npcImpostor) rig.haveStand = npcStandSkin(rig.model, rig.standSkin);
 					if (rig.model.clips.empty()) {
 						why = "no animation to stand in";
 					} else {
@@ -1291,6 +1440,87 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 		}
 		entries.push_back(LookEntry {key, rig.hash, body, head, low});
 		lookNameRows.push_back(LookNamesRaw {key, l.script, l.body, l.head, l.armor});
+		if (opt.npcImpostor && !l.heroArmor && body && rig.haveStand) {
+			const std::pair<u32, u32> pairKey {body, head};
+			u32 impModel = 0;
+			auto cached = npcImpostorCache.find(pairKey);
+			if (cached != npcImpostorCache.end()) {
+				impModel = cached->second;
+			} else {
+				std::vector<ImpostorTri> impTris;
+				bool okSources = true;
+				auto addSource = [&](u32 hash) {
+					auto sit = sources.find(hash);
+					if (sit == sources.end()) { okSources = false; return; }
+					const SrcModel& sm = sit->second;
+					if (sm.nodes.size() != rig.standSkin.size()) { okSources = false; return; }
+					for (const SrcModelPart& part : sm.parts) {
+						const SrcImage* tex = nullptr;
+						const std::string& texName = part.material.texture;
+						if (!texName.empty() && scripts.looks.texture) {
+							auto tit = npcImpostorTextures.find(texName);
+							if (tit == npcImpostorTextures.end()) {
+								SrcImage img;
+								bool ok = false;
+								try {
+									ok = scripts.looks.texture(texName, img);
+								} catch (const std::exception&) {
+									ok = false;
+								}
+								if (!ok) img = SrcImage {};
+								tit = npcImpostorTextures.emplace(texName, std::move(img)).first;
+							}
+							if (tit->second.width > 0 && tit->second.height > 0) tex = &tit->second;
+						}
+						for (size_t t = 0; t + 2 < part.verts.size(); t += 3) {
+							ImpostorTri it;
+							for (int k = 0; k < 3; ++k) {
+								const SrcSkinVertex& sv = part.verts[t + size_t(k)];
+								const int b0 = sv.bone[0] >= 0 && size_t(sv.bone[0]) < rig.standSkin.size() ? sv.bone[0] : 0;
+								const int b1 = sv.bone[1] >= 0 && size_t(sv.bone[1]) < rig.standSkin.size() ? sv.bone[1] : b0;
+								Vec3 p = transformPoint(rig.standSkin[size_t(b0)], {sv.pos[0], sv.pos[1], sv.pos[2]});
+								if (sv.weight1 > 0.002f && b1 != b0) {
+									const Vec3 p1 = transformPoint(rig.standSkin[size_t(b1)], {sv.pos[0], sv.pos[1], sv.pos[2]});
+									const float w1 = std::clamp(sv.weight1, 0.0f, 1.0f);
+									p = {p.x * (1.0f - w1) + p1.x * w1, p.y * (1.0f - w1) + p1.y * w1, p.z * (1.0f - w1) + p1.z * w1};
+								}
+								it.p[k][0] = p.x; it.p[k][1] = p.y; it.p[k][2] = p.z;
+								it.n[k][0] = it.n[k][1] = it.n[k][2] = 0.0f;
+								it.uv[k][0] = sv.uv[0]; it.uv[k][1] = sv.uv[1];
+							}
+							it.tex = tex;
+							if (part.material.hasColor) {
+								it.color[0] = part.material.color[0];
+								it.color[1] = part.material.color[1];
+								it.color[2] = part.material.color[2];
+							} else {
+								it.color[0] = it.color[1] = it.color[2] = 255;
+							}
+							impTris.push_back(it);
+						}
+					}
+				};
+				addSource(body);
+				if (head) addSource(head);
+				ImpostorAtlas atlas;
+				if (okSources && !impTris.empty()) atlas = renderImpostorAtlas(impTris, opt.npcImpostorTile, 1);
+				if (atlas.opaque > 0) {
+					const std::string texName = "tex/npcimp_" + std::to_string(npcImpostors) + ".tga";
+					TexBakeOptions texOpt = opt.tex;
+					texOpt.keepCoverage = true;
+					pak.add(texName, ASSET_TEXTURE, bakeTexture(atlas.image, texOpt));
+					const std::vector<u8> blob = npcImpostorModelBlob(atlas, hashName(texName.c_str()));
+					const std::string modelName = "model/npc.imp" + std::to_string(npcImpostors);
+					pak.add(modelName, ASSET_MODEL, blob);
+					impModel = hashName(modelName.c_str());
+					++npcImpostors;
+					++npcImpostorTexturesMade;
+					npcImpostorTriangles += impTris.size();
+				}
+				npcImpostorCache.emplace(pairKey, impModel);
+			}
+			if (impModel) npcLodEntries.push_back(NpcLodEntry {key, impModel});
+		}
 	}
 
 	std::sort(entries.begin(), entries.end(), [](const LookEntry& a, const LookEntry& b) { return a.key < b.key; });
@@ -1299,6 +1529,14 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	std::memcpy(blob.data(), &lh, sizeof(lh));
 	if (!entries.empty()) std::memcpy(blob.data() + sizeof(lh), entries.data(), entries.size() * sizeof(LookEntry));
 	pak.add("meta/looks", ASSET_META, blob);
+	if (opt.npcImpostor && !npcLodEntries.empty()) {
+		std::sort(npcLodEntries.begin(), npcLodEntries.end(), [](const NpcLodEntry& a, const NpcLodEntry& b) { return a.lookKey < b.lookKey; });
+		std::vector<u8> npcBlob(sizeof(NpcLodHeader) + npcLodEntries.size() * sizeof(NpcLodEntry));
+		const NpcLodHeader nh {NPCLOD_MAGIC, NPCLOD_VERSION, u32(npcLodEntries.size()), 0};
+		std::memcpy(npcBlob.data(), &nh, sizeof(nh));
+		std::memcpy(npcBlob.data() + sizeof(nh), npcLodEntries.data(), npcLodEntries.size() * sizeof(NpcLodEntry));
+		pak.add("meta/npclod", ASSET_META, npcBlob);
+	}
 	if (!entries.empty()) {
 		std::sort(lookNameRows.begin(), lookNameRows.end(), [](const LookNamesRaw& a, const LookNamesRaw& b) { return a.key < b.key; });
 		NamePool pool;
@@ -1516,6 +1754,9 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	result.looksBaked = entries.size() - heroBaked;
 	result.npcModels = rigCount + (bodies - heroBodies) + (heads - heroHeads) + lowBodies;
 	if (lowBodies) line(format("coarse bodies (--npc-lod): %zu, %zu triangles (the full bodies they stand in for: %zu)", lowBodies, lowTriangles, fullBodyTriangles));
+	if (opt.npcImpostor)
+		line(format("2D character impostors (--npc-impostor): %zu looks, %zu billboard models, %zu textures (from %zu triangles of the standing pose)",
+		            npcLodEntries.size(), npcImpostors, npcImpostorTexturesMade, npcImpostorTriangles));
 	u32 drawn = 0;
 	for (const auto& [key, l] : looks)
 		for (const LookEntry& e : entries)

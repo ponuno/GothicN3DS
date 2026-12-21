@@ -161,6 +161,9 @@ elseif (MSVC)
 endif ()
 
 add_executable(g3ds-og-host host_main.cpp)
+add_executable(g3ds-og-vbt bake_vob_tree.cpp)
+target_compile_features(g3ds-og-vbt PRIVATE cxx_std_20)
+target_link_libraries(g3ds-og-vbt PRIVATE zenkit og_miniz)
 set_target_properties(g3ds-og-host PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_link_libraries(g3ds-og-host PRIVATE g3og_port)
 

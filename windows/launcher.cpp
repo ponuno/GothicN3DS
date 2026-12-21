@@ -21,12 +21,12 @@
 namespace {
 
 enum { ID_PATH = 1, ID_BROWSE, ID_MUSIC, ID_GFXPLUS, ID_START, ID_PROGRESS, ID_LOG, ID_STATUS, ID_VOICES, ID_DEBUG, ID_LOD, ID_SIMPLIFY, ID_SIMPLIFY_LARGE, ID_FAR_HQ, ID_TEX256, ID_LIGHTS, ID_NPC_LOD, ID_SUN, ID_OLD_WATER, ID_GRASS_REPORT, ID_GRASS, ID_CLEAR_WATER,
-       ID_RECOMMENDED, ID_ADVANCED, ID_GAME, ID_HINT, ID_VOICE_IMA, ID_WATER_GRID };
+       ID_RECOMMENDED, ID_ADVANCED, ID_GAME, ID_HINT, ID_VOICE_IMA, ID_WATER_GRID, ID_IMPOSTOR, ID_NPC_IMPOSTOR };
 const UINT WM_LOGLINE = WM_APP + 1; // lParam: new std::wstring*
 const UINT WM_STATUS = WM_APP + 2;  // lParam: new std::wstring*
 const UINT WM_FINISHED = WM_APP + 3; // wParam: 1 ok
 
-HWND gWnd, gPath, gBrowse, gMusic, gGfxPlus, gLod, gSimplify, gSimplifyLarge, gFarHq, gTex256, gLights, gNpcLod, gSun, gOldWater, gClearWater, gGrassReport, gGrass, gVoices, gVoiceIma, gWaterGrid, gDebug, gStart, gProgress, gLog, gStatus;
+HWND gWnd, gPath, gBrowse, gMusic, gGfxPlus, gLod, gSimplify, gSimplifyLarge, gFarHq, gTex256, gLights, gNpcLod, gSun, gOldWater, gClearWater, gGrassReport, gGrass, gVoices, gVoiceIma, gWaterGrid, gDebug, gImpostor, gNpcImpostor, gStart, gProgress, gLog, gStatus;
 HWND gGame, gRecommended, gAdvancedButton, gHint, gGameLabel;
 bool gAdvanced = false;
 // Every option box with the value the recommended settings give it (filled in wWinMain).
@@ -37,7 +37,7 @@ struct OptionBox {
 std::vector<OptionBox> gOptions;
 // What the player picked, for the worker thread.
 struct Choices {
-	bool music, gfxPlus, lod, simplify, simplifyLarge, farHq, tex256, lights, npcLod, sun, oldWater, clearWater, grassReport, grass, voices, voiceIma, waterGrid, debug;
+	bool music, gfxPlus, lod, simplify, simplifyLarge, farHq, tex256, lights, npcLod, sun, oldWater, clearWater, grassReport, grass, voices, voiceIma, waterGrid, debug, impostor, npcImpostor;
 };
 std::wstring gExeDir; // with a trailing backslash
 std::atomic<HANDLE> gChild(nullptr);
@@ -168,7 +168,7 @@ bool run(const std::wstring& cmd) {
 
 void pipeline(std::wstring game, Choices c) {
 	const bool music = c.music, gfxPlus = c.gfxPlus, lod = c.lod, simplify = c.simplify, simplifyLarge = c.simplifyLarge, farHq = c.farHq, tex256 = c.tex256, lights = c.lights, npcLod = c.npcLod, sun = c.sun,
-	           oldWater = c.oldWater, clearWater = c.clearWater, grassReport = c.grassReport, grass = c.grass, voices = c.voices, voiceIma = c.voiceIma, waterGrid = c.waterGrid, debug = c.debug;
+	           oldWater = c.oldWater, clearWater = c.clearWater, grassReport = c.grassReport, grass = c.grass, voices = c.voices, voiceIma = c.voiceIma, waterGrid = c.waterGrid, debug = c.debug, impostor = c.impostor, npcImpostor = c.npcImpostor;
 	const std::wstring bake = L"\"" + gExeDir + L"g3ds-bake.exe\"";
 	const std::wstring render = L"\"" + gExeDir + L"dmrender.exe\"";
 	const std::wstring out = gExeDir; // everything lands beside the program
@@ -219,6 +219,9 @@ void pipeline(std::wstring game, Choices c) {
 		if (gfxPlus && farHq) cmd += L" --far-tris 200 --far-cell 2";
 		// Simplified stand-ins for far chunks (menu: Graphics+ -> Far geometry): about half the triangles there.
 		if (lod) cmd += L" --lod";
+		// 2D far LOD for large objects (trees, bushes, ships): crossed cut-out quads with a baked texture.
+		if (impostor) cmd += L" --impostor";
+		if (npcImpostor) cmd += L" --npc-impostor";
 		if (simplify || simplifyLarge) cmd += L" --simplify";
 		// A second, harder pass over the large objects (the heaviest ones in the busiest scenes).
 		if (simplifyLarge) cmd += L" --simplify-ratio-large 0.4";
@@ -324,7 +327,7 @@ void applyRecommended() {
 
 // The window's height follows the advanced settings: shown, they push the progress bar and the log down.
 void layout() {
-	const int kPanelTop = 160, kPanelHeight = 9 * 22 + 8;
+	const int kPanelTop = 160, kPanelHeight = 10 * 22 + 8;
 	for (const OptionBox& o : gOptions) ShowWindow(*o.box, gAdvanced ? SW_SHOW : SW_HIDE);
 	SetWindowTextW(gAdvancedButton, gAdvanced ? L"Hide advanced settings" : L"Advanced settings...");
 	const int y = kPanelTop + (gAdvanced ? kPanelHeight : 0);
@@ -368,6 +371,8 @@ void startPressed() {
 	c.voiceIma = checked(gVoiceIma);
 	c.waterGrid = checked(gWaterGrid);
 	c.debug = checked(gDebug);
+	c.impostor = checked(gImpostor);
+	c.npcImpostor = checked(gNpcImpostor);
 	if (gWorker.joinable()) gWorker.join();
 	if (gLogFile != INVALID_HANDLE_VALUE) CloseHandle(gLogFile);
 	gLogFile = CreateFileW((gExeDir + L"bake.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -507,6 +512,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 	option(gSimplifyLarge, 1, L"Large objects simplified harder", ID_SIMPLIFY_LARGE, false);
 	option(gGrassReport, 1, L"Grass report for testing (grass_<world>.txt)", ID_GRASS_REPORT, false);
 	option(gDebug, 1, L"Debug report (bake_debug.txt)", ID_DEBUG, false);
+	option(gImpostor, 1, L"2D far objects: trees, bushes, ships (--impostor)", ID_IMPOSTOR, true);
+	option(gNpcImpostor, 1, L"2D far characters (--npc-impostor)", ID_NPC_IMPOSTOR, true);
 
 	gProgress = make(PROGRESS_CLASSW, L"", PBS_MARQUEE, 12, 160, 688, 14, ID_PROGRESS);
 	gStatus = make(L"STATIC", L"Select the folder and press \"Bake\". The files will appear next to this program.", 0, 12, 180, 688, 18, ID_STATUS);

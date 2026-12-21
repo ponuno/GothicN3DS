@@ -110,6 +110,7 @@ set(G3DS_BAKE_SOURCES
     tools/bake/weather_sfx_bake.cpp
     tools/bake/ground_fx.cpp
     tools/bake/lod.cpp
+    tools/bake/impostor.cpp
     tools/bake/vcache.cpp
     tools/bake/model_simplify.cpp
     tools/bake/synth.cpp)

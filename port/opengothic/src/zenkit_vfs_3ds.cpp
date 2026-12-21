@@ -23,6 +23,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stack>
 #include <unordered_map>
 #include <vector>
@@ -183,6 +184,28 @@ namespace zenkit {
 
 		bool ok() const noexcept { return _m_ok; }
 
+		std::string read_line_then_ignore(std::string_view chars) noexcept override {
+			// Most ASCII ZEN records fit in the current block. Leave boundary
+			// crossings and EOF handling to ZenKit with the cursor untouched.
+			if (_m_position >= _m_cachePos && _m_position < _m_cachePos + _m_cacheLen) {
+				const auto* data = reinterpret_cast<const char*>(_m_cache.get());
+				const auto* begin = data + std::size_t(_m_position - _m_cachePos);
+				const auto* end = data + _m_cacheLen;
+				auto* p = begin;
+				while (p != end && *p != '\0' && *p != '\r' && *p != '\n') ++p;
+				if (p != end) {
+					const auto* next = p + 1;
+					if (*p != '\0' && !chars.empty()) {
+						while (next != end && *next != '\0' && chars.find(*next) != std::string_view::npos) ++next;
+						if (next == end || *next == '\0') return Read::read_line_then_ignore(chars);
+					}
+					_m_position += next - begin;
+					return std::string(begin, p);
+				}
+			}
+			return Read::read_line_then_ignore(chars);
+		}
+
 		std::size_t read(void* buf, std::size_t len) noexcept override {
 			if (!_m_ok || _m_position >= _m_length || len == 0) return 0;
 			const std::size_t maxn = static_cast<std::size_t>(std::min<std::uint64_t>(len, _m_length - _m_position));
@@ -213,7 +236,12 @@ namespace zenkit {
 					const std::size_t request = maxn - done;
 					need = std::min(want, std::max(request, std::size_t(64)));
 				}
-				if (!fillCache(_m_position, need)) break;
+				if (!fillCache(_m_position, need)) {
+					const std::size_t n = std::min(maxn - done, want);
+					if (!readRaw(_m_position, out + done, n)) break;
+					_m_position += n;
+					done += n;
+				}
 			}
 			return done;
 		}
@@ -264,7 +292,10 @@ namespace zenkit {
 		bool fillCache(std::uint64_t pos, std::size_t want) noexcept {
 			if (want > kChunk) want = kChunk;
 			if (!_m_cache || _m_cacheCap < want) {
-				_m_cache.reset(new unsigned char[want]);
+				auto* next = new (std::nothrow) unsigned char[want];
+				if (!next) return false;
+				_m_cache.reset(next);
+				_m_cacheLen = 0;
 				_m_cacheCap = want;
 			}
 			std::uint64_t filePos = _m_base + pos;
@@ -310,6 +341,12 @@ namespace zenkit {
 		std::unique_ptr<unsigned char[]> _m_cache;
 		std::size_t _m_cacheCap = 0;
 	};
+
+	std::unique_ptr<Read> openVobTreeFile(const std::string& path, size_t offset) {
+		auto file = std::make_unique<HostFileRead>(path, offset, 0, true, false);
+		if (!file->ok()) return nullptr;
+		return file;
+	}
 
 	static constexpr std::string_view VFS_DISK_SIGNATURE_G1 = "PSVDSC_V2.00\r\n\r\n";
 	static constexpr std::string_view VFS_DISK_SIGNATURE_G2 = "PSVDSC_V2.00\n\r\n\r";

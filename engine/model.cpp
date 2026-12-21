@@ -585,6 +585,15 @@ void Model::release() {
 				gfx::textureDestroy(t);
 		}
 	}
+	if (_lodMesh) {
+		gfx::meshDestroy(_lodMesh);
+		_lodMesh = nullptr;
+	}
+	free(_lodFirst);
+	free(_lodCount);
+	_lodFirst = nullptr;
+	_lodCount = nullptr;
+	_lodState = 0;
 	if (_mesh) {
 		if (_meshPool)
 			_meshPool->drop(_mesh);
@@ -684,8 +693,33 @@ bool Model::nodeMatrix(const Pose& pose, int node, float yaw, float lean, const 
 	return true;
 }
 
-void Model::drawSkinned(const Mat34* skin, Vec3 origin, const float light[3]) const {
+bool Model::prepareLod(float cellCm) {
+	if (_lodState != 0) return _lodState == 1;
+	if (!_mesh || _h.partCount == 0 || !(cellCm > 0.0f)) { _lodState = 2; return false; }
+	_lodFirst = static_cast<u32*>(calloc(_h.partCount, sizeof(u32)));
+	_lodCount = static_cast<u32*>(calloc(_h.partCount, sizeof(u32)));
+	if (!_lodFirst || !_lodCount) {
+		free(_lodFirst); free(_lodCount);
+		_lodFirst = nullptr; _lodCount = nullptr;
+		_lodState = 2;
+		return false;
+	}
+	_lodMesh = gfx::meshCreateLod(_mesh, _parts, _h.partCount, _h.posScale, cellCm, _lodFirst, _lodCount);
+	if (!_lodMesh) {
+		free(_lodFirst); free(_lodCount);
+		_lodFirst = nullptr; _lodCount = nullptr;
+		_lodState = 2;
+		return false;
+	}
+	_lodState = 1;
+	return true;
+}
+
+void Model::drawSkinned(const Mat34* skin, Vec3 origin, const float light[3], bool skipUntextured, u32 minPartTris,
+                        bool useLod) const {
 	if (!_mesh) return;
+	const bool lod = useLod && _lodState == 1 && _lodMesh != nullptr;
+	gfx::Mesh* const mesh = lod ? _lodMesh : _mesh;
 	float palette[MODEL_PALETTE * 12];
 	gfx::SkinDraw sd {};
 	sd.bones = palette;
@@ -698,10 +732,21 @@ void Model::drawSkinned(const Mat34* skin, Vec3 origin, const float light[3]) co
 	for (u32 i = 0; i < _h.partCount; ++i) {
 		const ModelPart& part = _parts[i];
 		if (!part.indexCount) continue;
+		if (minPartTris != 0 && part.indexCount < minPartTris * 3u) continue;
+		// A missing texture on a character part (some armour meshes carry a
+		// head placeholder without material) must not cover the real model
+		// with the white vertex-colour fallback.
+		if (skipUntextured && !_textures[i]) continue;
+		u32 firstIndex = part.firstIndex, indexCount = part.indexCount;
+		if (lod) {
+			firstIndex = _lodFirst[i];
+			indexCount = _lodCount[i];
+			if (indexCount == 0) continue;
+		}
 		for (u32 b = 0; b < part.boneCount; ++b) memcpy(palette + b * 12, skin[part.bones[b]].m, 12 * sizeof(float));
 		sd.boneCount = part.boneCount;
 		gfx::setMaterial(_textures[i], part.flags);
-		gfx::drawSkinned(_mesh, part.firstIndex, part.indexCount, sd);
+		gfx::drawSkinned(mesh, firstIndex, indexCount, sd);
 	}
 }
 

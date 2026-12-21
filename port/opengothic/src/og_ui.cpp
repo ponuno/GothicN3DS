@@ -1,4 +1,5 @@
 #include "og_ui.h"
+#include "og_diag.h"
 
 #include "camera.h"
 #include "g3ds/item_view.h"
@@ -8,6 +9,7 @@
 #include "inventory.h"
 #include "lang.h"
 #include "panel.h"
+#include "start_menu.h"
 #include "talk.h"
 #include "ui.h"
 
@@ -212,6 +214,23 @@ const char* attributeWord(int a) {
 	}
 }
 
+void hudBar(g3::Ui& ui, const g3::UiPicture& back, const g3::UiPicture& fill, int x0, int y0, int w, float share,
+            u32 colour, u32 tint = 0xFFFFFFFFu) {
+	share = g3::clamp(share, 0.0f, 1.0f);
+	if (!back.loaded()) {
+		ui.bar(x0, y0, x0 + w, y0 + 6, share, colour);
+		ui.frame(x0 - 1, y0 - 1, x0 + w + 1, y0 + 7, 0x86683BE0u);
+		return;
+	}
+	const int h = g3::max(6, w * int(back.origH) / g3::max(int(back.origW), 1));
+	g3::drawUiPicture(ui, back, x0, y0, x0 + w, y0 + h);
+	const int pad = 9 * w / 256, innerH = h * 24 / 32, innerY = y0 + (h - innerH) / 2;
+	const int innerW = int((w - 2 * pad) * share);
+	if (innerW <= 0) return;
+	if (fill.loaded()) g3::drawUiPicture(ui, fill, x0 + pad, innerY, x0 + pad + innerW, innerY + innerH, tint);
+	else ui.bar(x0 + pad, innerY, x0 + pad + innerW, innerY + innerH, 1.0f, colour);
+}
+
 void addRow(g3::ItemEntry& e, const char* label, int value, bool hasValue = true, bool warn = false) {
 	if (e.rowCount >= g3::ITEM_ROWS) return;
 	g3::ItemRow& r = e.rows[e.rowCount++];
@@ -317,6 +336,11 @@ struct PortUi::Impl {
 	g3::ItemPictures pictures;
 	g3::PanelSkin skin;
 	bool skinLoaded = false;
+	g3::UiPicture barBack, barHealth, barMana, barMisc, logPaper;
+	g3::UiPicture docPic, chapterPic;
+	Focus hudFocus;
+	const Npc* hudTarget = nullptr;
+	bool hudLocked = false;
 	g3::InventoryPanel panel;
 	g3::InventoryView view;
 	bool panelReady = false;
@@ -421,6 +445,20 @@ struct PortUi::Impl {
 	}
 	void bumpChest() { ++chestSerial; }
 	void bumpDoc() { ++docSerial; }
+
+	Item* selectedItem() {
+		if (!gothic) return nullptr;
+		Npc* hero = gothic->player();
+		if (!hero) return nullptr;
+		const u32 sym = panel.selected();
+		if (panel.page() == g3::InventoryPanel::PAGE_CHEST && panel.side() == 0) {
+			if (trading && trader) return trader->getItem(sym);
+			if (chestKind == CK_Container && chestInter) return chestInter->inventory().getItem(sym);
+			if (chestKind == CK_Corpse && chestNpc) return chestNpc->getItem(sym);
+			return nullptr;
+		}
+		return hero->getItem(sym);
+	}
 
 	// ---- item pictures ----
 	i16 thumbOf(const Item& it) {
@@ -1241,6 +1279,7 @@ struct PortUi::Impl {
 
 	void dlgSkip() {
 		if (dlgCurTime > 0) {
+			ogDiag("runtime.dialog skip player=%d remaining=%u", int(dlgCurIsPl), unsigned(dlgCurTime));
 			if (dlgPl) dlgPl->setAiOutputBarrier(0, false);
 			if (dlgOther) dlgOther->setAiOutputBarrier(0, false);
 			dlgCurTime = 1;
@@ -1678,6 +1717,7 @@ struct PortUi::Impl {
 		docShowPlayer = false;
 		docWx = docWy = docWw = docWh = 0.0f;
 		docImage.clear();
+		g3::freeUiPicture(docPic);
 		++docSerial;
 		if (panel.page() == g3::InventoryPanel::PAGE_DOC) panel.openPage(g3::InventoryPanel::PAGE_PLAY);
 	}
@@ -1824,7 +1864,10 @@ struct PortUi::Impl {
 		}
 		if (chapterActive) {
 			chapterTime -= dtSec;
-			if (chapterTime <= 0.0f) chapterActive = false;
+			if (chapterTime <= 0.0f) {
+				chapterActive = false;
+				g3::freeUiPicture(chapterPic);
+			}
 		}
 		const bool wait = isDialogActive() && dlgHaveToWaitOutput();
 		if (wait != lastWaitOutput) {
@@ -1852,7 +1895,81 @@ struct PortUi::Impl {
 	// ---- top overlay ----
 	void drawTop(g3::Ui& ui, Gothic& g) {
 		const int W = 400, H = 240;
-		(void)W;
+		Camera* cam = g.camera();
+		const auto projectToTop = [&](const Tempest::Vec3& pos, int& x, int& y) -> bool {
+			if (cam == nullptr) return false;
+			Tempest::Matrix4x4 vp = cam->viewProj();
+			Tempest::Vec4 p {pos.x, pos.y, pos.z, 1.0f};
+			vp.project(p);
+			if (p.w <= 0.001f) return false;
+			const float nx = p.x / p.w, ny = p.y / p.w;
+			x = int((nx * 0.5f + 0.5f) * float(W));
+			y = int((ny * 0.5f + 0.5f) * float(H));
+			return x > -50 && x < W + 50 && y > -50 && y < H + 50;
+		};
+		Npc* hero = g.player();
+		const bool items = view.present && (panel.inspecting() > 0.0f || panel.assigning());
+		const bool character = view.present && hero != nullptr;
+		const int lhTop = g3::Ui::lineHeight(g3::ui::TEXT);
+		// ---- the top-screen HUD (as in the Legacy renderer) ----
+		if (character) {
+			if (!items && hero->weaponState() == WeaponState::Mage && view.manaMax > 0) {
+				hudBar(ui, barBack, barMana, W - 120, H - 22, 110, float(view.mana) / float(view.manaMax), 0x4678E0FFu);
+			}
+			const Npc* target = hudTarget;
+			if (target != nullptr && target != hero && !target->isDown() && !view.talk.active && !isDialogActive()) {
+				char name[64];
+				copyText(target->displayName(), name, sizeof(name));
+				const bool hostile = hero->isEnemy(*target);
+				if (name[0]) ui.text(W / 2, 4, name, hudLocked ? g3::ui::GOLD : g3::ui::WHITE, g3::ui::TEXT, g3::ui::CENTER);
+				const g3::i32 thp = target->attribute(ATR_HITPOINTS);
+				const g3::i32 tmax = target->attribute(ATR_HITPOINTSMAX);
+				const bool armed = hero->weaponState() != WeaponState::NoWeapon;
+				if (tmax > 0 && (armed || thp < tmax))
+					hudBar(ui, barBack, barHealth, W / 2 - 60, 4 + lhTop, 120, float(thp) / float(tmax),
+					       hostile ? g3::ui::RED : 0xA0A0A0FFu, hostile ? 0xFFFFFFFFu : 0xA8A8A8FFu);
+				if (hudLocked) {
+					int x = 0, y = 0;
+					const Tempest::Vec3 p = target->position() + Tempest::Vec3(0.0f, target->isMonster() ? 130.0f : 205.0f, 0.0f);
+					if (projectToTop(p, x, y)) ui.text(x, y - lhTop, "\xE2\x96\xBC", g3::ui::GOLD, g3::ui::TEXT, g3::ui::CENTER);
+				}
+			}
+			// The thing or person in focus, with the button that acts on it.
+			if (hudFocus && !items && !panel.open() && !isDialogActive()) {
+				char line[128] = "";
+				if (hudFocus.npc) {
+					char nm[64];
+					copyText(hudFocus.npc->displayName(), nm, sizeof(nm));
+					if (hudFocus.npc->isDown()) std::snprintf(line, sizeof(line), g3::tr("Обыскать: %s"), nm);
+					else std::snprintf(line, sizeof(line), g3::tr("Поговорить: %s"), nm);
+				} else if (hudFocus.item) {
+					copyText(hudFocus.item->displayName(), line, sizeof(line));
+				} else if (hudFocus.interactive) {
+					char nm[64];
+					copyText(hudFocus.interactive->displayName(), nm, sizeof(nm));
+					if (hudFocus.interactive->isDoor()) {
+						if (hudFocus.interactive->needToLockpick(*hero))
+							std::snprintf(line, sizeof(line), "%s", g3::tr("Заперто: нужен ключ или отмычка"));
+						else
+							std::snprintf(line, sizeof(line), "%s", nm[0] ? nm : g3::tr("Открыть дверь"));
+					} else if (hudFocus.interactive->isLadder()) {
+						std::snprintf(line, sizeof(line), "%s", g3::tr("Подняться по лестнице"));
+					} else {
+						std::snprintf(line, sizeof(line), "%s", nm[0] ? nm : g3::tr("Использовать"));
+					}
+				}
+				if (line[0]) {
+					int x = 0, y = 0;
+					if (projectToTop(hudFocus.displayPosition(), x, y)) {
+						const int kw = g3::max(ui.measure("A") + 8, lhTop);
+						const int w = kw + 5 + ui.measure(line) + 10;
+						y = g3::clamp(y - 30, 20, H - 60);
+						ui.rect(x - w / 2, y - 2, x + w / 2, y + lhTop + 1, 0x0A0C10A0u);
+						ui.keyHint(x - w / 2 + 5, y, "A", line, g3::ui::WHITE, true);
+					}
+				}
+			}
+		}
 		// Document sheet.
 		if (docActive) {
 			ui.rect(0, 0, 400, H, 0x000000A0u);
@@ -1867,13 +1984,24 @@ struct PortUi::Impl {
 				ui.text(W / 2, y0 + 5, g3::tr("Карта"), 0x2A2014FFu, g3::ui::TITLE, g3::ui::CENTER, false);
 				const int mx0 = x0 + 14, my0 = y0 + 26, mx1 = x1 - 14, my1 = y1 - 24;
 				ui.frame(mx0, my0, mx1, my1, 0x5A4630FFu);
+				int px0 = mx0, py0 = my0, px1 = mx1, py1 = my1;
+				if (docPic.loaded()) {
+					const float sc = std::min(float(mx1 - mx0) / float(docPic.width), float(my1 - my0) / float(docPic.height));
+					const int dw = std::max(1, int(float(docPic.width) * sc));
+					const int dh = std::max(1, int(float(docPic.height) * sc));
+					px0 = mx0 + (mx1 - mx0 - dw) / 2;
+					py0 = my0 + (my1 - my0 - dh) / 2;
+					px1 = px0 + dw;
+					py1 = py0 + dh;
+					g3::drawUiPicture(ui, docPic, px0, py0, px1, py1);
+				}
 				if (docShowPlayer && g.player() && docWw > 0.0f && docWh > 0.0f) {
 					const Tempest::Vec3 pos = g.player()->position();
 					const float wx = (pos.x - docWx) / docWw;
 					const float wz = (pos.z - docWy) / docWh;
 					if (wx >= 0.0f && wx <= 1.0f && wz >= 0.0f && wz <= 1.0f) {
-						const int px = mx0 + int(wx * float(mx1 - mx0));
-						const int py = my0 + int(wz * float(my1 - my0));
+						const int px = px0 + int(wx * float(px1 - px0));
+						const int py = py0 + int(wz * float(py1 - py0));
 						ui.rect(px - 4, py - 4, px + 4, py + 4, 0x000000C0u);
 						ui.rect(px - 2, py - 2, px + 2, py + 2, 0xE04838FFu);
 					}
@@ -1896,29 +2024,35 @@ struct PortUi::Impl {
 		}
 		// Diary page.
 		if (panel.page() == g3::InventoryPanel::PAGE_DIARY) {
-			ui.rect(0, 0, 400, H, 0x0B0806FFu);
-			const int x0 = 24, x1 = 376, y0 = 18;
-			ui.rect(x0, y0, x1, H - 18, 0x120D08FFu);
-			ui.frame(x0, y0, x1, H - 18, 0x86683BE0u);
-			int y = y0 + 8;
+			ui.rect(0, 0, W, H, 0x0B0806FFu); // (the page keeps its 4:3 shape: dark bars at the sides)
+			const int px = (W - 320) / 2;
+			if (logPaper.loaded()) {
+				g3::drawUiPicture(ui, logPaper, px, 0, px + 320, H);
+			} else {
+				ui.rect(px, 0, px + 320, H, 0x120D08FFu);
+				ui.frame(px, 0, px + 320, H, 0x86683BE0u);
+			}
+			const int x0 = px + 25, x1 = px + 295;
+			const int textTop = 19, textBottom = 206;
+			int y = textTop + 4;
 			char buf[96];
 			if (view.chapterNumber > 0) {
 				std::snprintf(buf, sizeof(buf), "%s %d", g3::tr("Глава"), int(view.chapterNumber));
-				ui.text(x0 + 8, y, buf, g3::ui::GOLD);
-				y += 15;
+				ui.text(x0, y, buf, g3::ui::GOLD);
+				y += 14;
 			}
 			const int topic = panel.topic();
 			if (topic < 0 || u32(topic) >= view.topicCount) {
-				ui.text(x0 + 8, y, g3::tr("Выберите запись"), g3::ui::GREY);
+				ui.text(x0, y, g3::tr("Выберите запись"), g3::ui::GREY);
 			} else {
 				const g3::InventoryView::Topic& t = view.topics[topic];
-				ui.text(x0 + 8, y, t.name, 0xF4E8CAFFu, g3::ui::TITLE);
+				ui.text(x0, y, t.name, 0xF4E8CAFFu, g3::ui::TITLE);
 				y += 20;
-				for (u32 k = 0; k < t.count && y < H - 36; ++k) {
+				for (u32 k = 0; k < t.count && y < textBottom; ++k) {
 					const u32 idx = u32(t.first) + k;
 					if (idx >= view.entryCount) break;
-					y += 3;
-					const int used = drawWrapped(ui, x0 + 8, y, x1 - x0 - 16, view.entries[idx], 0xE2D8BEFFu, g3::ui::TEXT, 0);
+					y += 4;
+					const int used = drawWrapped(ui, x0, y, x1 - x0, view.entries[idx], 0xE2D8BEFFu, g3::ui::TEXT, 0);
 					y += used;
 				}
 			}
@@ -1931,43 +2065,100 @@ struct PortUi::Impl {
 			ui.text(W / 2, 8, view.talk.speaker, view.talk.heroSays ? g3::ui::WHITE : g3::ui::GOLD, g3::ui::TEXT, g3::ui::CENTER, false);
 			drawWrapped(ui, 22, 8 + lh, W - 44, view.talk.line, g3::ui::WHITE, g3::ui::TEXT, 4);
 		}
-		// Selected item info box.
-		if (view.present && panel.inspecting() > 0.0f &&
-		    (panel.page() == g3::InventoryPanel::PAGE_INVENTORY || panel.page() == g3::InventoryPanel::PAGE_CHEST)) {
-			const bool chestSide = panel.page() == g3::InventoryPanel::PAGE_CHEST && panel.side() == 0;
-			const g3::ItemEntry* list = chestSide ? view.chest.items : view.items;
-			const u32 count = chestSide ? view.chest.count : view.count;
-			const u32 sym = panel.selected();
-			const g3::ItemEntry* e = nullptr;
-			for (u32 i = 0; i < count; ++i) if (list[i].symbol == sym) { e = &list[i]; break; }
-			if (e) {
-				const int lh = g3::Ui::lineHeight(g3::ui::TEXT);
-				const int x0 = 112, x1 = 392, y0 = 146, y1 = 224, xm = 300;
-				ui.rect(x0, y0, x1, y1, 0x120D08C4u);
-				ui.rect(xm, y0, x1, y1, 0x120D0848u);
-				ui.frame(x0, y0, x1, y1, 0x86683BC0u);
-				int y = y0 + 3;
-				ui.text((x0 + xm) / 2, y, e->name, 0xF4E8CAFFu, g3::ui::TEXT, g3::ui::CENTER);
-				y += lh + 4;
-				for (int r = 0; r < e->rowCount && y + lh <= y1 - 2; ++r) {
-					const g3::ItemRow& row = e->rows[r];
-					const u32 col = row.warn ? g3::ui::RED : 0xE2D8BEFFu;
-					ui.text(x0 + 8, y, row.label, col);
-					if (row.value[0]) ui.text(xm - 6, y, row.value, col, g3::ui::TEXT, g3::ui::RIGHT);
-					y += lh;
+		// Selected item info box and the control hints (as in the Legacy HUD).
+		const bool lockPage = panel.page() == g3::InventoryPanel::PAGE_LOCK;
+		const bool chestPage = panel.page() == g3::InventoryPanel::PAGE_CHEST;
+		const bool chestSide = chestPage && panel.side() == 0;
+		const bool itemOverlay = view.present && (panel.inspecting() > 0.0f || panel.assigning());
+		const g3::ItemEntry* list = chestSide ? view.chest.items : view.items;
+		const u32 listCount = chestSide ? view.chest.count : view.count;
+		const u32 shown = panel.selected();
+		const g3::ItemEntry* e = nullptr;
+		if (!lockPage)
+			for (u32 i = 0; i < listCount; ++i)
+				if (list[i].symbol == shown) { e = &list[i]; break; }
+		const int lh = g3::Ui::lineHeight(g3::ui::TEXT);
+		const int x0 = 112, x1 = 392, y0 = 148, y1 = 222, xm = 300;
+		if (itemOverlay && e && (panel.page() == g3::InventoryPanel::PAGE_INVENTORY || chestPage)) {
+			ui.rect(x0, y0, xm, y1, 0x120D08C4u);
+			ui.rect(xm, y0, x1, y1, 0x120D0848u);
+			ui.frame(x0, y0, x1, y1, 0x86683BC0u);
+			int y = y0 + 3;
+			ui.text((x0 + xm) / 2, y, e->name, 0xF4E8CAFFu, g3::ui::TEXT, g3::ui::CENTER);
+			y += lh + 6;
+			for (int r = 0; r < e->rowCount && y + lh <= y1 - 2; ++r) {
+				const g3::ItemRow& row = e->rows[r];
+				const u32 col = row.warn ? g3::ui::RED : 0xE2D8BEFFu;
+				ui.text(x0 + 10, y, row.label, col);
+				if (row.value[0]) ui.text(xm - 8, y, row.value, col, g3::ui::TEXT, g3::ui::RIGHT);
+				y += lh;
+			}
+			Item* selItem = selectedItem();
+			const bool hasVisual = selItem != nullptr && !selItem->handle().visual.empty();
+			if (!hasVisual && e->icon < g3::ICON_COUNT)
+				ui.icon(xm + (x1 - xm - 64) / 2, y0 + 5, e->icon, e->tint, 4, 200);
+		}
+		if (itemOverlay || lockPage) {
+			int x = x0 + 4;
+			const int y = H - 15;
+			const auto hint = [&](const char* key, const char* what, bool on) {
+				x += ui.keyHint(x, y, key, what, on ? 0xE2D8BEFFu : g3::ui::DARK, on) + 10;
+			};
+			if (lockPage) {
+				hint("L", g3::tr("Влево"), true);
+				hint("R", g3::tr("Вправо"), true);
+				hint("B", g3::tr("Отмена"), true);
+			} else if (chestPage && view.chest.trade) {
+				hint("A", chestSide ? g3::tr("Купить") : g3::tr("Продать"), e != nullptr);
+				hint("X", g3::tr("Всю стопку"), e != nullptr);
+				hint("L R", chestSide ? g3::tr("Рюкзак") : g3::tr("Товар"), true);
+				hint("B", g3::tr("Закрыть"), true);
+				char purse[96];
+				std::snprintf(purse, sizeof(purse), g3::tr("%s: у вас %ld, у торговца %ld"),
+				              view.chest.currency[0] ? view.chest.currency : g3::tr("Руда"),
+				              static_cast<long>(view.chest.gold), static_cast<long>(view.chest.traderGold));
+				if (e && e->price > 0) {
+					char price[24];
+					std::snprintf(price, sizeof(price), g3::tr("Цена: %ld"), static_cast<long>(e->price));
+					ui.text((xm + x1) / 2, y1 - lh - 3, price,
+					        chestSide && e->price > view.chest.gold ? g3::ui::RED : 0xE8D890FFu, g3::ui::TEXT, g3::ui::CENTER);
 				}
-				if (e->icon < g3::ICON_COUNT) ui.icon(xm + (x1 - xm - 64) / 2, y0 + 6, e->icon, e->tint, 4, 220);
-				if (e->action[0])
-					ui.text((xm + x1) / 2, y1 - lh - 3, e->action, 0xE8D890FFu, g3::ui::TEXT, g3::ui::CENTER);
+				const int w = ui.measure(purse);
+				if (x + w + 12 < x1 - 4) ui.text(x1 - 4, y, purse, 0xE8D890FFu, g3::ui::TEXT, g3::ui::RIGHT);
+			} else if (chestPage) {
+				hint("A", g3::tr("Переложить"), e != nullptr);
+				hint("L R", panel.side() == 0 ? g3::tr("Рюкзак") : g3::tr("Сундук"), true);
+				if (view.chest.count > 0) hint("X", g3::tr("Взять всё"), true);
+				hint("B", g3::tr("Закрыть"), true);
+			} else {
+				const bool can = e && (e->flags & g3::ITEMF_ACTION) &&
+				                 !((e->flags & g3::ITEMF_BLOCKED) && !(e->flags & g3::ITEMF_EQUIPPED));
+				const char* action = !e ? "—" : e->action[0] ? e->action : "—";
+				if (panel.assigning()) {
+					hint("A", g3::tr("В слот"), e && (e->flags & g3::ITEMF_QUICK));
+					hint("Y", g3::tr("Выбросить"), e != nullptr);
+					hint("B", g3::tr("Отмена"), true);
+				} else {
+					hint("A", action, can);
+					if (e && (e->flags & g3::ITEMF_QUICK)) hint("X", g3::tr("В слот"), true);
+					hint("Y", g3::tr("Выбросить"), e != nullptr);
+					hint("B", g3::tr("Закрыть"), true);
+				}
 			}
 		}
 		// Chapter card.
 		if (chapterActive) {
 			const float a = std::min(1.0f, chapterTime / 0.7f);
-			(void)a;
+			const u32 alpha = u32(g3::clamp(a, 0.0f, 1.0f) * 255.0f);
 			ui.rect(0, 0, W, H, 0x000000D0u);
-			ui.text(W / 2, H / 2 - 24, chapterTitle.c_str(), g3::ui::GOLD, g3::ui::TITLE, g3::ui::CENTER);
-			ui.text(W / 2, H / 2 + 4, chapterSub.c_str(), g3::ui::WHITE, g3::ui::TEXT, g3::ui::CENTER);
+			if (chapterPic.loaded()) {
+				ui.picture(chapterPic.tex, chapterPic.width, chapterPic.height, u8(alpha));
+				ui.text(W / 2, 22, chapterTitle.c_str(), (g3::ui::WHITE & 0xFFFFFF00u) | alpha, g3::ui::TITLE, g3::ui::CENTER);
+				ui.text(W / 2, H - 22 - lh, chapterSub.c_str(), (g3::ui::WHITE & 0xFFFFFF00u) | alpha, g3::ui::TEXT, g3::ui::CENTER);
+			} else {
+				ui.text(W / 2, H / 2 - 24, chapterTitle.c_str(), g3::ui::GOLD, g3::ui::TITLE, g3::ui::CENTER);
+				ui.text(W / 2, H / 2 + 4, chapterSub.c_str(), g3::ui::WHITE, g3::ui::TEXT, g3::ui::CENTER);
+			}
 		}
 		// Toast.
 		if (toastTime > 0.0f && toast[0]) {
@@ -1998,8 +2189,16 @@ bool PortUi::init(const char* uiPakPath) {
 				}
 			}
 			impl_->skinLoaded = impl_->skin.load(impl_->pak);
+			g3::loadUiPicture(impl_->pak, "bar_back", impl_->barBack);
+			g3::loadUiPicture(impl_->pak, "bar_health", impl_->barHealth);
+			g3::loadUiPicture(impl_->pak, "bar_mana", impl_->barMana);
+			g3::loadUiPicture(impl_->pak, "bar_misc", impl_->barMisc);
+			g3::loadUiPicture(impl_->pak, "log_paper", impl_->logPaper);
 		}
 	}
+	ogDiag("ui: pak=%s open=%d skin=%d bars=%d/%d/%d/%d diary=%d", uiPakPath ? uiPakPath : "(null)",
+	       int(impl_->pakOpen), int(impl_->skinLoaded), int(impl_->barBack.loaded()), int(impl_->barHealth.loaded()),
+	       int(impl_->barMana.loaded()), int(impl_->barMisc.loaded()), int(impl_->logPaper.loaded()));
 	impl_->panelReady = impl_->panel.init();
 	impl_->panel.setPictures(&impl_->pictures);
 	impl_->panel.setSkin(impl_->skinLoaded ? &impl_->skin : nullptr);
@@ -2017,6 +2216,16 @@ void PortUi::shutdown() {
 	impl_->skin.release();
 	impl_->skinLoaded = false;
 	impl_->pictures.release();
+	g3::freeUiPicture(impl_->barBack);
+	g3::freeUiPicture(impl_->barHealth);
+	g3::freeUiPicture(impl_->barMana);
+	g3::freeUiPicture(impl_->barMisc);
+	g3::freeUiPicture(impl_->logPaper);
+	g3::freeUiPicture(impl_->docPic);
+	g3::freeUiPicture(impl_->chapterPic);
+	impl_->hudFocus = Focus();
+	impl_->hudTarget = nullptr;
+	impl_->hudLocked = false;
 	if (impl_->pakOpen) {
 		impl_->pak.close();
 		impl_->pakOpen = false;
@@ -2047,6 +2256,8 @@ void PortUi::reset() {
 	impl_->docShowPlayer = false;
 	impl_->docWx = impl_->docWy = impl_->docWw = impl_->docWh = 0.0f;
 	impl_->docImage.clear();
+	g3::freeUiPicture(impl_->docPic);
+	g3::freeUiPicture(impl_->chapterPic);
 	impl_->trading = false;
 	impl_->trader = nullptr;
 	impl_->dlgPl = nullptr;
@@ -2056,6 +2267,9 @@ void PortUi::reset() {
 	impl_->dlgChoices.clear();
 	impl_->dlgExcept.clear();
 	impl_->dlgText.clear();
+	impl_->hudFocus = Focus();
+	impl_->hudTarget = nullptr;
+	impl_->hudLocked = false;
 	impl_->message[0] = 0;
 	impl_->messageTime = 0.0f;
 	impl_->toast[0] = 0;
@@ -2099,6 +2313,24 @@ void PortUi::postTick(Gothic& g, uint32_t dtMs, float dtSec) {
 
 void PortUi::drawTop(g3::Ui& ui, Gothic& gothic) {
 	impl_->drawTop(ui, gothic);
+}
+
+void PortUi::setHudState(const Focus& focus, const Npc* target, bool locked) {
+	if (!impl_) return;
+	impl_->hudFocus = focus;
+	impl_->hudTarget = target;
+	impl_->hudLocked = locked;
+}
+
+bool PortUi::showcaseVisual(std::string_view& visual) const {
+	if (!impl_ || !impl_->gothic) return false;
+	if (!impl_->view.present || !(impl_->panel.inspecting() > 0.0f || impl_->panel.assigning())) return false;
+	Item* it = impl_->selectedItem();
+	if (!it) return false;
+	const std::string& v = it->handle().visual;
+	if (v.empty()) return false;
+	visual = v;
+	return true;
 }
 
 bool PortUi::drawBottom() {
@@ -2184,6 +2416,12 @@ void PortUi::onShowDocument(const DocumentMenu::Show& doc) {
 	impl_->docWw = float(doc.wbounds.w);
 	impl_->docWh = float(doc.wbounds.h);
 	impl_->docImage = doc.img;
+	if (impl_->docImage.empty())
+		for (const DocumentMenu::Page& p : doc.pages)
+			if (!p.img.empty()) { impl_->docImage = p.img; break; }
+	g3::freeUiPicture(impl_->docPic);
+	if (impl_->docMap && !impl_->docImage.empty())
+		g3::loadUiPicture(impl_->pak, impl_->docImage.c_str(), impl_->docPic);
 	++impl_->docSerial;
 	impl_->panel.openPage(g3::InventoryPanel::PAGE_DOC);
 }
@@ -2192,6 +2430,8 @@ void PortUi::onIntroChapter(const ChapterScreen::Show& ch) {
 	impl_->chapterTitle = textOf(ch.title);
 	impl_->chapterSub = textOf(ch.subtitle);
 	impl_->chapterTime = std::max(2.5f, std::min(float(ch.time) / 1000.0f, 10.0f));
+	g3::freeUiPicture(impl_->chapterPic);
+	if (!ch.img.empty()) g3::loadUiPicture(impl_->pak, ch.img.c_str(), impl_->chapterPic);
 	impl_->chapterActive = true;
 }
 

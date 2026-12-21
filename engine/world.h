@@ -346,6 +346,9 @@ private:
 		u32 mixFrame = 0;  // the draw() lodMix was last stepped in (classify() runs more than once a frame)
 		u8 texOk = 0;      // 1: the textures of its full batches have been seen all there (fix106); 0: not yet looked at
 		u8 holdFrames = 0; // frames its stand-ins have been kept for the textures that are on their way
+		u32 cacheFrame = 0xFFFFFFFFu;
+		u8 stateCache = 0;
+		float nearCache = 0.0f, farCache = 0.0f;
 	};
 	struct Loaded {
 		gfx::Mesh* mesh;
@@ -474,6 +477,7 @@ private:
 	}
 	float edgeBand() const { return _cfg.farDistance > _cfg.drawDistance && _cfg.edgeFadeShare > 0.0f && gfx::fadeSupported() ? min(_cfg.drawDistance * _cfg.edgeFadeShare, _cfg.edgeFadeMax) : 0.0f; }
 	void classify(const Loaded& l, u32 index, bool count);
+	bool restoreClassified(const Loaded& l);
 public:
 	// How far a dissolve gets this frame, 1..255 (255: all of it); worked out by draw(). Characters dissolve by it too.
 	int fadeStep() const { return _fadeStep; }
@@ -519,6 +523,7 @@ private:
 	u32 _entryHash = 0;
 	WorldHeader _hdr {};
 	WorldMaterial* _materials = nullptr;
+	u16* _matFlags = nullptr; // compact copy of material flags for the batch loop
 	u32* _textures = nullptr; // texture table: pak hashes
 	WorldPortal* _portals = nullptr;
 	WorldLadder* _ladders = nullptr;

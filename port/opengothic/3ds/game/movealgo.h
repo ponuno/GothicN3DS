@@ -59,6 +59,7 @@ class MoveAlgo final {
 
     void    multSpeed(float s){ mulSpeed=s; }
     void    clearSpeed();
+    void    resetForTeleport();
     bool    accessDamFly(float dx, float dz, char hitType);
 
     bool    testSlide(const Tempest::Vec3& p, DynamicWorld::CollisionTest& out) const;
@@ -92,8 +93,12 @@ class MoveAlgo final {
     bool    canFallByGravity() const;
 
     bool    checkLastBounce() const;
+    bool    canSkipTick(uint64_t dt) const;
+    bool    drySupport() const { return cache.stable && cache.v.y>=cacheW.wdepth; }
 
   private:
+    bool    canStay(const Tempest::Vec3& pos) const;
+    int     canStayWhy(const Tempest::Vec3& pos) const;
     void    tickMobsi (uint64_t dt);
     void    tickClimb (uint64_t dt);
     void    tickJumpup(uint64_t dt);

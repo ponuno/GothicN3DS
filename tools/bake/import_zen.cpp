@@ -11,6 +11,7 @@
 #include "g3ds/world.h"
 #include "ground.h"
 #include "vertex_fx.h"
+#include "impostor.h"
 
 #include <zenkit/CutsceneLibrary.hh>
 #include <zenkit/DaedalusVm.hh>
@@ -2122,6 +2123,16 @@ void appendObjects(const zenkit::World& world, const zenkit::Vfs& vfs, zenkit::G
 	// Plants (vertex_fx.h): by the object's name, else by a part's material or texture.
 	std::map<std::string, u32> plantsByName, plantsByPart;
 	u32 plantKinds[4] = {0, 0, 0, 0};
+	// 2D impostors (--impostor): one atlas per large visual, shared by every placement of it.
+	struct ImpostorTemplate {
+		bool valid = false;
+		u16 material = 0;
+		float center[3] = {0, 0, 0};
+		float half = 0;
+	};
+	std::map<std::string, ImpostorTemplate> impostorTemplates;
+	std::map<std::string, SrcImage> impostorSourceTextures; // source texture -> pixels, stable addresses
+	std::map<std::string, std::pair<u64, u32>> impostorCost; // visual -> (full triangles, copies)
 	for (const ObjectInstance& inst : instances) {
 		const zenkit::VirtualObject& vob = *inst.vob;
 		const size_t firstTriangle = scene.triangles.size();
@@ -2287,6 +2298,159 @@ void appendObjects(const zenkit::World& world, const zenkit::Vfs& vfs, zenkit::G
 			scene.plants.push_back(std::move(plant));
 			++(objectKind != PlantKind::None ? plantsByName : plantsByPart)[visualName.empty() ? std::string("?") : visualName];
 		}
+
+		// 2D far LOD for large static objects (--impostor): the full mesh stays as BATCH_LOD_FULL_ONLY,
+		// and two crossed cut-out quads carrying a baked two-view texture are added as BATCH_LOD_FAR_ONLY.
+		const size_t endTriangle = scene.triangles.size();
+		if (opt.impostor && !decal && inst.mesh->kind == VisualKind::Mesh && detail == DETAIL_ALWAYS &&
+		    endTriangle > firstTriangle + 8) {
+			const std::string impKey = visualName.empty() ? inst.mesh->source : visualName;
+			auto tmplIt = impostorTemplates.find(impKey);
+			if (tmplIt == impostorTemplates.end()) {
+				ImpostorTemplate tmpl;
+				std::vector<ImpostorTri> impTris;
+				impTris.reserve(size_t(inst.mesh->triangles));
+				for (const FlatSub& sub : inst.mesh->subs) {
+					if (sub.material.water || sub.material.blend == SrcBlend::Add) continue;
+					const SrcImage* tex = nullptr;
+					if (!sub.material.texture.empty()) {
+						auto ti = impostorSourceTextures.find(sub.material.texture);
+						if (ti == impostorSourceTextures.end()) {
+							SrcImage img;
+							bool ok = false;
+							try {
+								ok = loadZenTexture(vfs, sub.material.texture, img);
+							} catch (const std::exception&) {
+								ok = false;
+							}
+							if (!ok) img = SrcImage {};
+							ti = impostorSourceTextures.emplace(sub.material.texture, std::move(img)).first;
+						}
+						if (ti->second.width > 0 && ti->second.height > 0) tex = &ti->second;
+					}
+					const u8* colr = sub.material.hasColor ? sub.material.color : nullptr;
+					for (size_t t = 0; t + 2 < sub.verts.size(); t += 3) {
+						ImpostorTri it;
+						for (int k = 0; k < 3; ++k) {
+							const FlatVertex& v = sub.verts[t + size_t(k)];
+							for (int a = 0; a < 3; ++a) {
+								it.p[k][a] = v.pos[a];
+								it.n[k][a] = v.normal[a];
+							}
+							it.uv[k][0] = v.uv[0];
+							it.uv[k][1] = v.uv[1];
+						}
+						it.tex = tex;
+						if (colr) {
+							it.color[0] = colr[0];
+							it.color[1] = colr[1];
+							it.color[2] = colr[2];
+						}
+						impTris.push_back(it);
+					}
+				}
+				ImpostorAtlas atlas = renderImpostorAtlas(impTris, opt.impostorTile, 1);
+				if (atlas.opaque > 0) {
+					const std::string texName = "G3IMP_" + std::to_string(scene.images.size()) + ".TGA";
+					scene.images[texName] = atlas.image;
+					SrcMaterial bm;
+					bm.name = "G3IMP_" + impKey;
+					bm.texture = texName;
+					bm.noCollision = true;
+					bm.impostor = true;
+					bm.blend = SrcBlend::Opaque;
+					const std::string key = materialKey(bm);
+					auto mit = materialIndex.find(key);
+					if (mit == materialIndex.end()) {
+						mit = materialIndex.emplace(key, u32(scene.materials.size())).first;
+						scene.materials.push_back(bm);
+					}
+					tmpl.valid = true;
+					tmpl.material = u16(mit->second);
+					for (int a = 0; a < 3; ++a) tmpl.center[a] = atlas.center[a];
+					tmpl.half = atlas.half;
+					++scene.impostorTextures;
+				}
+				tmplIt = impostorTemplates.emplace(impKey, tmpl).first;
+			}
+			const ImpostorTemplate& tmpl = tmplIt->second;
+			if (tmpl.valid) {
+				const size_t billStart = scene.triangles.size();
+				const float h = std::max(tmpl.half * 1.04f, 1.0f);
+				const float c0 = tmpl.center[0], c1 = tmpl.center[1], c2 = tmpl.center[2];
+				auto wv = [&](float lx, float ly, float lz, float u, float v) {
+					SrcVertex sv {};
+					sv.pos[0] = col[0].x * lx + col[1].x * ly + col[2].x * lz + vob.position.x;
+					sv.pos[1] = col[0].y * lx + col[1].y * ly + col[2].y * lz + vob.position.y;
+					sv.pos[2] = col[0].z * lx + col[1].z * ly + col[2].z * lz + vob.position.z;
+					sv.uv[0] = u;
+					sv.uv[1] = v;
+					for (int a = 0; a < 3; ++a) sv.rgba[a] = light[a];
+					sv.rgba[3] = light[3];
+					return sv;
+				};
+				auto addTri = [&](const SrcVertex& a, const SrcVertex& b, const SrcVertex& c) {
+					SrcTriangle t;
+					t.v[0] = a;
+					t.v[1] = b;
+					t.v[2] = c;
+					t.material = tmpl.material;
+					t.detail = detail;
+					t.lod = 2; // BATCH_LOD_FAR_ONLY
+					scene.triangles.push_back(t);
+				};
+				auto addQuad = [&](const SrcVertex& tl, const SrcVertex& tr, const SrcVertex& br, const SrcVertex& bl) {
+					addTri(tl, tr, br);
+					addTri(tl, br, bl);
+					addTri(tl, br, tr); // back side
+					addTri(tl, bl, br);
+				};
+				// Plane A (local XY, view from +Z): the left tile.
+				addQuad(wv(c0 - h, c1 + h, c2, 0.0f, 0.0f), wv(c0 + h, c1 + h, c2, 0.5f, 0.0f),
+				        wv(c0 + h, c1 - h, c2, 0.5f, 1.0f), wv(c0 - h, c1 - h, c2, 0.0f, 1.0f));
+				// Plane B (local ZY, view from +X): the right tile.
+				addQuad(wv(c0, c1 + h, c2 - h, 0.5f, 0.0f), wv(c0, c1 + h, c2 + h, 1.0f, 0.0f),
+				        wv(c0, c1 - h, c2 + h, 1.0f, 1.0f), wv(c0, c1 - h, c2 - h, 0.5f, 1.0f));
+				const size_t billCount = scene.triangles.size() - billStart;
+				for (size_t t = firstTriangle; t < endTriangle; ++t) scene.triangles[t].lod = 1; // BATCH_LOD_FULL_ONLY
+				PlantKind swayKind = objectKind;
+				if (swayKind == PlantKind::None)
+					for (const auto& pk : partKinds)
+						if (pk.second != PlantKind::None) { swayKind = pk.second; break; }
+				if (swayKind != PlantKind::None) {
+					float footY = 1e30f, topY = -1e30f;
+					for (size_t t = firstTriangle; t < endTriangle; ++t)
+						for (const SrcVertex& v : scene.triangles[t].v) {
+							footY = std::min(footY, v.pos[1]);
+							topY = std::max(topY, v.pos[1]);
+						}
+					markSway(scene.triangles.data() + billStart, billCount, swayKind, footY, topY, plantSway(swayKind, topY - footY));
+				}
+				scene.hasImpostors = true;
+				++scene.impostorObjects;
+				scene.impostorFullTriangles += endTriangle - firstTriangle;
+				scene.impostorTriangles += billCount;
+				auto& ic = impostorCost[impKey];
+				ic.first += endTriangle - firstTriangle;
+				++ic.second;
+			}
+		}
+	}
+	if (scene.hasImpostors) {
+		std::string note = "2D impostors (--impostor): " + std::to_string(scene.impostorObjects) + " objects, " +
+		                   std::to_string(scene.impostorTextures) + " textures, " + std::to_string(scene.impostorFullTriangles) +
+		                   " full triangles replaced at distance by " + std::to_string(scene.impostorTriangles) + " billboard triangles";
+		std::vector<std::pair<u64, std::string>> top;
+		for (const auto& kv : impostorCost) top.emplace_back(kv.second.first, kv.first);
+		std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+		if (!top.empty()) {
+			note += "; heaviest:";
+			for (size_t i = 0; i < top.size() && i < 16; ++i) {
+				const auto& ic = impostorCost[top[i].second];
+				note += (i ? ", " : " ") + top[i].second + " " + std::to_string(ic.first) + " (" + std::to_string(ic.second) + "x)";
+			}
+		}
+		scene.notes.push_back(note);
 	}
 	if (!plantsByName.empty() || !plantsByPart.empty()) {
 		auto top = [](const std::map<std::string, u32>& m) {

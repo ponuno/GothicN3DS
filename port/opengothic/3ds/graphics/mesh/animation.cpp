@@ -13,11 +13,31 @@
 #include "og_loadstats.h"
 #ifdef __3DS__
 #include "og_vfs_3ds.h"
+#include "og_diag.h"
 #endif
 
 using namespace Tempest;
 
+#ifdef __3DS__
+static bool gPreloadRootMotion = false;
+#endif
+
 namespace {
+// Root tracks are shared by NPCs. Aliases can clamp transition time differently
+// and reverse playback, so cache the forward delta with its clamping mode.
+struct MotionSample final {
+  const Animation::AnimData* track = nullptr;
+  uint64_t                   at    = 0;
+  uint64_t                   dt    = 0;
+  Vec3                       delta = {};
+  bool                       clamp = false;
+  };
+
+static MotionSample& motionSlot(const Animation::AnimData* track) {
+  static MotionSample slots[128];
+  return slots[(reinterpret_cast<uintptr_t>(track) >> 4) % std::size(slots)];
+  }
+
 enum class ManChunkType : uint16_t {
   MARKER  = 0xa000u,
   SOURCE  = 0xa010u,
@@ -136,6 +156,22 @@ Animation::Animation(zenkit::ModelScript& p, std::string_view name, const bool i
   meshDef = std::move(p.skeleton);
 
   setupIndex();
+#ifdef __3DS__
+  // Root metadata is needed whenever a sequence enters an NPC pose, even if
+  // the character is never rendered. Read the small humanoid set once during
+  // loading instead of stalling a gameplay tick on the first use of each clip.
+  gPreloadRootMotion = true;
+  for(auto& seq:sequences) {
+    if(seq.data==nullptr || seq.data->motionLoaded)
+      continue;
+    const auto& f = seq.data->manFile;
+    if(f.size()>=5 &&
+       (f[0]=='h'||f[0]=='H') && (f[1]=='u'||f[1]=='U') &&
+       (f[2]=='m'||f[2]=='M') && (f[3]=='a'||f[3]=='A') && (f[4]=='n'||f[4]=='N'))
+      seq.data->ensureMotion();
+    }
+  gPreloadRootMotion = false;
+#endif
   }
 
 const Animation::Sequence* Animation::sequence(std::string_view name) const {
@@ -304,6 +340,9 @@ void Animation::AnimData::loadHeader() {
   }
 
 Animation::AnimData::~AnimData() {
+  auto& slot = motionSlot(this);
+  if(slot.track==this)
+    slot.track = nullptr;
   unlinkSamples();
   }
 
@@ -349,7 +388,117 @@ zenkit::AnimationSample Animation::AnimData::sample(size_t index) const {
   return ret;
   }
 
-void Animation::AnimData::ensureSamples() {
+void Animation::AnimData::loadRoot() {
+  if(motionLoaded)
+    return;
+  const double t0 = PortEngine::ogTimeMs();
+  const auto* entry = manFile.empty() ? nullptr : PortEngine::ogFindVfs(manFile);
+  if(entry==nullptr) {
+    ensureHeader();
+    motionLoaded = true;
+    return;
+    }
+  auto reader = entry->open_read();
+  ManHeader mh;
+  if(!readManHeader(reader.get(),mh))
+    return;
+  if(!headerLoaded) {
+    headerLoaded = true;
+    fpsRate    = mh.fps;
+    numFrames  = mh.frameCount;
+    nodeCount  = mh.nodeCount;
+    posMin     = mh.posMin;
+    posScale   = mh.posScale;
+    headerValid = true;
+    setupEvents(fpsRate);
+    totalTimeMs = fpsRate>0.f ? float(numFrames)*1000.f/fpsRate : 0.f;
+    }
+  if(!headerValid || numFrames==0 || nodeCount==0) {
+    motionLoaded = true;
+    return;
+    }
+  const uint64_t stride = uint64_t(nodeCount)*sizeof(PackedSample);
+  while(!reader->eof()) {
+    const auto type = ManChunkType(reader->read_ushort());
+    const auto bytes = reader->read_uint();
+    if(type!=ManChunkType::SAMPLES) {
+      const auto start = reader->tell();
+      reader->seek(bytes,zenkit::Whence::CUR);
+      if(reader->tell()-start!=bytes)
+        return;
+      continue;
+      }
+    const uint64_t count = uint64_t(nodeCount)*numFrames;
+    const uint64_t prefix = 4+uint64_t(nodeCount)*4;
+    if(count==0 || prefix>bytes || count>(bytes-prefix)/sizeof(PackedSample))
+      return;
+    (void)reader->read_uint(); // checksum
+    std::vector<uint32_t> ids(nodeCount);
+    for(auto& id:ids) {
+      id = reader->read_uint();
+      if(reader->eof())
+        return;
+      }
+    if(ids[0]!=0) {
+      motionLoaded = true;
+      return;
+      }
+    Vec3 first = {};
+    Vec3 last  = {};
+    Vec3 move  = {};
+    std::vector<Vec3> track(numFrames>0 ? numFrames-1 : 0);
+    bool moveFlag = false;
+    uint16_t raw[6] = {};
+    const auto readPos = [&](Vec3& out) -> bool {
+      if(reader->read(raw,sizeof(raw))!=sizeof(raw))
+        return false;
+      out.x = float(raw[3])*posScale+posMin;
+      out.y = float(raw[4])*posScale+posMin;
+      out.z = float(raw[5])*posScale+posMin;
+      return true;
+      };
+    for(uint32_t fr=0; fr<numFrames; ++fr) {
+      Vec3 p = {};
+      if(!readPos(p))
+        return;
+      if(fr==0) {
+        first = p;
+        translate = p;
+        }
+      else if(fr<numFrames-1) {
+        const Vec3 d = {p.x-first.x,p.y-first.y,p.z-first.z};
+        track[fr] = d;
+        if(!(std::fabs(d.x)<3.0f && std::fabs(d.y)<3.0f && std::fabs(d.z)<3.0f))
+          moveFlag = true;
+        }
+      else {
+        move.x = p.x-first.x;
+        move.y = p.y-first.y;
+        move.z = p.z-first.z;
+        }
+      if(fr+1<numFrames)
+        reader->seek(ssize_t(stride-sizeof(raw)),zenkit::Whence::CUR);
+      }
+    nodeIndex = std::move(ids);
+    tr         = std::move(track);
+    moveTr     = move;
+    hasMoveTr  = moveFlag;
+    updateStillFlag();
+    motionLoaded = true;
+    break;
+    }
+  const double elapsed = PortEngine::ogTimeMs() - t0;
+  ++PortEngine::loadStats().manSamples.count;
+  PortEngine::loadStats().manSamples.ms += elapsed;
+#ifdef __3DS__
+  if(elapsed>=1.0 && !gPreloadRootMotion)
+    PortEngine::ogDiag("runtime.manload ms=%.2f file=%s frames=%u nodes=%u bytes=%u motion=1 resident=%u",
+                       elapsed,manFile.c_str(),unsigned(numFrames),unsigned(nodeIndex.size()),
+                       unsigned((numFrames>0 ? numFrames-1 : 0)*sizeof(Vec3)),unsigned(residentBytes));
+#endif
+  }
+
+void Animation::AnimData::ensureSamples(bool forMotion) {
   if(newest==this)
     return;
   if(sampleCount==0) {
@@ -413,10 +562,19 @@ void Animation::AnimData::ensureSamples() {
       return;
     if(!motionLoaded) {
       setupMoveTr();
+      updateStillFlag();
       motionLoaded = true;
       }
+    const double elapsed = PortEngine::ogTimeMs() - t0;
     ++PortEngine::loadStats().manSamples.count;
-    PortEngine::loadStats().manSamples.ms += PortEngine::ogTimeMs() - t0;
+    PortEngine::loadStats().manSamples.ms += elapsed;
+#ifdef __3DS__
+    if(elapsed>=1.0)
+      PortEngine::ogDiag("runtime.manload ms=%.2f file=%s frames=%u nodes=%u bytes=%u motion=%u resident=%u",
+                         elapsed,manFile.c_str(),unsigned(numFrames),unsigned(nodeIndex.size()),
+                         unsigned(sampleCount*sizeof(PackedSample)),unsigned(forMotion),
+                         unsigned(residentBytes));
+#endif
     }
 
   // NPC ticks need the root track and node IDs even when the pose is offscreen.
@@ -518,6 +676,8 @@ bool Animation::Sequence::extractFrames(uint64_t& frameA,uint64_t& frameB,bool& 
   }
 
 void Animation::Sequence::processSfx(uint64_t barrier, uint64_t sTime, uint64_t now, Npc* npc, Interactive* mob) const {
+  if(data->sfx.empty() && (npc==nullptr || data->gfx.empty()))
+    return;
   uint64_t frameA=0,frameB=0;
   bool     invert=false;
   if(!extractFrames(frameA,frameB,invert,barrier,sTime,now))
@@ -688,12 +848,14 @@ void Animation::Sequence::processEvent(const zenkit::MdsEventTag& e, Animation::
   }
 
 Tempest::Vec3 Animation::Sequence::speed(uint64_t at, uint64_t dt) const {
-  auto a = translateXZ(at), b=translateXZ(at+dt); // note: at-dt vs at is more correct probably
-  Tempest::Vec3 f = b-a;
-
-  if(reverse)
-    return -f;
-  return f;
+  auto&      slot  = motionSlot(data.get());
+  const bool clamp = animCls == Transition && !isFly();
+  if(slot.track!=data.get() || slot.at!=at || slot.dt!=dt || slot.clamp!=clamp) {
+    const auto a = translateXZ(at);
+    const auto b = translateXZ(at + dt);
+    slot = {data->motionLoaded ? data.get() : nullptr, at, dt, b - a, clamp};
+    }
+  return reverse ? -slot.delta : slot.delta;
   }
 
 Tempest::Vec3 Animation::Sequence::translateXZ(uint64_t at) const {
@@ -715,14 +877,10 @@ Tempest::Vec3 Animation::Sequence::translateXZ(uint64_t at) const {
   if(fr>=0.f && fr<4294967296.f) {
     const uint32_t frame = uint32_t(fr);
     const uint32_t count = uint32_t(d.tr.size());
-    uint32_t loop = 0;
-    if(frame>=count && count!=0) {
-      // Reciprocal + correction instead of a software uint32 divide on ARM11.
-      loop = uint32_t(float(frame)*d.trInvCount);
-      while(uint64_t(loop+1)*count<=frame) ++loop;
-      while(uint64_t(loop)*count>frame) --loop;
-      }
-    const uint32_t index = frame-loop*count;
+    // Root-only clips can be sampled long after they started. Compute the
+    // exact cycle directly instead of advancing from a cached reciprocal.
+    const uint32_t loop  = frame < count ? 0u : frame / count;
+    const uint32_t index = frame - loop * count;
     const bool     wrap  = index+1==count;
     auto pA = d.tr[index] + d.moveTr*float(loop);
     auto pB = d.tr[wrap ? 0 : index+1] + d.moveTr*float(loop+uint32_t(wrap));
@@ -761,6 +919,25 @@ void Animation::Sequence::schemeName(char scheme[64]) const {
     }
   }
 
+void Animation::AnimData::updateStillFlag() {
+  alwaysStill = false;
+  if(!hasMoveTr)
+    return;
+  if(fpsRate <= 0.f || tr.empty()) {
+    alwaysStill = true;
+    return;
+    }
+  float maxAdj = 0.f;
+  for(size_t i=1;i<tr.size();++i) {
+    const auto d = tr[i]-tr[i-1];
+    maxAdj = std::max(maxAdj,std::max(std::fabs(d.x),std::max(std::fabs(d.y),std::fabs(d.z))));
+    }
+  const auto wrap = tr[0]+moveTr-tr[tr.size()-1];
+  maxAdj = std::max(maxAdj,std::max(std::fabs(wrap.x),std::max(std::fabs(wrap.y),std::fabs(wrap.z))));
+  const float frames = 50.f*fpsRate*0.001f;
+  alwaysStill = maxAdj*frames < 0.95f;
+  }
+
 void Animation::AnimData::setupMoveTr() {
   size_t sz = nodeIndex.size();
   if(sz==0)
@@ -777,7 +954,6 @@ void Animation::AnimData::setupMoveTr() {
     moveTr.z = b.z-a.z;
 
     tr.resize(sampleCount/sz - 1);
-    trInvCount = tr.empty() ? 0.f : 1.f/float(tr.size());
     for(size_t i=0, r=0; r<tr.size(); i+=sz,++r) {
       auto& p  = tr[r];
       const auto bi = sample(i).position;

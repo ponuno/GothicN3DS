@@ -13,6 +13,7 @@
 #include "world.h"
 #ifdef __3DS__
 #include "og_collision.h"
+#include "og_vob_collision.h"
 #include "og_diag.h"
 #endif
 
@@ -76,6 +77,13 @@ struct WayPointGrid final {
   };
 WayPointGrid gWayGrid;
 }
+#ifdef __3DS__
+extern "C" uint32_t gWmFindVisited = 0;
+extern "C" uint32_t gWmFindFilter  = 0;
+extern "C" uint32_t gWmWayExpanded = 0;
+extern "C" uint32_t gWmWayPushed   = 0;
+extern "C" uint32_t gWmWayPathLen  = 0;
+#endif
 
 WayMatrix::WayMatrix(World &world, const zenkit::WayNet& dat)
   :world(world) {
@@ -119,10 +127,9 @@ WayMatrix::WayMatrix(World &world, const zenkit::WayNet& dat)
 
 void WayMatrix::buildIndex() {
   indexPoints.clear();
-  bool preWay=false, preFree=false, preStart=false;
+  bool preWay=false, preFree=false;
 #ifdef __3DS__
-  // Ground heights under way/free/start points depend only on the static
-  // world. The host bakes them next to the collision cache; loading them here
+  // The host bakes terrain heights next to the collision cache; loading them here
   // avoids one collision chunk read per point (thousands at startup).
   if(!wayPoints.empty() && !PortEngine::collisionCacheDir().empty()) {
     std::string path = PortEngine::collisionCachePathForWorld(PortEngine::collisionCacheDir().c_str(), world.name());
@@ -137,6 +144,8 @@ void WayMatrix::buildIndex() {
       PortEngine::WaypointGroundHeader h {};
       bool fileOk = std::fread(&h, 1, sizeof(h), f)==sizeof(h) &&
                     std::memcmp(h.magic, "G3WP", 4)==0 && h.version==2;
+      const auto* vobs = world.physic()->vobCollisionPtr();
+      unsigned objectFloors = 0;
       auto apply = [&](std::vector<WayPoint>& wp, uint32_t expect) -> bool {
         if(!fileOk || size_t(expect)!=wp.size()) { fileOk = false; return false; }
         for(size_t i=0; i<wp.size(); ++i) {
@@ -148,6 +157,16 @@ void WayMatrix::buildIndex() {
             return false;
             }
           wp[i].groundPos = e.hasCol ? Vec3(e.ground[0],e.ground[1],e.ground[2]) : p;
+          // NPCs use these points too. Check only the segment above the
+          // cached terrain, without loading landscape chunks a second time.
+          if(vobs!=nullptr) {
+            const float to[3] = {p.x, e.hasCol ? e.ground[1] : p.y-20000.f, p.z};
+            PortEngine::CollisionHit hit;
+            if(to[1]<p.y && vobs->rayDown(e.pos,to,false,hit)) {
+              wp[i].groundPos = Vec3(hit.v[0],hit.v[1],hit.v[2]);
+              ++objectFloors;
+              }
+            }
           }
         return true;
         };
@@ -155,23 +174,38 @@ void WayMatrix::buildIndex() {
       if(fileOk) {
         preWay   = apply(wayPoints,  h.counts[0]);
         preFree  = apply(freePoints, h.counts[1]);
-        preStart = apply(startPoints,h.counts[2]);
+        if(size_t(h.counts[2])!=startPoints.size()) fileOk = false;
         allOk = fileOk;
         }
       if(!allOk)
-        preWay = preFree = preStart = false;
+        preWay = preFree = false;
       std::fclose(f);
-      PortEngine::ogDiag("world waypoint ground file=%s ok=%d way=%d free=%d start=%d",
-                         path.c_str(), allOk ? 1 : 0, preWay ? 1 : 0, preFree ? 1 : 0, preStart ? 1 : 0);
+      PortEngine::ogDiag("world waypoint ground file=%s ok=%d way=%d free=%d start=live objectFloors=%u",
+                         path.c_str(), allOk ? 1 : 0, preWay ? 1 : 0, preFree ? 1 : 0, objectFloors);
     }
   }
 #endif
   adjustWaypoints(wayPoints, preWay);
   adjustWaypoints(freePoints, preFree);
-  adjustWaypoints(startPoints, preStart);
+  // G3WP v2 only intersects terrain. A start point can be on a VOB
+  // (the Archolos ship), with the seabed far below the actual floor.
+  adjustWaypoints(startPoints, false);
   std::sort(indexPoints.begin(),indexPoints.end(),[](const WayPoint* a,const WayPoint* b){
     return a->name<b->name;
     });
+#ifdef __3DS__
+  for(const auto& start:startPoints) {
+    auto wp = findWayPoint(start.name);
+    if(wp==nullptr)
+      continue;
+    auto first = std::lower_bound(indexPoints.begin(),indexPoints.end(),start.name,[](const WayPoint* a, std::string_view b){
+      return a->name<b;
+      });
+    PortEngine::ogDiag("waynet: %s firstFree=%d marker=%.1f,%.1f,%.1f waypoint=%.1f,%.1f,%.1f",
+                       start.name.c_str(),int((*first)->isFreePoint()),start.pos.x,start.pos.y,start.pos.z,
+                       wp->pos.x,wp->pos.y,wp->pos.z);
+    }
+#endif
 
   for(auto& i:freePoints)
     fpInd.push_back(&i);
@@ -195,14 +229,24 @@ void WayMatrix::buildIndex() {
   gWayGrid.build(wayPoints);
   }
 
-const WayPoint *WayMatrix::findWayPoint(const Vec3& at, const std::function<bool(const WayPoint&)>& filter) const {
+const WayPoint *WayMatrix::findWayPoint(const Vec3& at, const std::function<bool(const WayPoint&)>& filter, float maxDist) const {
 #ifdef __3DS__
   OgProf _p(43);
 #endif
   const WayPoint* ret = nullptr;
+#ifdef __3DS__
+  uint32_t dbgVisited = 0, dbgFilter = 0;
+#endif
+  const bool hasLimit = maxDist>=0.f;
+  float maxL2 = std::numeric_limits<float>::max();
+  if(hasLimit) {
+    maxL2 = maxDist*maxDist;
+    if(!(maxL2>0.f))
+      return nullptr;
+    }
   if(gWayGrid.owner==&wayPoints && gWayGrid.nx>0 && gWayGrid.nz>0) {
     const auto& g = gWayGrid;
-    float dist = std::numeric_limits<float>::max();
+    float dist = maxL2;
     int cx = int(std::floor((at.x-g.minX)/g.cell));
     int cz = int(std::floor((at.z-g.minZ)/g.cell));
     cx = std::clamp(cx, 0, g.nx-1);
@@ -217,6 +261,10 @@ const WayPoint *WayMatrix::findWayPoint(const Vec3& at, const std::function<bool
         const float l = (w.pos-at).quadLength();
         if(l>=dist)
           continue;
+#ifdef __3DS__
+        ++dbgVisited;
+        ++dbgFilter;
+#endif
         if(!filter(w))
           continue;
         ret  = &w;
@@ -237,7 +285,7 @@ const WayPoint *WayMatrix::findWayPoint(const Vec3& at, const std::function<bool
           visitCell(x1,z);
           }
         }
-      if(ret!=nullptr) {
+      if(ret!=nullptr || hasLimit) {
         // Lower bound on the squared xz distance to any unvisited cell.
         const int x0 = cx-r, x1 = cx+r, z0 = cz-r, z1 = cz+r;
         float bound = std::numeric_limits<float>::max();
@@ -261,20 +309,32 @@ const WayPoint *WayMatrix::findWayPoint(const Vec3& at, const std::function<bool
           break;
         }
       }
+#ifdef __3DS__
+    gWmFindVisited = dbgVisited;
+    gWmFindFilter  = dbgFilter;
+#endif
     return ret;
     }
 
-  float           dist=std::numeric_limits<float>::max();
+  float           dist=maxL2;
   for(auto& w:wayPoints) {
     const float l = (w.pos - at).quadLength();
     if(l>=dist)
       continue;
+#ifdef __3DS__
+    ++dbgVisited;
+    ++dbgFilter;
+#endif
     if(!filter(w))
       continue;
 
     ret  = &w;
     dist = l;
     }
+#ifdef __3DS__
+  gWmFindVisited = dbgVisited;
+  gWmFindFilter  = dbgFilter;
+#endif
   return ret;
   }
 
@@ -337,8 +397,12 @@ const WayPoint* WayMatrix::findWayPoint(std::string_view name) const {
   auto it = std::lower_bound(indexPoints.begin(),indexPoints.end(),name,[](const WayPoint* a, std::string_view b){
     return a->name<b;
     });
-  if(it!=indexPoints.end() && !(*it)->isFreePoint() && name==(*it)->name)
-    return *it;
+  // Start markers and free points can share a name with a WayNet node.
+  // The sort does not specify which one comes first (Archolos START_KM).
+  for(;it!=indexPoints.end() && name==(*it)->name;++it) {
+    if(!(*it)->isFreePoint())
+      return *it;
+    }
   return nullptr;
   }
 
@@ -604,10 +668,16 @@ WayPath WayMatrix::wayTo(const WayPoint** begin, size_t beginSz, const Tempest::
   heap.clear();
   if(heap.capacity()<1024)
     heap.reserve(1024);
+#ifdef __3DS__
+  uint32_t dbgExpanded = 0, dbgPushed = 0;
+#endif
 
   end.pathLen = 0;
   end.pathGen = gen;
   heap.push_back(HeapNode{heuristic(&end),0,&end});
+#ifdef __3DS__
+  ++dbgPushed;
+#endif
 
   int32_t         bestTotal = std::numeric_limits<int32_t>::max();
   const WayPoint* bestBegin = nullptr;
@@ -619,6 +689,9 @@ WayPath WayMatrix::wayTo(const WayPoint** begin, size_t beginSz, const Tempest::
 
     if(cur.p->pathGen!=gen || cur.p->pathLen!=cur.g)
       continue;
+#ifdef __3DS__
+    ++dbgExpanded;
+#endif
     if(cur.f>=bestTotal)
       break;
 
@@ -644,16 +717,26 @@ WayPath WayMatrix::wayTo(const WayPoint** begin, size_t beginSz, const Tempest::
         const int32_t f = ng + heuristic(w);
         heap.push_back(HeapNode{f,ng,w});
         std::push_heap(heap.begin(),heap.end(),HeapCmp());
+#ifdef __3DS__
+        ++dbgPushed;
+#endif
         }
       }
     }
 
-  if(bestBegin==nullptr)
+  if(bestBegin==nullptr) {
+#ifdef __3DS__
+    gWmWayExpanded = dbgExpanded; gWmWayPushed = dbgPushed; gWmWayPathLen = 0;
+#endif
     return WayPath();
+    }
   const WayPoint* first = bestBegin;
 
   WayPath ret;
   ret.add(*first);
+#ifdef __3DS__
+  uint32_t dbgPathLen = 1;
+#endif
   const WayPoint* current = first;
   while(current!=&end) {
     int32_t l0 = current->pathLen, l1=l0;
@@ -665,12 +748,22 @@ WayPath WayMatrix::wayTo(const WayPoint** begin, size_t beginSz, const Tempest::
         l1   = i.point->pathLen;
         }
       }
-    if(next==nullptr)
+    if(next==nullptr) {
+#ifdef __3DS__
+      gWmWayExpanded = dbgExpanded; gWmWayPushed = dbgPushed; gWmWayPathLen = 0;
+#endif
       return WayPath();
+      }
     ret.add(*next);
+#ifdef __3DS__
+    ++dbgPathLen;
+#endif
     current=next;
     }
 
   ret.reverse();
+#ifdef __3DS__
+  gWmWayExpanded = dbgExpanded; gWmWayPushed = dbgPushed; gWmWayPathLen = dbgPathLen;
+#endif
   return ret;
   }

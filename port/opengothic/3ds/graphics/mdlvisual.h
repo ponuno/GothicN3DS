@@ -3,6 +3,7 @@
 #include <Tempest/Matrix4x4>
 
 #include "graphics/mesh/animationsolver.h"
+#include "graphics/mesh/pose.h"
 #include "game/constants.h"
 #include "meshobjects.h"
 #include "effect.h"
@@ -64,8 +65,11 @@ class MdlVisual final {
     void                           startEffect (World& owner, Effect&& pfx, int32_t slot, bool noSlot);
     void                           stopEffect  (const VisualFx& vfx);
     void                           stopEffect  (int32_t slot);
+    bool                           matchesNpcEffect(std::string_view s, zenkit::NpcFlag flags) const {
+      return hnpcVisualName==s && hnpcFlagGhost==bool(flags & zenkit::NpcFlag::GHOST);
+      }
     void                           setNpcEffect(World& owner, Npc& npc, std::string_view s, zenkit::NpcFlag flags) {
-      if(hnpcVisualName==s && hnpcFlagGhost==bool(flags & zenkit::NpcFlag::GHOST))
+      if(matchesNpcEffect(s,flags))
         return;
       implSetNpcEffect(owner,npc,s,flags);
       }
@@ -80,7 +84,8 @@ class MdlVisual final {
 
     const Pose&                    pose() const { return *skInst; }
     bool                           updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint64_t dt, bool force);
-void                           releasePoseSamples();
+    void                           releasePoseSamples();
+    bool                           hasPendingLayers() const { return skInst->hasMoveTransitions(); }
     void                           processLayers  (World& world);
     bool                           processEvents(World& world, uint64_t &barrier, Animation::EvCount &ev);
     auto                           mapBone(const size_t boneId) const -> Tempest::Vec3;

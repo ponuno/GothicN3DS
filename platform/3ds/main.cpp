@@ -491,6 +491,43 @@ static void ogLog3dsMain(const char* fmt, ...) {
 	PortEngine::ogDiag("%s", buf);
 }
 
+// Bounded, allocation-free frame accounting. Buckets are 0.5 ms wide up to
+// 500 ms; the exact maximum is kept separately. A report is written once per
+// window so measuring does not turn into per-frame SD logging.
+struct OgPerfStat {
+	uint64_t sumUs = 0, maxUs = 0;
+	uint32_t count = 0, over = 0;
+	uint32_t bucket[1000] = {};
+	void reset() { *this = OgPerfStat(); }
+	void add(uint64_t us) {
+		++count;
+		sumUs += us;
+		if (us > maxUs) maxUs = us;
+		const uint64_t b = us / 500;
+		if (b < 1000) ++bucket[b]; else ++over;
+	}
+	double pct(double p) const {
+		if (count == 0) return 0.0;
+		uint32_t need = uint32_t(p * double(count));
+		if (need >= count) need = count - 1;
+		uint32_t acc = 0;
+		for (uint32_t i = 0; i < 1000; ++i) {
+			acc += bucket[i];
+			if (acc > need) return (double(i) + 1.0) * 0.5;
+		}
+		return 500.0;
+	}
+};
+struct OgPerfWindow {
+	OgPerfStat interval, tick, render, bottom, gpu;
+	uint32_t frames = 0, clamped = 0, longFrames = 0, maxDtMs = 0;
+	uint64_t sumDtMs = 0, gameMs = 0;
+	void reset() {
+		interval.reset(); tick.reset(); render.reset(); bottom.reset(); gpu.reset();
+		frames = clamped = longFrames = maxDtMs = 0; sumDtMs = gameMs = 0;
+	}
+};
+
 // OpenGothic-driven console entry: unmodified Gothic/Resources/GameSession
 // from g3og, presented by the port's OpenGothicPresenter through its PICA
 // backend (gfx_c3d) and Tempest CPU adapter. data.pak supplies the
@@ -538,7 +575,7 @@ static int runOpenGothic3ds() {
 	PortEngine::OpenGothicConfig cfg;
 	cfg.pakPath = kPakPath;
 	cfg.legacyPakPath = kLegacyPakPath;
-	cfg.uiPakPath = kPakPath;
+	cfg.uiPakPath = kLegacyPakPath;
 	cfg.tempParent = "sdmc:/3ds/gothic3ds";
 	cfg.settingsPath = kSettingsPath;
 	cfg.width = g3::gfx::SCREEN_W;
@@ -587,6 +624,9 @@ static int runOpenGothic3ds() {
 	uint32_t samples = 0;
 	uint64_t elapsed = 0, tickSum = 0, renderSum = 0, bottomSum = 0, worst = 0;
 	double cpuSum = 0, gpuSum = 0;
+	OgPerfWindow perf;
+	double perfPrevMs = 0.0;
+	constexpr uint32_t kPerfWindowFrames = 300;
 	float panelYHeld = -1.0f;
 	while (aptMainLoop()) {
 		hidScanInput();
@@ -604,12 +644,16 @@ static int runOpenGothic3ds() {
 				const bool ok = runtime.quickSave();
 				ogLog3dsMain("run: quickSave %s", ok ? "ok" : "fail");
 				last = g3::sys::timeMs();
+				perfPrevMs = 0.0;
+				perf.reset();
 				continue;
 			}
 			if ((down & KEY_SELECT) && (held & KEY_R)) {
 				const bool ok = runtime.quickLoad();
 				ogLog3dsMain("run: quickLoad %s", ok ? "ok" : "fail");
 				last = g3::sys::timeMs();
+				perfPrevMs = 0.0;
+				perf.reset();
 				continue;
 			}
 		}
@@ -624,6 +668,8 @@ static int runOpenGothic3ds() {
 		}
 		if (runtime.menuOpen()) {
 			samples = 0;
+			perfPrevMs = 0.0;
+			if (justOpenedMenu) perf.reset();
 			PortEngine::OpenGothicMenuInput mi;
 			if (!justOpenedMenu) {
 				mi.up = (repeat & (KEY_DUP | KEY_CPAD_UP)) != 0;
@@ -711,11 +757,11 @@ static int runOpenGothic3ds() {
 		if (held & KEY_DLEFT) in.buttons |= PortEngine::OGButton_DpadLeft;
 		if (held & KEY_DRIGHT) in.buttons |= PortEngine::OGButton_DpadRight;
 
-		const uint64_t tickT0 = g3::sys::timeMs();
+		const double tickT0 = g3::sys::timeMs();
 		runtime.tick(uint32_t(dt > 50 ? 50 : dt), in);
-		const uint64_t tickT1 = g3::sys::timeMs();
+		const double tickT1 = g3::sys::timeMs();
 		const bool renderedOk = runtime.render(frameId);
-		const uint64_t tickT2 = g3::sys::timeMs();
+		const double tickT2 = g3::sys::timeMs();
 		if (!renderedOk) {
 			ogLog3dsMain("run: render returned false at frame %u", unsigned(frameCount));
 			break;
@@ -723,12 +769,72 @@ static int runOpenGothic3ds() {
 		if (runtime.updateBottomScreen()) {
 			if (const g3::Canvas* canvas = runtime.bottomCanvas()) showPanel(*canvas);
 		}
+		const double tickT3 = g3::sys::timeMs();
+		const double perfDeltaUs = perfPrevMs > 0.0 ? (tickT3 - perfPrevMs) * 1000.0 : 0.0;
+		perfPrevMs = tickT3;
 		++frameId;
-		// Avoid periodic SD stalls during normal play after the startup trace.
 		const uint32_t measuredFrame = frameCount++;
-		if (measuredFrame > 960) continue;
-		const uint64_t tickT3 = g3::sys::timeMs();
+		{
+			static uint64_t lastTrimMs = 0;
+			const uint32_t linFree = uint32_t(linearSpaceFree());
+			if (measuredFrame > 60 && !runtime.menuOpen() && linFree < (1536u << 10)) {
+				const uint64_t nowMs = g3::sys::timeMs();
+				if (lastTrimMs == 0 || nowMs - lastTrimMs >= 5000) {
+					lastTrimMs = nowMs;
+					PortEngine::ogDiagMem("trim before");
+					runtime.trimMemory();
+					PortEngine::ogDiagMem("trim after");
+				}
+			}
+		}
 		const auto fs = g3::gfx::frameStats();
+		// Low-overhead statistics for the whole session, including after the
+		// first-960-frame startup trace. Frames skipped by dt clamping are
+		// counted separately: they are not 60 Hz game steps.
+		const uint64_t tickUs = uint64_t((tickT1 - tickT0) * 1000.0 + 0.5);
+		const uint64_t renderUs = uint64_t((tickT2 - tickT1) * 1000.0 + 0.5);
+		const uint64_t bottomUs = uint64_t((tickT3 - tickT2) * 1000.0 + 0.5);
+		if (perfDeltaUs > 0.0) perf.interval.add(uint64_t(perfDeltaUs + 0.5));
+		perf.tick.add(tickUs);
+		perf.render.add(renderUs);
+		perf.bottom.add(bottomUs);
+		perf.gpu.add(uint64_t(double(fs.gpuMs) * 1000.0 + 0.5));
+		++perf.frames;
+		perf.sumDtMs += dt;
+		perf.gameMs += dt > 50 ? 50 : dt;
+		if (dt > perf.maxDtMs) perf.maxDtMs = uint32_t(dt);
+		if (dt > 50) ++perf.clamped;
+		if (perfDeltaUs > 25000.0) ++perf.longFrames;
+		if (perf.frames >= kPerfWindowFrames) {
+			const double fps = perf.sumDtMs > 0 ? 1000.0 * double(perf.frames) / double(perf.sumDtMs) : 0.0;
+			const double sim = perf.sumDtMs > 0 ? double(perf.gameMs) / double(perf.sumDtMs) : 0.0;
+			const uint32_t first = frameCount - perf.frames;
+			const uint32_t last = frameCount - 1;
+			const double n = perf.frames > 0 ? double(perf.frames) : 1.0;
+			ogLog3dsMain("run.perf frames=%u..%u n=%u fps=%.2f sim=%.3f dtAvg=%.1f dtMax=%u clamped=%u slow25=%u "
+			             "interval=%.2f/%.2f/%.2f/%.2f/%.2f tick=%.2f/%.2f/%.2f/%.2f/%.2f lin=%u",
+			             unsigned(first), unsigned(last), unsigned(perf.frames), fps, sim,
+			             double(perf.sumDtMs) / n, unsigned(perf.maxDtMs),
+			             unsigned(perf.clamped), unsigned(perf.longFrames),
+			             double(perf.interval.sumUs) / 1000.0 / n,
+			             perf.interval.pct(0.50), perf.interval.pct(0.95), perf.interval.pct(0.99),
+			             perf.interval.maxUs / 1000.0,
+			             double(perf.tick.sumUs) / 1000.0 / n,
+			             perf.tick.pct(0.50), perf.tick.pct(0.95), perf.tick.pct(0.99),
+			             perf.tick.maxUs / 1000.0, unsigned(linearSpaceFree()));
+			ogLog3dsMain("run.perf2 frames=%u..%u render=%.2f/%.2f/%.2f/%.2f bottom=%.2f/%.2f gpu=%.2f/%.2f/%.2f",
+			             unsigned(first), unsigned(last),
+			             double(perf.render.sumUs) / 1000.0 / n,
+			             perf.render.pct(0.50), perf.render.pct(0.95), perf.render.maxUs / 1000.0,
+			             double(perf.bottom.sumUs) / 1000.0 / n, perf.bottom.maxUs / 1000.0,
+			             double(perf.gpu.sumUs) / 1000.0 / n,
+			             perf.gpu.pct(0.95), perf.gpu.maxUs / 1000.0);
+			perf.reset();
+		}
+		if (measuredFrame > 0 && (measuredFrame % 600) == 0)
+			PortEngine::ogDiagMem("periodic");
+		// Avoid periodic SD stalls during normal play after the startup trace.
+		if (measuredFrame > 960) continue;
 		if (samples == 0) {
 			elapsed = tickSum = renderSum = bottomSum = worst = 0;
 			cpuSum = gpuSum = 0;
@@ -736,9 +842,9 @@ static int runOpenGothic3ds() {
 		++samples;
 		elapsed += dt;
 		if (dt > worst) worst = dt;
-		tickSum += tickT1 - tickT0;
-		renderSum += tickT2 - tickT1;
-		bottomSum += tickT3 - tickT2;
+		tickSum += tickUs / 1000;
+		renderSum += renderUs / 1000;
+		bottomSum += bottomUs / 1000;
 		cpuSum += fs.cpuMs;
 		gpuSum += fs.gpuMs;
 		if (measuredFrame < 8 || measuredFrame == 120 || measuredFrame == 480 || measuredFrame == 960 || samples == 480) {
@@ -751,8 +857,8 @@ static int runOpenGothic3ds() {
 			                 "run: frame %u dt=%llu tick=%llu render=%llu bottom=%llu cpu=%.0f gpu=%.0f fms=%.0f cmd=%.2f lin=%u meshB=%u texB=%u "
 			                 "clusters=%llu/%llu culled=%llu tris=%llu batches=%u vsub=%u draws=%u skip=%u drop=%u "
 			                 "n=%u fps=%.2f worst=%llu avgTick=%.2f avgRender=%.2f avgBottom=%.2f avgCpu=%.2f avgGpu=%.2f",
-			                 unsigned(measuredFrame), (unsigned long long)dt, (unsigned long long)(tickT1 - tickT0),
-			                 (unsigned long long)(tickT2 - tickT1), (unsigned long long)(tickT3 - tickT2),
+			                 unsigned(measuredFrame), (unsigned long long)dt, (unsigned long long)tickUs,
+			                 (unsigned long long)renderUs, (unsigned long long)bottomUs,
 			                 double(fs.cpuMs), double(fs.gpuMs), double(fs.frameMs), double(fs.commandBufferUse),
 			                 unsigned(linearSpaceFree()), unsigned(mm.meshBytes), unsigned(mm.textureBytes),
 			                 (unsigned long long)rs.visibleClusters, (unsigned long long)rs.visibilityClusters,

@@ -49,6 +49,10 @@ public:
 	// `capture` is true when the Legacy UI owns the game controls for this frame.
 	void preTick(Gothic& gothic, uint32_t dtMs, float dtSec, const OpenGothicPanelInput& in, bool& capture);
 	void postTick(Gothic& gothic, uint32_t dtMs, float dtSec);
+	// The world focus and combat target shown by the top-screen HUD.
+	void setHudState(const Focus& focus, const Npc* target, bool locked);
+	// The selected item's visual when the top-screen showcase model is up.
+	bool showcaseVisual(std::string_view& visual) const;
 	// Draws the top-screen overlay into the shared port Ui (before Ui::flush()).
 	void drawTop(g3::Ui& ui, Gothic& gothic);
 	// Redraws the bottom canvas if needed; true when the canvas changed.

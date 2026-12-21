@@ -73,6 +73,7 @@ OG_OBJS      :=
 ifeq ($(OPENGOTHIC),1)
 CXXFLAGS += -DG3DS_OPENGOTHIC_RUNTIME
 LDFLAGS  += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc_usable_size -Wl,--wrap=linearAlloc
+LDFLAGS  += -Wl,--wrap=linearFree -Wl,--wrap=linearMemAlign -Wl,--wrap=linearSpaceFree -Wl,--wrap=linearGetSize
 INCLUDES += port/opengothic/src port/opengothic/compat
 
 # OpenGothic is built from an out-of-tree copy so the port-side compatibility
@@ -178,9 +179,11 @@ OG_C_INCLUDES := -I$(OG_DIR)/lib/dmusic/vendor/TinySoundFont $(filter-out -I$(OG
 endif
 
 ifeq ($(LTO),1)
-CFLAGS   += -O3 -flto
-CXXFLAGS += -O3 -flto
-LDFLAGS  += -O3 -flto
+CFLAGS      += -O3 -flto
+CXXFLAGS    += -O3 -flto
+OG_CXXFLAGS += -O3 -flto
+OG_CFLAGS   += -O3 -flto
+LDFLAGS     += -O3 -flto
 endif
 
 LIBS     := -lcitro3d -lopendsp -lctru -lm $(if $(filter 1,$(OPENGOTHIC)),-lstdc++fs,)
@@ -225,40 +228,52 @@ export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
 all: $(BUILD)
 ifeq ($(OPENGOTHIC),1)
 	@mkdir -p $(OG_SRC)/common
-	@cp -a $(OG_DIR)/common/. $(OG_SRC)/common/
+	@cp -a -u $(OG_DIR)/common/. $(OG_SRC)/common/
 	@cp -p $(TOPDIR)/port/opengothic/compat/upstream/utils/string_frm.h $(OG_SRC)/common/utils/string_frm.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/pose.* $(OG_SRC)/common/graphics/mesh/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/animation.* $(OG_SRC)/common/graphics/mesh/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/animmath.cpp $(OG_SRC)/common/graphics/mesh/animmath.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/animationsolver.* $(OG_SRC)/common/graphics/mesh/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mesh/protomesh.* $(OG_SRC)/common/graphics/mesh/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/meshobjects.cpp $(OG_SRC)/common/graphics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/objvisual.* $(OG_SRC)/common/graphics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/mdlvisual.* $(OG_SRC)/common/graphics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/graphics/visualobjects.* $(OG_SRC)/common/graphics/
+	@cp -p $(TOPDIR)/port/opengothic/3ds/utils/workers.cpp $(OG_SRC)/common/utils/workers.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/resources.cpp $(OG_SRC)/common/resources.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/resources.h $(OG_SRC)/common/resources.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/waymatrix.h $(OG_SRC)/common/world/waymatrix.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/waymatrix.cpp $(OG_SRC)/common/world/waymatrix.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/aiqueue.h $(OG_SRC)/common/world/aiqueue.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/aiqueue.cpp $(OG_SRC)/common/world/aiqueue.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/collisionzone.h $(OG_SRC)/common/world/collisionzone.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/worldobjects.h $(OG_SRC)/common/world/worldobjects.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/world.h $(OG_SRC)/common/world/world.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/worldobjects.cpp $(OG_SRC)/common/world/worldobjects.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/gamesession.cpp $(OG_SRC)/common/game/gamesession.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/gamescript.cpp $(OG_SRC)/common/game/gamescript.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/definitions/svmdefinitions.cpp $(OG_SRC)/common/game/definitions/svmdefinitions.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/inventory.cpp $(OG_SRC)/common/game/inventory.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/dialogindex.h $(OG_SRC)/common/game/
-	@sed -i '1i#include "dialogindex.h"' $(OG_SRC)/common/game/asyncspeech.h
-	@sed -i '/explicit AsyncSpeech/i\    DialogIndex outputUnits;' $(OG_SRC)/common/game/asyncspeech.h
-	@sed -i '/auto block = dialogs.block_by_name/i\  if(outputUnits.active()) {\n    std::lock_guard lock(sync);\n    return outputUnits.find(id);\n    }' $(OG_SRC)/common/game/asyncspeech.cpp
+	@grep -q '^#include "dialogindex.h"' $(OG_SRC)/common/game/asyncspeech.h || sed -i '1i#include "dialogindex.h"' $(OG_SRC)/common/game/asyncspeech.h
+	@grep -q 'DialogIndex outputUnits;' $(OG_SRC)/common/game/asyncspeech.h || sed -i '/explicit AsyncSpeech/i\    DialogIndex outputUnits;' $(OG_SRC)/common/game/asyncspeech.h
+	@grep -q 'outputUnits.active()' $(OG_SRC)/common/game/asyncspeech.cpp || sed -i '/auto block = dialogs.block_by_name/i\  if(outputUnits.active()) {\n    std::lock_guard lock(sync);\n    return outputUnits.find(id);\n    }' $(OG_SRC)/common/game/asyncspeech.cpp
+	@grep -q 'outputUnits.textLength' $(OG_SRC)/common/game/asyncspeech.cpp || sed -i '/^  return messageTextTime(messageByName(id));/i\  size_t length = 0;\n  if(outputUnits.active() && outputUnits.textLength(id,length))\n    return std::min(uint32_t(float(length)*viewTimePerChar),16000u);' $(OG_SRC)/common/game/asyncspeech.cpp
+	@grep -q 'if(duration==0)' $(OG_SRC)/common/game/asyncspeech.cpp || sed -i '/const auto duration = uint32_t(messageSound(id,true)->timeLength());/a\  if(duration==0) {\n    size_t length = 0;\n    if(outputUnits.active() && outputUnits.textLength(id,length))\n      return std::min(uint32_t(float(length)*viewTimePerChar),16000u);\n    }' $(OG_SRC)/common/game/asyncspeech.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/movealgo.h $(OG_SRC)/common/game/movealgo.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/movealgo.cpp $(OG_SRC)/common/game/movealgo.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/serialize.cpp $(OG_SRC)/common/game/serialize.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/compatibility/mem32.h $(OG_SRC)/common/game/compatibility/mem32.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/game/compatibility/mem32.cpp $(OG_SRC)/common/game/compatibility/mem32.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/compatibility/directmemory.h $(OG_SRC)/common/game/compatibility/directmemory.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/compatibility/directmemory.cpp $(OG_SRC)/common/game/compatibility/directmemory.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/game/compatibility/cpu32.cpp $(OG_SRC)/common/game/compatibility/cpu32.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/npc.h $(OG_SRC)/common/world/objects/npc.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/npc.cpp $(OG_SRC)/common/world/objects/npc.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/interactive.h $(OG_SRC)/common/world/objects/interactive.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/interactive.cpp $(OG_SRC)/common/world/objects/interactive.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/vob.cpp $(OG_SRC)/common/world/objects/vob.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/vobbundle.cpp $(OG_SRC)/common/world/objects/vobbundle.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/item.cpp $(OG_SRC)/common/world/objects/item.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/physicmeshshape.cpp $(OG_SRC)/common/physics/physicmeshshape.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/collisionworld.* $(OG_SRC)/common/physics/

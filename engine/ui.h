@@ -84,15 +84,27 @@ public:
 	// Draws what was added and starts over. Call between the 3D passes and
 	// gfx::frameEnd.
 	void flush();
+	// Deferred recording (console): build the frame's draw list on the game
+	// thread and replay it on the render thread. Quads and pictures stay in
+	// order; no gfx call is made until replay().
+	void beginDeferred();
+	void replay();
 	u32 pending() const { return _count; }
 	u32 dropped() const { return _dropped; }
 
 private:
+	struct Op { gfx::Texture* tex; u32 first, count; };
+	static constexpr u32 MAX_OPS = 32;
 	void quad(int x0, int y0, int x1, int y1, int u0, int v0, int u1, int v1, u32 rgba);
+	void pictureQuad(gfx::Texture* tex, int x0, int y0, int x1, int y1,
+	                 int u0, int v0, int u1, int v1, u32 rgba);
 
 	gfx::Texture* _font = nullptr;
 	gfx::UiQuad _quads[gfx::UI_MAX_QUADS];
+	Op _ops[MAX_OPS] = {};
 	u32 _count = 0, _dropped = 0;
+	u32 _opCount = 0, _batchStart = 0;
+	bool _deferred = false;
 };
 
 // The next character of a UTF-8 string (advancing `s`); 0 at its end.

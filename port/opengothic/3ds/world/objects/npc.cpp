@@ -19,12 +19,71 @@
 #include "gothic.h"
 #include "resources.h"
 #include "og_legacy.h"
+#include "og_npc_schedule.h"
 #ifdef __3DS__
 #include "og_diag.h"
 #include "sys.h"
 #ifdef G3DS_OG_PROFILE
 extern "C" uint64_t gOgProf[56] = {};
 #endif
+struct NpcStageTimer {
+  uint64_t start = 0;
+  uint64_t split = 0;
+  Action   action = AI_None;
+  int      npcId = 0;
+  bool     call = false;
+  NpcStageTimer(Action act, int id, std::string_view name) : action(act), npcId(id) {
+    if(PortEngine::NpcSchedule::costs.enabled) {
+      call  = act==AI_PlayAnim && name.starts_with("CALL ");
+      start = svcGetSystemTick();
+      }
+    }
+  void mark() {
+    if(start!=0)
+      split = svcGetSystemTick()-start;
+    }
+  ~NpcStageTimer() {
+    if(start==0)
+      return;
+    auto&      c  = PortEngine::NpcSchedule::costs;
+    const auto dt = svcGetSystemTick()-start;
+    c.cycles[9] += dt;
+    if(dt>c.peak) {
+      c.peak      = dt;
+      c.peakNpc   = npcId;
+      c.peakStage = int(action);
+      }
+    if(dt>=4*268000) {
+      PortEngine::ogDiag("runtime.aicost id=%d action=%u call=%u ms=%.2f split=%.2f",
+                         npcId,unsigned(action),unsigned(call),double(dt)/268000.0,double(split)/268000.0);
+      }
+    }
+  };
+extern "C" {
+extern uint64_t gOgNpcStageCycles[32];
+extern uint32_t gOgNpcStageCalls[32];
+extern uint64_t gOgNpcCounters[32];
+extern uint32_t gOgNpcProfOn;
+extern uint32_t gOgNpcProfThis;
+extern uint32_t gOgNpcSampleCtr;
+extern uint32_t gOgNpcSampled;
+}
+struct OgStage final {
+  int id;
+  uint64_t t0;
+  explicit OgStage(int i):id(i),t0((gOgNpcProfOn && gOgNpcProfThis)?uint64_t(svcGetSystemTick()):0) {}
+  ~OgStage() {
+    if(t0!=0) {
+      gOgNpcStageCycles[id] += uint64_t(svcGetSystemTick()) - t0;
+      ++gOgNpcStageCalls[id];
+      }
+    }
+  };
+struct OgProfCtx final {
+  uint32_t old;
+  explicit OgProfCtx(uint32_t v):old(gOgNpcProfThis) { gOgNpcProfThis=v; }
+  ~OgProfCtx() { gOgNpcProfThis=old; }
+  };
 #endif
 
 using namespace Tempest;
@@ -137,6 +196,7 @@ struct Npc::TransformBack {
     }
 
   void undo(Npc& self) {
+    self.ticket.wake();
     int32_t aivar[zenkit::INpc::aivar_count]={};
 
     auto exp      = self.hnpc->exp;
@@ -224,6 +284,7 @@ Npc::Npc(World &owner, size_t instance, std::string_view waypoint, NpcProcessPol
   }
 
 Npc::~Npc(){
+  ticket.wake();
   if(currentInteract)
     currentInteract->detach(*this,true);
   }
@@ -259,6 +320,7 @@ void Npc::save(Serialize &fout, size_t id, std::string_view directory) {
 
   mvAlgo.save(fout);
   fghAlgo.save(fout);
+  const auto lastEventTime = ticket.lastEvent();
   fout.write(lastEventTime,angleY,runAng);
   fout.write(invTorch);
   fout.write(isUsingTorch());
@@ -275,6 +337,8 @@ void Npc::save(Serialize &fout, size_t id, std::string_view directory) {
   }
 
 void Npc::load(Serialize &fin, size_t id, std::string_view directory) {
+  ticket.wake();
+  bubbleBand = PortEngine::NpcSchedule::Band::Cold;
   fin.setEntry("worlds/",fin.worldName(),directory,id,"/data");
 
   hnpc = std::make_shared<zenkit::INpc>();
@@ -327,7 +391,7 @@ void Npc::load(Serialize &fin, size_t id, std::string_view directory) {
 
   mvAlgo.load(fin);
   fghAlgo.load(fin);
-  fin.read(lastEventTime,angleY,runAng);
+  fin.read(ticket.eventTime,angleY,runAng);
 
   bool isUsingTorch = false;
   if(fin.version()>36) {
@@ -379,6 +443,7 @@ void Npc::loadAiState(Serialize& fin) {
   fin.read(aniWaitTime);
   fin.read(waitTime,faiWaitTime);
   fin.read(outWaitTime);
+  scheduleWait();
   fin.read(reinterpret_cast<uint8_t&>(aiPolicy));
   fin.read(aiState.funcIni,aiState.funcLoop,aiState.funcEnd,aiState.sTime,aiState.eTime,aiState.started,aiState.loopNextTime);
   fin.read(aiPrevState);
@@ -421,6 +486,7 @@ void Npc::loadTrState(Serialize& fin) {
 bool Npc::setPosition(float ix, float iy, float iz) {
   if(x==ix && y==iy && z==iz)
     return false;
+  ticket.wake();
   x = ix;
   y = iy;
   z = iz;
@@ -433,9 +499,47 @@ bool Npc::setPosition(const Tempest::Vec3& pos) {
   return setPosition(pos.x,pos.y,pos.z);
   }
 
+void Npc::teleportToPoint(const WayPoint& point) {
+  ticket.wake();
+  if(currentInteract!=nullptr)
+    setInteraction(nullptr,true);
+  // Discard the route from the old location, not the script's next actions
+  // or a live pursuit. A retained free-point lock also blocks other actors.
+  wayPath.clear();
+#ifdef __3DS__
+  if(owner.currentCs()!=nullptr && !go2.empty())
+    PortEngine::ogDiag("runtime.cs route sym=%u hint=%u old=%s new=%s",unsigned(instanceSymbol()),
+                       unsigned(go2.flag),go2.wp ? go2.wp->name.c_str() : "-",point.name.c_str());
+#endif
+  if(go2.wp!=nullptr || go2.flag==GT_Point)
+    clearGoTo();
+  attachToPoint(nullptr);
+  mvAlgo.resetForTeleport();
+
+  auto p = point.position();
+  // ZEN marks a point above the support; NPC coordinates refer to the feet.
+  // Only accept nearby support below the marker, never a deck above it
+  // or the seabed under a swimming/jump destination.
+  if(!point.underWater && !mvAlgo.canFlyOverWater()) {
+    const auto floor = owner.physic()->landRay(p,2.f*physic.groundOffset());
+    if(floor.hasCol && floor.n.y>0.f) {
+      const auto water = owner.physic()->waterRay(floor.v,0.f);
+      if(!water.hasCol || water.wdepth<=floor.v.y+mvAlgo.waterDepthKnee())
+        p.y = floor.v.y;
+      }
+    }
+#ifdef __3DS__
+  if(owner.currentCs()!=nullptr)
+    PortEngine::ogDiag("runtime.cs place sym=%u wp=%s marker=%.1f ground=%.1f feet=%.1f queue=%u",
+                       unsigned(instanceSymbol()),point.name.c_str(),point.pos.y,point.groundPos.y,p.y,unsigned(aiQueue.size()));
+#endif
+  setPosition(p);
+  }
+
 void Npc::setViewPosition(const Tempest::Vec3& pos) {
   if(x==pos.x && y==pos.y && z==pos.z)
     return;
+  ticket.wake();
   x = pos.x;
   y = pos.y;
   z = pos.z;
@@ -456,12 +560,28 @@ bool Npc::performOutput(const AiQueue::AiAction &act) {
     return false;
   if(act.act==AI_Output           && outputPipe->output   (*this,act.s0))
     return true;
+#ifdef __3DS__
+  const uint64_t ot0 = PortEngine::NpcSchedule::costs.enabled ? uint64_t(svcGetSystemTick()) : 0;
+#endif
   auto svm = owner.script().messageFromSvm(act.s0,hnpc->voice);
-  if(act.act==AI_OutputSvm        && outputPipe->outputSvm(*this,svm))
-    return true;
-  if(act.act==AI_OutputSvmOverlay && outputPipe->outputOv(*this,svm))
-    return true;
-  return false;
+#ifdef __3DS__
+  const uint64_t ot1 = ot0 ? uint64_t(svcGetSystemTick()) : 0;
+#endif
+  bool ok = false;
+  if(act.act==AI_OutputSvm)
+    ok = outputPipe->outputSvm(*this,svm);
+  else if(act.act==AI_OutputSvmOverlay)
+    ok = outputPipe->outputOv(*this,svm);
+#ifdef __3DS__
+  if(ot0) {
+    const uint64_t ot2 = uint64_t(svcGetSystemTick());
+    if(ot2-ot0>=2*268000)
+      PortEngine::ogDiag("runtime.out id=%d act=%u ok=%u svm=%.2f out=%.2f len=%u",int(hnpc->id),
+                         unsigned(act.act),unsigned(ok),double(ot1-ot0)/268000.0,double(ot2-ot1)/268000.0,
+                         unsigned(svm.size()));
+    }
+#endif
+  return ok;
   }
 
 void Npc::setDirection(const Tempest::Vec3& pos) {
@@ -616,12 +736,14 @@ void Npc::clearSpeed() {
 void Npc::setProcessPolicy(NpcProcessPolicy t) {
   if(aiPolicy==t)
     return;
+  ticket.wake();
   if(aiPolicy==NpcProcessPolicy::Player)
     runAng = 0;
   aiPolicy=t;
   }
 
 void Npc::setWalkMode(WalkBit m) {
+  restoreCsWalk = false;
   //NOTE: other bits are situational, and should not be set directly
   wlkMode = m & (WalkBit::WM_Run | WalkBit::WM_Walk | WalkBit::WM_Sneak);
   }
@@ -659,6 +781,7 @@ void Npc::checkHealth(bool allowUnconscious, HitSound sndMask) {
   }
 
 void Npc::onNoHealth(bool death, HitSound sndMask) {
+  ticket.wake();
   invent.switchActiveWeapon(*this,Item::NSLOT);
   visual.dropWeapon(*this);
   visual.dropShield(*this);
@@ -1035,6 +1158,7 @@ void Npc::updateWeaponSkeleton() {
   }
 
 void Npc::setPhysic(DynamicWorld::NpcItem &&item) {
+  ticket.wake();
   physic = std::move(item);
   physic.setUserPointer(this);
   physic.setPosition(Vec3{x,y,z});
@@ -1059,6 +1183,7 @@ const Animation::Sequence* Npc::playAnimByName(std::string_view name, BodyState 
   }
 
 bool Npc::setAnim(Npc::Anim a) {
+  ticket.wake();
   return setAnimAngGet(a)!=nullptr;
   }
 
@@ -1280,6 +1405,7 @@ bool Npc::changeAttribute(Attribute a, int32_t val) {
       return false;
     }
 
+  ticket.wake();
   hnpc->attribute[a]+=val;
   if(hnpc->attribute[a]<0)
     hnpc->attribute[a]=0;
@@ -1294,6 +1420,7 @@ bool Npc::changeAttribute(Attribute a, int32_t val) {
   }
 
 void Npc::changeHitpoints(int32_t val, bool allowUnconscious) {
+  ticket.wake();
   if(changeAttribute(ATR_HITPOINTS,val))
     checkHealth(allowUnconscious);
   }
@@ -1952,13 +2079,14 @@ bool Npc::implAiTick(uint64_t dt) {
   // Note AI-action queue takes priority, test case: Vatras pray at night
   if(aiQueue.size()==0) {
 #ifdef __3DS__
-    { OgProf _p(8); tickRoutine(); }
+    { OgProf _p(8); OgStage ogRoutine(11); tickRoutine(); }
 #else
     tickRoutine();
 #endif
     if(aiQueue.size()>0) {
 #ifdef __3DS__
       OgProf _p(9);
+      OgStage ogNext(12);
 #endif
       nextAiAction(aiQueue,dt);
       }
@@ -1966,24 +2094,35 @@ bool Npc::implAiTick(uint64_t dt) {
     }
 #ifdef __3DS__
   OgProf _p(9);
+  OgStage ogNext(12);
 #endif
   nextAiAction(aiQueue,dt);
   return true;
   }
 
+void Npc::scheduleWait() {
+  ticket.wake();
+  blockedThrough = PortEngine::NpcSchedule::blockedThrough(waitTime,aniWaitTime,outWaitTime);
+  }
+
 void Npc::implAiWait(uint64_t dt) {
   auto w = owner.tickCount()+dt;
-  if(w>waitTime)
+  if(w>waitTime) {
     waitTime = w;
+    scheduleWait();
+    }
   }
 
 void Npc::implAniWait(uint64_t dt) {
   auto w = owner.tickCount()+dt;
-  if(w>aniWaitTime)
+  if(w>aniWaitTime) {
     aniWaitTime = w;
+    scheduleWait();
+    }
   }
 
 void Npc::implFaiWait(uint64_t dt) {
+  ticket.wake();
   faiWaitTime          = owner.tickCount()+dt;
   aiState.loopNextTime = faiWaitTime;
   }
@@ -2131,6 +2270,7 @@ void Npc::takeDamage(Npc& other, const Bullet* b, const VisualFx* vfx, int32_t s
   }
 
 void Npc::takeDamage(Npc& other, const Bullet* b, const CollideMask bMask, int32_t splId, bool isSpell) {
+  ticket.wake();
   float a  = angleDir(other.x-x,other.z-z);
   float da = a-angle;
   if(std::cos(da*M_PI/180.0)<0)
@@ -2369,9 +2509,7 @@ void Npc::tickTimedEvt(Animation::EvCount& ev) {
   }
 
 void Npc::tickRegen(int32_t& v, const int32_t max, const int32_t chg, const int32_t time0, const int32_t time1) {
-  if(chg==0)
-    return;
-  if((chg>0 && v>=max) || (chg<0 && v<=0))
+  if(!PortEngine::NpcSchedule::needsRegen(v,max,chg))
     return;
 
   int32_t val0 = (time0*chg)/1000;
@@ -2385,15 +2523,22 @@ void Npc::tickRegen(int32_t& v, const int32_t max, const int32_t chg, const int3
 void Npc::tickAnimationTags(uint64_t tickNow) {
   const Pose& pose = visual.pose();
   if(!pose.hasMoveEvents()) {
-    lastEventTime = tickNow;
+#ifdef __3DS__
+    if(pose.hasMoveTransitions()) ++gOgNpcCounters[8];
+#endif
+    ticket.eventTime = tickNow;
     if(pose.hasMoveTransitions())
       visual.processLayers(owner);
     visual.setNpcEffect(owner,*this,hnpc->effect,hnpc->flags);
     return;
     }
 
+#ifdef __3DS__
+  ++gOgNpcCounters[7];
+  if(pose.hasMoveTransitions()) ++gOgNpcCounters[8];
+#endif
   Animation::EvCount ev;
-  visual.processEvents(owner,lastEventTime,ev);
+  visual.processEvents(owner,ticket.eventTime,ev);
   if(pose.hasMoveTransitions())
     visual.processLayers(owner);
   visual.setNpcEffect(owner,*this,hnpc->effect,hnpc->flags);
@@ -2408,15 +2553,241 @@ void Npc::tickAnimationTags(uint64_t tickNow) {
   tickTimedEvt(ev);
   }
 
-void Npc::tick(uint64_t dt) {
+void Npc::pinLinks(PortEngine::NpcSchedule::Links& links) const {
+  links.add(currentTarget);
+  links.add(go2.npc);
+  if(isTalk() || isAttack()) {
+    links.add(currentOther);
+    links.add(currentVictim);
+    }
+  }
+
+void Npc::updateBand(const Npc& player) {
+  bubbleBand = PortEngine::NpcSchedule::advance(bubbleBand, (position() - player.position()).quadLength());
+  }
+
+Npc::TickWork Npc::bubbleWork(uint64_t dt, bool linked, bool stationary) {
+  using namespace PortEngine::NpcSchedule;
+  if(linked) { markFull(0); return TickWork::Full; }
+  if(isPlayer()) { markFull(1); return TickWork::Full; }
+  if(isDown()) { markFull(2); return TickWork::Full; }
+  if(isAttack()) { markFull(3); return TickWork::Full; }
+  if(isTalk()) { markFull(4); return TickWork::Full; }
+  if(currentTarget) { markFull(5); return TickWork::Full; }
+  if(currentLookAtNpc || currentLookAt) { markFull(6); return TickWork::Full; }
+  if(go2.flag != GT_No || go2.npc) { markFull(7); return TickWork::Full; }
+  if(castLevel != CS_NoCast || aiQueueOverlay.size() != 0 || mvAlgo.state() != MoveAlgo::Run) {
+    markFull(9);
+    return TickWork::Full;
+    }
+
+  const uint64_t now  = owner.tickCount();
+  TickWork       work = TickWork::Barrier;
+  if(now>blockedThrough) {
+    if(aiQueue.size()!=0) {
+      markFull(10);
+      return TickWork::Full;
+      }
+    if(aiState.funcIni.isValid()) {
+      if(!aiState.started) { markFull(11); return TickWork::Full; }
+      if(now>=aiState.loopNextTime) { markFull(12); return TickWork::Full; }
+      work = TickWork::Loop;
+      } else {
+      if(!routines.empty() || hnpc->start_aistate!=0) {
+        markFull(13);
+        return TickWork::Full;
+        }
+      work = TickWork::Idle;
+      }
+    }
+
+  const int why = quietBodyReason(dt, stationary);
+  if(why!=0) {
+    markFull(uint8_t(14 + why - 1));
+    return TickWork::Full;
+    }
+  return work;
+  }
+
+bool Npc::quietScript() const {
+  using namespace PortEngine::NpcSchedule;
+  // Read live script fields on our turn: Mem32 writes can bypass setters.
+  const auto& a = hnpc->attribute;
+  if(a[ATR_HITPOINTS]<=1 || needsRegen(a[ATR_HITPOINTS],a[ATR_HITPOINTSMAX],a[ATR_REGENERATEHP]) ||
+     needsRegen(a[ATR_MANA],a[ATR_MANAMAX],a[ATR_REGENERATEMANA])) {
+    return false;
+    }
+  return visual.matchesNpcEffect(hnpc->effect,hnpc->flags);
+  }
+
+int Npc::quietBodyReason(uint64_t dt, bool stationary) const {
+  const auto& pose = visual.pose();
+  if(!pose.hasAnyAnim())
+    return 1;
+  if(pose.hasMoveEvents())
+    return 2;
+  if(!quietScript())
+    return 3;
+  if(pose.hasMoveTransitions() && pose.transitionDue(owner.tickCount()))
+    return 4;
+  // moveMob is a cached collision hit. Only an attached object controls
+  // movement, and its state can change during an earlier NPC's turn.
+  if(currentInteract != nullptr)
+    return currentInteract->isStaticState() ? 0 : 5;
+  if(!pose.motionKnown())
+    return 6;
+  return (stationary || mvAlgo.canSkipTick(dt)) ? 0 : 7;
+  }
+
+void Npc::schedule(TickWork work) {
+  ticket.work = work;
+  // canSkipTick already validated both rays at this position. Position
+  // setters and every ray replacement cancel the ticket. Shallow water
+  // still needs live guild thresholds.
+  drySleep = currentInteract == nullptr && mvAlgo.drySupport();
+  }
+
+bool Npc::resumeSleep(uint64_t dt, bool linked) {
+  // Earlier turns may have changed a timer, teleported the hero, or
+  // delivered an action since the active set was assembled.
+  if(linked || due(owner.tickCount())) {
+    return false;
+    }
+  if(castLevel!=CS_NoCast || go2.flag!=GT_No || go2.npc || mvAlgo.state()!=MoveAlgo::Run) {
+    return false;
+    }
+  if(ticket.work == TickWork::Idle && (hnpc->start_aistate != 0 || !routines.empty()))
+    return false;
+  if(!quietBody(dt, drySleep && visual.pose().knownStationary()))
+    return false;
+  tickDeferred(ticket.work);
+  return true;
+  }
+
+bool Npc::farSleepEligible(bool linked, const Npc& player) const {
+  if(linked || isPlayer() || isDown() || isAttack() || isTalk())
+    return false;
+  if(currentTarget || currentLookAt || currentLookAtNpc)
+    return false;
+  // Scripted movement / companions / escorts stay live even outside the bubble.
+  if(go2.flag != GT_No || go2.npc != nullptr)
+    return false;
+  if(castLevel != CS_NoCast || aiQueueOverlay.size() != 0 || mvAlgo.state() != MoveAlgo::Run)
+    return false;
+  if(aiQueue.size() != 0)
+    return false;
+  if(hnpc != nullptr) {
+    const int party = (owner.gameSession().version().game == 1) ? 36 : 15;
+    if(party < zenkit::INpc::aivar_count && hnpc->aivar[party] != 0)
+      return false;
+  }
+  if((position() - player.position()).quadLength() <= 6000.f * 6000.f)
+    return false;
+  const auto& pose = visual.pose();
+  if(!pose.hasAnyAnim())
+    return false;
+  if(pose.hasMoveEvents())
+    return false;
+  if(!quietScript())
+    return false;
+  if(pose.hasMoveTransitions() && pose.transitionDue(owner.tickCount()))
+    return false;
+  if(currentInteract != nullptr)
+    return false;
+  if(!pose.motionKnown())
+    return false;
+  // Only routine walkers whose locomotion comes from root motion are parked.
+  return pose.hasMoveMotionNow();
+  }
+
+bool Npc::enterFarSleep() {
+  if(ticket.work == TickWork::FarSleep)
+    return true;
+  if(!ticket.watch(hnpc.get(), &visual.pose(), currentInteract))
+    return false;
+  ticket.work = TickWork::FarSleep;
+  return true;
+  }
+
+void Npc::park(PortEngine::NpcSchedule::Dormant& set, size_t index, const Vec3& center) {
+#ifdef __3DS__
+  ++PortEngine::NpcSchedule::parkStats[0];
+#endif
+  const bool staticInteract = currentInteract != nullptr && currentInteract->isStaticState();
+  const bool allowedWork    = ticket.work==TickWork::Loop || ticket.work==TickWork::Barrier;
+  uint64_t   deadline       = aiState.loopNextTime;
+  if(ticket.work==TickWork::Barrier)
+    deadline = blockedThrough==UINT64_MAX ? UINT64_MAX : blockedThrough+1;
+  if((!drySleep && !staticInteract) || !allowedWork || aiPolicy!=NpcProcessPolicy::AiFar2 ||
+     (!staticInteract && !visual.pose().knownStationary()) || visual.pose().hasMoveTransitions() ||
+     !((position()-center).quadLength()>7100.f*7100.f)) {
+#ifdef __3DS__
+    if(!drySleep && !staticInteract) ++PortEngine::NpcSchedule::parkStats[1];
+    if(ticket.work==TickWork::Idle) ++PortEngine::NpcSchedule::parkStats[3];
+    if(aiPolicy!=NpcProcessPolicy::AiFar2) ++PortEngine::NpcSchedule::parkStats[4];
+    if(!staticInteract && !visual.pose().knownStationary()) ++PortEngine::NpcSchedule::parkStats[5];
+    if(visual.pose().hasMoveTransitions()) ++PortEngine::NpcSchedule::parkStats[6];
+    if(!((position()-center).quadLength()>7100.f*7100.f)) ++PortEngine::NpcSchedule::parkStats[7];
+#endif
+    return;
+    }
+#ifdef __3DS__
+  const bool ok = ticket.park(set,index,deadline,
+                              static_cast<zenkit::DaedalusInstance*>(hnpc.get()),
+                              &visual.pose(),currentInteract);
+  ++PortEngine::NpcSchedule::parkStats[ok ? 9 : 8];
+#else
+  ticket.park(set,index,deadline,
+              static_cast<zenkit::DaedalusInstance*>(hnpc.get()),
+              &visual.pose(),currentInteract);
+#endif
+  }
+
+uint64_t Npc::expireSleep(uint64_t now) {
+  if(ticket.work==TickWork::Barrier) {
+    if(now<=blockedThrough)
+      return blockedThrough==UINT64_MAX ? UINT64_MAX : blockedThrough+1;
+    ticket.wake();
+    return UINT64_MAX;
+    }
+  if(now<aiState.loopNextTime)
+    return aiState.loopNextTime;
+  ticket.wake();
+  return UINT64_MAX;
+  }
+
+void Npc::tickDeferred(TickWork work) {
+  physic.setEnable(true);
+  ticket.eventTime = owner.tickCount();
+#ifdef __3DS__
+  ++gOgNpcCounters[work==TickWork::Barrier ? 26 : work==TickWork::Loop ? 27 : 28];
+  ++gOgNpcCounters[30];
+#endif
+  }
+
+Npc::TickWork Npc::tick(uint64_t dt) {
+  ticket.wake();
+  if(restoreCsWalk && isPlayer() && owner.currentCs()==nullptr && isAiQueueEmpty()) {
+    setWalkMode(beforeCsWalk);
+    PortEngine::ogDiag("runtime.cs restored walk=%u", unsigned(wlkMode));
+    }
   static bool dbg = false;
   static int  kId = 432;
   if(dbg && !isPlayer() && hnpc->id!=kId)
-    return;
+    return TickWork::Full;
 
   assert(go2.flag!=GoToHint::GT_Enemy && go2.flag!=GoToHint::GT_EnemyG);
 
   const uint64_t tickNow = owner.tickCount();
+#ifdef __3DS__
+  bool ogProf = false;
+  if(gOgNpcProfOn && ((gOgNpcSampleCtr++ & 15u)==0u)) {
+    ogProf = true;
+    ++gOgNpcSampled;
+    }
+  OgProfCtx ogCtx(ogProf ? 1u : 0u);
+  OgStage ogAll(0);
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   struct NpcProf final {
     uint64_t tick;
@@ -2469,10 +2840,16 @@ void Npc::tick(uint64_t dt) {
     }
   } npcProf {tickNow, uint64_t(g3::sys::timeMs())};
 #endif
+#ifdef __3DS__
+#endif
   const bool dead = isDead();
+#ifdef __3DS__
+  if(dead) ++gOgNpcCounters[9];
+#endif
   {
 #ifdef __3DS__
     OgProf _p(0);
+    OgStage ogRegen(1);
 #endif
   if(!dead && tickNow >= dt) {
     static uint64_t regenTick = ~uint64_t(0);
@@ -2496,6 +2873,7 @@ void Npc::tick(uint64_t dt) {
 #ifdef __3DS__
   {
     OgProf _p(1);
+    OgStage ogAnim(2);
     tickAnimationTags(tickNow);
   }
 #else
@@ -2505,6 +2883,8 @@ void Npc::tick(uint64_t dt) {
   if(!visual.pose().hasAnyAnim()) {
 #ifdef __3DS__
     OgProf _p(2);
+    OgStage ogIdle(3);
+    ++gOgNpcCounters[6];
 #endif
     setAnim(AnimationSolver::Idle);
     }
@@ -2530,20 +2910,36 @@ void Npc::tick(uint64_t dt) {
     nextAiAction(aiQueueOverlay,dt);
 
   if(castLevel!=CS_NoCast && tickCast(dt))
-    return;
+    return TickWork::Full;
 
-  if(waitTime>=tickNow || aniWaitTime>=tickNow || outWaitTime>tickNow) {
+  // Check only after animation, overlays and casts: they can cancel a wait.
+  if(tickNow<=blockedThrough) {
     if(!isPlayer() && go2.flag!=GT_Flee && faiWaitTime<tickNow && currentTarget!=nullptr) {
       implTurnToFai(*currentTarget,dt);
       }
-    mvAlgo.tick(dt,MoveAlgo::WaitMove);
-    return;
+#ifdef __3DS__
+    ++gOgNpcCounters[26];
+    if(mvAlgo.canSkipTick(dt)) {
+      ++gOgNpcCounters[30];
+      return TickWork::Barrier;
+      }
+#endif
+    {
+#ifdef __3DS__
+      OgStage ogWait(9);
+      ++gOgNpcCounters[0];
+#endif
+      mvAlgo.tick(dt,MoveAlgo::WaitMove);
+    }
+    return TickWork::Full;
     }
 
   if(!isDown()) {
     if(currentLookAtNpc!=nullptr || currentLookAt!=nullptr) {
 #ifdef __3DS__
       OgProf _p(3);
+      OgStage ogLook(4);
+      ++gOgNpcCounters[3];
 #endif
       implLookAtNpc(dt);
       implLookAtWp(dt);
@@ -2551,36 +2947,62 @@ void Npc::tick(uint64_t dt) {
     if(currentTarget!=nullptr) {
 #ifdef __3DS__
       OgProf _p(4);
+      OgStage ogAtk(5);
+      ++gOgNpcCounters[2];
 #endif
       if(implAttack(dt))
-        return;
+        return TickWork::Full;
       }
 
     if(go2.flag!=GT_No) {
 #ifdef __3DS__
       OgProf _p(5);
+      OgStage ogGo(6);
+      ++gOgNpcCounters[1];
 #endif
       if(implGoTo(dt)) {
         if(go2.flag==GT_Flee)
           implAiTick(dt);
-        return;
+        return TickWork::Full;
         }
       }
     }
 
 #ifdef __3DS__
-  {
+  // Movement and AI have independent wake conditions. Movement may run
+  // scripts, so resolve the AI job only after it, in original NPC order.
+  const bool stationary = mvAlgo.canSkipTick(dt);
+  if(!stationary) {
     OgProf _p(6);
+    OgStage ogMv(7);
+    ++gOgNpcCounters[4];
     mvAlgo.tick(dt);
   }
+  using namespace PortEngine::NpcSchedule;
+  const Job job = routine(owner.tickCount(),aiQueue.size()!=0,aiState.funcIni.isValid(),
+                          aiState.started,aiState.loopNextTime,[this] {
+    return !isPlayer() && (hnpc->start_aistate!=0 ||
+                           (!routines.empty() && currentRoutine().callback.isValid()));
+    });
+  if(job!=Job::Active) {
+    ++gOgNpcCounters[job==Job::Waiting ? 27 : 28];
+    if(!stationary)
+      return TickWork::Full;
+    ++gOgNpcCounters[30];
+    return job==Job::Waiting ? TickWork::Loop : TickWork::Idle;
+    }
+  ++gOgNpcCounters[29];
   {
     OgProf _p(7);
+    OgStage ogAi(8);
+    ++gOgNpcCounters[5];
     implAiTick(dt);
   }
 #else
   mvAlgo.tick(dt);
   implAiTick(dt);
 #endif
+  return TickWork::Full;
   }
 
 bool Npc::prepareTurn() {
@@ -2603,6 +3025,19 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
   if(queue.size()==0)
     return;
   auto act = queue.pop();
+  while(act.act==AI_None && act.i0>0) {
+    if(act.i1!=0 && act.target!=nullptr && owner.npcId(act.target)!=uint32_t(-1) &&
+       act.target->aiQueue.hasFence(act.i0)) {
+      queue.pushFront(std::move(act));
+      return;
+      }
+    if(queue.size()==0)
+      return;
+    act = queue.pop();
+    }
+#ifdef __3DS__
+  NpcStageTimer actionTimer(act.act,int(hnpc->id),act.s0);
+#endif
   switch(act.act) {
     case AI_None: break;
     case AI_LookAtNpc:{
@@ -2683,6 +3118,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         break;
         }
       auto fp = owner.findNextFreePoint(*this,act.s0);
+#ifdef __3DS__
+      actionTimer.mark();
+#endif
       if(fp!=nullptr) {
         attachToPoint(fp);
         go2.set(fp,GoToHint::GT_NextFp);
@@ -2702,6 +3140,7 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
 #ifdef __3DS__
         { OgProf _g(34);
         wayPath     = owner.wayTo(*this,*act.point);
+        actionTimer.mark();
         }
 #else
         wayPath     = owner.wayTo(*this,*act.point);
@@ -2755,6 +3194,9 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       OgProf _g(28);
 #endif
       owner.script().eventPlayAni(*this, act.s0);
+#ifdef __3DS__
+      actionTimer.mark();
+#endif
       if(auto sq = playAnimByName(act.s0,BS_NONE)) {
         implAniWait(uint64_t(sq->totalTime()));
         implFaiWait(uint64_t(sq->totalTime()));
@@ -2915,7 +3357,7 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         }
       break;
     case AI_Teleport: {
-      setPosition (act.point->position() );
+      teleportToPoint(*act.point);
       setDirection(act.point->direction());
       if(isPlayer()) {
         updateTransform();
@@ -2980,7 +3422,14 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
     case AI_Output:
     case AI_OutputSvm:
     case AI_OutputSvmOverlay:{
-      if(performOutput(act)) {
+#ifdef __3DS__
+      const uint64_t ot0 = PortEngine::NpcSchedule::costs.enabled ? uint64_t(svcGetSystemTick()) : 0;
+#endif
+      const bool out = performOutput(act);
+#ifdef __3DS__
+      const uint64_t ot1 = ot0 ? uint64_t(svcGetSystemTick()) : 0;
+#endif
+      if(out) {
         if(act.act!=AI_OutputSvmOverlay) {
           visual.startAnimDialog(*this);
           visual.setAnimRotate(*this,0);
@@ -2988,6 +3437,15 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
         } else {
         queue.pushFront(std::move(act));
         }
+#ifdef __3DS__
+      actionTimer.mark();
+      if(ot0) {
+        const uint64_t ot2 = uint64_t(svcGetSystemTick());
+        if(ot2-ot0>=2*268000)
+          PortEngine::ogDiag("runtime.outcase id=%d act=%u ok=%u perform=%.2f visual=%.2f",int(hnpc->id),
+                             unsigned(act.act),unsigned(out),double(ot1-ot0)/268000.0,double(ot2-ot1)/268000.0);
+        }
+#endif
       break;
       }
     case AI_ProcessInfo: {
@@ -3061,7 +3519,12 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
       }
     case AI_SetWalkMode:{
-      setWalkMode(WalkBit(act.i0));
+      const auto mode         = WalkBit(act.i0);
+      const bool scriptedWalk = mode == WalkBit::WM_Walk && isPlayer() && owner.currentCs() != nullptr;
+      if(scriptedWalk && !restoreCsWalk)
+        beforeCsWalk = wlkMode;
+      setWalkMode(mode);
+      restoreCsWalk = scriptedWalk;
       break;
       }
     case AI_FinishingMove:{
@@ -3142,6 +3605,7 @@ bool Npc::startState(ScriptFn id, std::string_view wp) {
   }
 
 bool Npc::startState(ScriptFn id, std::string_view wp, gtime endTime, bool noFinalize) {
+  ticket.wake();
   if(!id.isValid())
     return false;
 
@@ -3194,6 +3658,7 @@ bool Npc::startState(ScriptFn id, std::string_view wp, gtime endTime, bool noFin
   }
 
 void Npc::clearState(bool noFinalize) {
+  ticket.wake();
   if(aiState.funcIni.isValid() && aiState.started) {
     if(!noFinalize)
       owner.script().invokeState(this,currentOther,currentVictim,aiState.funcEnd);  // cleanup
@@ -3318,6 +3783,9 @@ bool Npc::isInDailyRoutine() const {
 void Npc::setTarget(Npc *t) {
   if(currentTarget==t)
     return;
+  ticket.wake();
+  if(t)
+    t->ticket.wake();
 
   currentTarget = t;
   if(!go2.empty() && !isPlayer())
@@ -3333,12 +3801,16 @@ void Npc::clearNearestEnemy() {
   }
 
 void Npc::setOther(Npc *ot) {
+  if(ot && (isTalk() || isAttack()))
+    ot->ticket.wake();
   if(isTalk() && ot && !ot->isPlayer())
     Log::e("unxepected perc acton");
   currentOther = ot;
   }
 
 void Npc::setVictim(Npc* ot) {
+  if(ot && (isTalk() || isAttack()))
+    ot->ticket.wake();
   currentVictim = ot;
   }
 
@@ -3350,8 +3822,10 @@ bool Npc::haveOutput() const {
 
 void Npc::setAiOutputBarrier(uint64_t dt, bool overlay) {
   aiOutputBarrier = owner.tickCount()+dt;
-  if(!overlay)
+  if(!overlay) {
     outWaitTime = aiOutputBarrier;
+    scheduleWait();
+    }
   }
 
 void Npc::emitSoundEffect(std::string_view sound, float range, bool freeSlot) {
@@ -3610,7 +4084,21 @@ void Npc::setToFistMode() {
   hnpc->weapon  = 1;
   }
 
+void Npc::aiWaitTillEnd(Npc& other) {
+  // Later commands (including a reciprocal wait) must not extend this wait.
+  if(!other.isAiBusy())
+    return;
+  AiQueue::AiAction fence, wait;
+  fence.i0    = AiQueue::nextFence();
+  wait.i0     = fence.i0;
+  wait.i1     = 1;
+  wait.target = &other;
+  other.aiPush(std::move(fence));
+  aiPush(std::move(wait));
+  }
+
 void Npc::aiPush(AiQueue::AiAction&& a) {
+  ticket.wake();
   if(a.act==AI_OutputSvmOverlay)
     aiQueueOverlay.pushBack(std::move(a)); else
     aiQueue.pushBack(std::move(a));
@@ -4066,6 +4554,7 @@ bool Npc::blockSword() {
   }
 
 Npc::BeginCastResult Npc::beginCastSpell() {
+  ticket.wake();
   if(castLevel!=CS_NoCast)
     return BeginCastResult::BC_No;
 
@@ -4221,6 +4710,7 @@ bool Npc::tickCast(uint64_t dt) {
   }
 
 void Npc::endCastSpell(bool playerCtrl) {
+  ticket.wake();
   if(castLevel<CS_Invest_0 || castLevel>CS_Invest_Last)
     return;
   int32_t castLvl = int(castLevel)-int(CS_Invest_0);
@@ -4438,6 +4928,7 @@ uint64_t Npc::percNextTime() const {
   }
 
 bool Npc::setInteraction(Interactive *id, bool quick) {
+  ticket.wake();
   if(currentInteract==id)
     return true;
 
@@ -4464,6 +4955,7 @@ bool Npc::setInteraction(Interactive *id, bool quick) {
 void Npc::quitInteraction() {
   if(currentInteract==nullptr)
     return;
+  ticket.wake();
   if(invTorch)
     processDefInvTorch();
   setDirectionY(0);
@@ -4512,6 +5004,7 @@ void Npc::setStateTime(int64_t time) {
   }
 
 void Npc::addRoutine(gtime s, gtime e, uint32_t callback, std::string_view point) {
+  ticket.wake();
   auto wp = world().findPoint(point,false);
 
   Routine r;
@@ -4529,6 +5022,7 @@ void Npc::addRoutine(gtime s, gtime e, uint32_t callback, std::string_view point
   }
 
 void Npc::excRoutine(size_t callback) {
+  ticket.wake();
   routines.clear();
   owner.script().invokeState(this,currentOther,currentVictim,callback);
   // update npc state immediately if it's a daily routine
@@ -4705,6 +5199,7 @@ bool Npc::isAiBusy() const {
   }
 
 void Npc::clearAiQueue() {
+  ticket.wake();
   currentLookAt    = nullptr;
   currentLookAtNpc = nullptr;
   visual.setHeadRotation(0,0);
@@ -4713,6 +5208,7 @@ void Npc::clearAiQueue() {
   aiQueueOverlay.clear();
   aniWaitTime = 0;
   waitTime    = 0;
+  scheduleWait();
   faiWaitTime = 0;
   fghAlgo.onClearTarget();
   wayPath.clear();
@@ -4837,7 +5333,7 @@ bool Npc::canRayHitPoint(const Tempest::Vec3 self, const Tempest::Vec3 pos, floa
   const DynamicWorld* w   = owner.physic();
   bool freeLos = angOverride>=180.f;
   if(freeLos) {
-    return !w->ray(self, pos).hasCol;
+    return !w->rayBlocked(self, pos);
     }
 
   float dx  = pos.x-self.x, dz=pos.z-self.z;
@@ -4845,7 +5341,7 @@ bool Npc::canRayHitPoint(const Tempest::Vec3 self, const Tempest::Vec3 pos, floa
   float da  = float(M_PI)*(visual.viewDirection()-dir)/180.f;
   auto  ca  = angOverride > 0 ? std::cos(angOverride*M_PI/180.0) : ref;
   if(double(std::cos(da))>=ca) {
-    if(!w->ray(self, pos).hasCol)
+    if(!w->rayBlocked(self, pos))
       return true;
     }
   return false;
@@ -4905,12 +5401,10 @@ bool Npc::canSeeItem(const Item& it, bool freeLos) const {
     auto  dir    = (at - cen)/tMax;
     float tHit   = DynamicWorld::rayBox(cen, dir, tMax, it.transform(), bbox[0], bbox[1]);
 
-    const auto r = owner.physic()->ray(cen, cen+dir*tHit);
-    if(r.hasCol)
+    if(owner.physic()->rayBlocked(cen, cen+dir*tHit))
       return false;
     } else {
-    const auto r = owner.physic()->ray(cen, itMid);
-    if(r.hasCol)
+    if(owner.physic()->rayBlocked(cen, itMid))
       return false;
     }
 

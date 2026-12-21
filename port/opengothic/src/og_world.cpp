@@ -8,6 +8,7 @@
 #ifdef __3DS__
 #include <zenkit/Archive.hh>
 #include <zenkit/world/VobTree.hh>
+#include "og_vob_tree.h"
 #endif
 
 #include <Tempest/Log>
@@ -36,6 +37,32 @@
 #include "og_terrain.h"
 #include "og_legacy.h"
 #include "sys.h"
+
+#ifdef __3DS__
+// Validate both streams before adding any roots: falling back after addRoot
+// would duplicate objects and script-visible side effects.
+static std::unique_ptr<zenkit::Read> openVobTreeCache(zenkit::Read& world, uint32_t offset,
+                                                     uint32_t game, std::string_view name) {
+  using namespace PortEngine;
+  auto path = collisionCachePathForWorld(collisionCacheDir().c_str(), name);
+  path.replace(path.rfind('.'), std::string::npos, ".vbt");
+  auto file = zenkit::openVobTreeFile(path, 0);
+  if(!file) return nullptr;
+  VobTreeHeader h;
+  const VobTreeHeader expected;
+  if(file->read(&h,sizeof(h))!=sizeof(h) || h.magic!=expected.magic || h.version!=expected.version ||
+     h.game!=game || h.sourceOffset!=offset || h.sourceBytes==0 || h.archiveBytes==0)
+    return nullptr;
+  file->seek(0, zenkit::Whence::END);
+  if(file->tell()<sizeof(h) || file->tell()-sizeof(h)!=h.archiveBytes) return nullptr;
+  file->seek(sizeof(h), zenkit::Whence::BEG);
+  uint32_t crc = 0;
+  if(!treeChecksum(*file,h.archiveBytes,crc) || crc!=h.archiveCrc) return nullptr;
+  world.seek(offset, zenkit::Whence::BEG);
+  if(!treeChecksum(world,h.sourceBytes,crc) || crc!=h.sourceCrc) return nullptr;
+  return zenkit::openVobTreeFile(path, sizeof(h));
+  }
+#endif
 #ifdef __3DS__
 extern "C" uint64_t gOgColHits, gOgColMisses, gOgColCapsuleCalls;
 #endif
@@ -131,7 +158,7 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
       if (!cdir.empty()) {
         const std::string cpath = PortEngine::collisionCachePathForWorld(cdir.c_str(), wname);
         auto c = std::make_unique<PortEngine::WorldCollisionCache>();
-        c->setMemoryBudget(8u << 20);
+        c->setMemoryBudget(7u << 20);
         std::string cerr;
         if (c->open(cpath.c_str(), &cerr)) {
           collisionCache = std::move(c);
@@ -146,7 +173,7 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
           if (ext != std::string::npos) vpath.resize(ext);
           vpath += ".vbs";
           auto vc = std::make_unique<PortEngine::StaticVobCollision>();
-          vc->setKindCacheBudget(2u << 20);
+          vc->setKindCacheBudget(4u << 20);
           std::string verr;
           if (vc->open(vpath.c_str(), &verr)) {
             vobCollision = std::move(vc);
@@ -495,11 +522,17 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     const double tVobs = g3::sys::timeMs();
 #ifdef __3DS__
     if (streamVobs) {
-      const uint32_t vobOffset = PortEngine::legacyVobTreeOffset();
+      uint32_t vobOffset = PortEngine::legacyVobTreeOffset();
       if (vobOffset == 0) throw std::runtime_error("missing VobTree stream offset");
+      auto binary = openVobTreeCache(*buf, vobOffset, version().game, wname);
+      PortEngine::ogDiag("world vbt source=%s checkMs=%.0f", binary ? "binary" : "zen", g3::sys::timeMs()-tVobs);
+      if (binary) {
+        buf = std::move(binary);
+        vobOffset = 0;
+      }
       buf->seek(0, zenkit::Whence::BEG);
       auto ar = zenkit::ReadArchive::from(buf.get());
-      buf->seek(static_cast<ssize_t>(vobOffset), zenkit::Whence::BEG);
+      if (vobOffset) buf->seek(static_cast<ssize_t>(vobOffset), zenkit::Whence::BEG);
       const int rootCount = ar->read_int();
       ar.reset();
       for (int i = 0; i < rootCount; ++i) {
@@ -648,6 +681,12 @@ Npc *World::npcById(uint32_t id) {
 uint32_t World::npcCount() const {
   return uint32_t(wobj.npcCount());
   }
+
+#ifdef __3DS__
+const std::vector<uint32_t>& World::animNpcCandidates() const {
+  return wobj.npcAnimCandidates();
+  }
+#endif
 
 uint32_t World::mobsiId(const Interactive* ptr) const {
   return wobj.mobsiId(ptr);
@@ -822,10 +861,43 @@ void World::scaleTime(uint64_t& dt) {
   globFx->scaleTime(dt);
   }
 
+#ifdef __3DS__
+namespace {
+struct WtickPerf {
+  double obj=0, dyn=0, snd=0, fx=0, total=0;
+  uint32_t n=0;
+  void add(double a,double b,double c,double d,double e) {
+    obj+=a; dyn+=b; snd+=c; fx+=d; total+=e; ++n;
+    if(n < 60) return;
+    const double s = 1.0/double(n);
+    PortEngine::ogDiag("runtime.wtick n=%u obj=%.2f dyn=%.2f snd=%.2f fx=%.2f total=%.2f",
+                       unsigned(n),obj*s,dyn*s,snd*s,fx*s,total*s);
+    *this = WtickPerf();
+  }
+};
+WtickPerf gWtickPerf;
+}
+#endif
+
 void World::tick(uint64_t dt) {
   static bool doTicks=true;
   if(!doTicks)
     return;
+#ifdef __3DS__
+  const double wt0 = g3::sys::timeMs();
+  const double wtObj0 = wt0;
+  wobj.tick(dt,dt);
+  const double wt1 = g3::sys::timeMs();
+  wdynamic->tick(dt);
+  const double wt2 = g3::sys::timeMs();
+  if(auto pl = player())
+    wsound.tick(*pl);
+  const double wt3 = g3::sys::timeMs();
+  globFx->tick(dt);
+  const double wt4 = g3::sys::timeMs();
+  gWtickPerf.add(wt1-wtObj0, wt2-wt1, wt3-wt2, wt4-wt3, wt4-wt0);
+  return;
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   static uint32_t dbgTick = 0;
   const uint64_t t0 = g3::sys::timeMs();
@@ -1515,8 +1587,24 @@ void World::detectItem(const Tempest::Vec3& p, const float r, const std::functio
   wobj.detectItem(p.x,p.y,p.z,r,f);
   }
 
+#ifdef __3DS__
+void World::detectInteractive(const Tempest::Vec3& p, const float r, const std::function<void(Interactive&)>& f) {
+  wobj.detectInteractive(p.x,p.y,p.z,r,f);
+  }
+#endif
+
+#ifdef __3DS__
+extern "C" uint32_t gWmFindVisited;
+extern "C" uint32_t gWmFindFilter;
+extern "C" uint32_t gWmWayExpanded;
+extern "C" uint32_t gWmWayPushed;
+extern "C" uint32_t gWmWayPathLen;
+#endif
 WayPath World::wayTo(const Npc &npc, const WayPoint &end) const {
   const auto npcPos = npc.centerPosition();
+#ifdef __3DS__
+  const double dbgT0 = g3::sys::timeMs();
+#endif
 
   auto begin = npc.currentWayPoint();
   if(begin==&end && MoveAlgo::isClose(npc,end)) {
@@ -1534,14 +1622,20 @@ WayPath World::wayTo(const Npc &npc, const WayPoint &end) const {
     if(!npc.canRayHitPoint(wp.pos))
       return false;
     return true;
-    });
+    }, float(npc.handlePtr()->senses_range));
+#ifdef __3DS__
+  const double dbgT1 = g3::sys::timeMs();
+  const uint32_t dbgVisited = gWmFindVisited, dbgFilter = gWmFindFilter;
+#endif
 
   if(near==nullptr) {
     // fallback to any closest point
     near = wmatrix->findWayPoint(npcPos, [](const WayPoint &wp) { return true; });
     }
 
-  if(MoveAlgo::isClose(npc,*near) && near==&end)
+  if(near==nullptr)
+    return WayPath();
+  if(near==&end && MoveAlgo::isClose(npc,*near))
     return WayPath();
 
   std::vector<const WayPoint*> wpoint;
@@ -1551,8 +1645,22 @@ WayPath World::wayTo(const Npc &npc, const WayPoint &end) const {
     if(npc.canRayHitPoint(Tempest::Vec3(p.x,p.y+10,p.z)))
       wpoint.push_back(i.point);
     }
+#ifdef __3DS__
+  const double dbgT1b = g3::sys::timeMs();
+#endif
 
-  return wmatrix->wayTo(wpoint.data(),wpoint.size(),npcPos,end);
+  auto path = wmatrix->wayTo(wpoint.data(),wpoint.size(),npcPos,end);
+#ifdef __3DS__
+  const double dbgT2 = g3::sys::timeMs();
+  if(dbgT2-dbgT0>=5.0) {
+    PortEngine::ogDiag("runtime.wayto id=%d total=%.1f find=%.1f conn=%.1f astar=%.1f vis=%u flt=%u begin=%u exp=%u push=%u plen=%u path=%d end=%.0f,%.0f,%.0f",
+                       int(npc.handlePtr()->id), dbgT2-dbgT0, dbgT1-dbgT0, dbgT1b-dbgT1, dbgT2-dbgT1b,
+                       unsigned(dbgVisited), unsigned(dbgFilter), unsigned(wpoint.size()),
+                       unsigned(gWmWayExpanded), unsigned(gWmWayPushed), unsigned(gWmWayPathLen),
+                       int(path.last()!=nullptr), end.position().x, end.position().y, end.position().z);
+    }
+#endif
+  return path;
   }
 
 GameScript& World::script() const {

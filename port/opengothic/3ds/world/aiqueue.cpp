@@ -1,7 +1,25 @@
 #include "aiqueue.h"
 
+#include <algorithm>
 #include <limits>
 #include "game/serialize.h"
+
+// AI_None with a positive i0 marks a queue boundary; i1 distinguishes
+// the waiter. Both fields already round-trip in existing saves.
+static int lastFence = 0;
+
+int AiQueue::nextFence() {
+  if(lastFence==std::numeric_limits<int>::max())
+    lastFence = 0;
+  return ++lastFence;
+  }
+
+bool AiQueue::hasFence(int id) const {
+  for(size_t i=head; i<aiActions.size(); ++i)
+    if(aiActions[i].act==AI_None && aiActions[i].i0==id && aiActions[i].i1==0)
+      return true;
+  return false;
+  }
 
 AiQueue::AiQueue() {
   }
@@ -27,6 +45,8 @@ void AiQueue::load(Serialize& fin) {
     fin.read(reinterpret_cast<uint32_t&>(i.act));
     fin.read(i.target,i.victim);
     fin.read(i.point,i.func,i.i0,i.i1,i.s0);
+    if(i.act==AI_None)
+      lastFence = std::max(lastFence, i.i0);
     if(i.act==AI_PrintScreen)
       fin.read(i.i2,i.s1);
     }

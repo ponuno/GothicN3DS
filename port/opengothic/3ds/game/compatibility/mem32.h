@@ -28,6 +28,10 @@ class Mem32 {
     using                     ptr32_t  = Compatibility::ptr32_t;
     static constexpr uint32_t memAlign = 8;
 
+    using RawCallback = void (*)(void* user, void* ptr, uint32_t id);
+    void    setCallbackRFast(Type t, void* user, RawCallback fn, size_t elt);
+    void    setCallbackWFast(Type t, void* user, RawCallback fn, size_t elt);
+
     template<class T>
     void    setCallbackR(Type t, const T& fn) { setCallbackR(t, std::function{fn}); }
 
@@ -95,12 +99,17 @@ class Mem32 {
       void*       real    = nullptr;
       const char* comment = nullptr;
       Status      status  = S_Unused;
+      int32_t     sparseIdx = -1;
       };
 
     struct Callback {
       std::function<void(void*,uint32_t)> read;
       std::function<void(void*,uint32_t)> write;
+      RawCallback                         readFast  = nullptr;
+      RawCallback                         writeFast = nullptr;
+      void*                               rawUser   = nullptr;
       ptr32_t                             elementSize = 0;
+      uint8_t                             elemShift   = 0xFF;
       };
 
     void     implSetCallbackR(Type t, std::function<void (void*, uint32_t)> fn, size_t elt);
@@ -124,6 +133,7 @@ class Mem32 {
       uint32_t blockElems = 0;
       uint32_t blockBytes = 0;
       uint32_t blockCount = 0;
+      int8_t   blockShift = -1; // >=0 when blockBytes is a power of two
       std::vector<void*> blocks;
 
       SparseRegion() = default;
@@ -135,7 +145,7 @@ class Mem32 {
     };
     std::vector<SparseRegion> sparse;
 
-    void         sparseAdd(ptr32_t address, uint32_t size, Type type);
+    int32_t      sparseAdd(ptr32_t address, uint32_t size, Type type);
     void         sparseRemove(ptr32_t address);
     SparseRegion* sparseFind(Region const& rgn);
     SparseRegion const* sparseFind(Region const& rgn) const;

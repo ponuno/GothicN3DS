@@ -5,7 +5,9 @@
 #include "zenkit/Library.hh"
 #include "zenkit/Stream.hh"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <span>
@@ -14,6 +16,9 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+#ifdef __3DS__
+#include "og_npc_schedule.h"
+#endif
 
 namespace zenkit {
 	class Read;
@@ -315,6 +320,7 @@ namespace zenkit {
 
 	protected:
 		friend class symbol;
+		friend class DaedalusSymbol;
 
 		ZKAPI std::uint8_t* data() override {
 			return _m_storage.get();
@@ -323,6 +329,16 @@ namespace zenkit {
 		[[nodiscard]] ZKAPI std::uint8_t const* data() const override {
 			return _m_storage.get();
 		}
+
+#ifdef __3DS__
+		// Non-virtual access for the interpreter's hot member loads/stores.
+		[[nodiscard]] __attribute__((always_inline)) inline std::uint8_t* rawStorage() noexcept {
+			return _m_storage.get();
+		}
+		[[nodiscard]] __attribute__((always_inline)) inline std::uint8_t const* rawStorage() const noexcept {
+			return _m_storage.get();
+		}
+#endif
 
 	private:
 		template <typename T, typename... Args>
@@ -487,6 +503,100 @@ namespace zenkit {
 		/// context.
 		[[nodiscard]] ZKAPI float get_float(std::uint16_t index = 0, DaedalusInstance const* context = nullptr) const;
 
+#ifdef __3DS__
+		__attribute__((always_inline)) inline std::int32_t getIntFast(std::uint16_t index, DaedalusInstance const* context) const {
+			if ((type() != DaedalusDataType::INT && type() != DaedalusDataType::FUNCTION) || count() <= index)
+				return get_int(index, context);
+			if (is_member()) {
+				if (context == nullptr) return get_int(index, context);
+				if (context->symbol_index() == static_cast<std::uint32_t>(-1) &&
+				    context->_m_type == &typeid(DaedalusTransientInstance))
+					return static_cast<DaedalusTransientInstance const*>(context)->get_int(*this, index);
+				if (_m_registered_to != nullptr && _m_registered_to == context->_m_type &&
+				    context->_m_type != &typeid(DaedalusTransientInstance)) {
+					const std::uint8_t* data_ptr = (context->_m_type == &typeid(DaedalusOpaqueInstance))
+					    ? static_cast<DaedalusOpaqueInstance const*>(context)->rawStorage()
+					    : reinterpret_cast<const std::uint8_t*>(context);
+					return *reinterpret_cast<const std::int32_t*>(data_ptr + offset_as_member() + index * sizeof(std::int32_t));
+					}
+				return get_int(index, context);
+			}
+			auto& ints = std::get<std::unique_ptr<std::int32_t[]>>(_m_value);
+			return ints ? ints[index] : 0;
+		}
+		__attribute__((always_inline)) inline float getFloatFast(std::uint16_t index, DaedalusInstance const* context) const {
+			if (type() != DaedalusDataType::FLOAT || count() <= index)
+				return get_float(index, context);
+			if (is_member()) {
+				if (context == nullptr) return get_float(index, context);
+				if (context->symbol_index() == static_cast<std::uint32_t>(-1) &&
+				    context->_m_type == &typeid(DaedalusTransientInstance))
+					return static_cast<DaedalusTransientInstance const*>(context)->get_float(*this, index);
+				if (_m_registered_to != nullptr && _m_registered_to == context->_m_type &&
+				    context->_m_type != &typeid(DaedalusTransientInstance)) {
+					const std::uint8_t* data_ptr = (context->_m_type == &typeid(DaedalusOpaqueInstance))
+					    ? static_cast<DaedalusOpaqueInstance const*>(context)->rawStorage()
+					    : reinterpret_cast<const std::uint8_t*>(context);
+					return *reinterpret_cast<const float*>(data_ptr + offset_as_member() + index * sizeof(float));
+					}
+				return get_float(index, context);
+			}
+			return std::get<std::unique_ptr<float[]>>(_m_value)[index];
+		}
+		__attribute__((always_inline)) inline void setFloatFast(std::uint16_t index, DaedalusInstance* context, float value) {
+			if (type() != DaedalusDataType::FLOAT || count() <= index) {
+				set_float(value, index, context);
+				return;
+			}
+			if (is_member()) {
+				if (context == nullptr) { set_float(value, index, context); return; }
+				if (context->symbol_index() == static_cast<std::uint32_t>(-1) &&
+				    context->_m_type == &typeid(DaedalusTransientInstance)) {
+					static_cast<DaedalusTransientInstance*>(context)->set_float(*this, index, value);
+					return;
+					}
+				if (_m_registered_to != nullptr && _m_registered_to == context->_m_type &&
+				    context->_m_type != &typeid(DaedalusTransientInstance)) {
+					std::uint8_t* data_ptr = (context->_m_type == &typeid(DaedalusOpaqueInstance))
+					    ? static_cast<DaedalusOpaqueInstance*>(context)->rawStorage()
+					    : reinterpret_cast<std::uint8_t*>(context);
+					*reinterpret_cast<float*>(data_ptr + offset_as_member() + index * sizeof(float)) = value;
+					return;
+					}
+				set_float(value, index, context);
+				return;
+			}
+			std::get<std::unique_ptr<float[]>>(_m_value)[index] = value;
+		}
+		__attribute__((always_inline)) inline void setIntFast(std::uint16_t index, DaedalusInstance* context, std::int32_t value) {
+			if ((type() != DaedalusDataType::INT && type() != DaedalusDataType::FUNCTION) || count() <= index) {
+				set_int(value, index, context);
+				return;
+			}
+			if (is_member()) {
+				if (context == nullptr) { set_int(value, index, context); return; }
+				if (context->symbol_index() == static_cast<std::uint32_t>(-1) &&
+				    context->_m_type == &typeid(DaedalusTransientInstance)) {
+					static_cast<DaedalusTransientInstance*>(context)->set_int(*this, index, value);
+					return;
+					}
+				if (_m_registered_to != nullptr && _m_registered_to == context->_m_type &&
+				    context->_m_type != &typeid(DaedalusTransientInstance)) {
+					std::uint8_t* data_ptr = (context->_m_type == &typeid(DaedalusOpaqueInstance))
+					    ? static_cast<DaedalusOpaqueInstance*>(context)->rawStorage()
+					    : reinterpret_cast<std::uint8_t*>(context);
+					PortEngine::NpcSchedule::Ticket::changed(context);
+					*reinterpret_cast<std::int32_t*>(data_ptr + offset_as_member() + index * sizeof(std::int32_t)) = value;
+					return;
+					}
+				set_int(value, index, context);
+				return;
+			}
+			auto& ints = std::get<std::unique_ptr<std::int32_t[]>>(_m_value);
+			if (!ints) ints.reset(new std::int32_t[count()]());
+			ints[index] = value;
+		}
+#endif
 		/// \brief Validates that the symbol is an int and retrieves it's value in the given context.
 		/// \param index The index of the value to get.
 		/// \param context An instance to use as context for getting member variables.
@@ -504,6 +614,20 @@ namespace zenkit {
 		/// \return The instance associated with the symbol.
 		/// \throws DaedalusIllegalTypeAccess if the #type of this symbol is not dt_instance
 		[[nodiscard]] ZKAPI std::shared_ptr<DaedalusInstance> const& get_instance();
+#ifdef __3DS__
+		__attribute__((always_inline)) inline std::shared_ptr<DaedalusInstance> const& getInstanceFast() const {
+			if (type() != DaedalusDataType::INSTANCE)
+				return const_cast<DaedalusSymbol*>(this)->get_instance();
+			return std::get<std::shared_ptr<DaedalusInstance>>(_m_value);
+			}
+		__attribute__((always_inline)) inline void setInstanceFast(std::shared_ptr<DaedalusInstance> const& v) {
+			if (type() != DaedalusDataType::INSTANCE) {
+				const_cast<DaedalusSymbol*>(this)->get_instance();
+				return;
+				}
+			std::get<std::shared_ptr<DaedalusInstance>>(_m_value) = v;
+			}
+#endif
 
 		// -=-= Value setters =-=- //
 
@@ -614,9 +738,14 @@ namespace zenkit {
 			return (flagsBits() & DaedalusSymbolFlag::FUNC_LOCALS) != 0;
 		}
 
+		static std::string const& emptyName() noexcept {
+			static const std::string empty;
+			return empty;
+		}
+
 		/// \return The name of the symbol.
 		[[nodiscard]] ZKAPI std::string const& name() const noexcept {
-			return _m_name;
+			return _m_name != nullptr ? *_m_name : emptyName();
 		}
 
 		/// \return The address of the symbol.
@@ -753,7 +882,7 @@ namespace zenkit {
 		void         setClassSize(std::uint32_t v) noexcept { _m_addr_or_offset = v; }
 		void         setAddress(std::uint32_t v) noexcept { _m_addr_or_offset = v; }
 
-		std::string _m_name;
+		std::string* _m_name = nullptr;
 		std::variant<std::unique_ptr<std::int32_t[]>,
 		             std::unique_ptr<float[]>,
 		             std::string*,
@@ -769,17 +898,20 @@ namespace zenkit {
 	/// \brief Represents a daedalus VM instruction.
 	struct DaedalusInstruction {
 		DaedalusOpcode op {DaedalusOpcode::NOP};
-		std::uint32_t address {0};
-		std::uint32_t symbol {0};
-		std::int32_t immediate {0};
 		std::uint8_t index {0};
 		std::uint8_t size {1};
+		union {
+			std::uint32_t address;
+			std::uint32_t symbol;
+			std::int32_t immediate;
+		};
 
 		/// \brief Reads an instruction from a reader.
 		/// \param[in,out] r The reader to read from
 		/// \return The instruction read.
 		ZKINT static DaedalusInstruction decode(Read* r);
 	};
+
 
 	template <typename T>
 	concept DaedalusValue = std::same_as<T, std::string> || std::same_as<T, float> || std::same_as<T, int32_t> ||
@@ -893,7 +1025,52 @@ namespace zenkit {
 		/// \brief Decodes the instruction at \p address and returns it.
 		/// \param address The address of the instruction to decode
 		/// \return The instruction.
+#ifdef __3DS__
+		__attribute__((always_inline)) inline DaedalusInstruction instruction_at(std::uint32_t address) const {
+			DaedalusInstruction ins {};
+			const std::byte* code = _m_code.data() + address;
+			ins.op   = static_cast<DaedalusOpcode>(static_cast<std::uint8_t>(code[0]));
+			ins.size = 1;
+			switch (ins.op) {
+			case DaedalusOpcode::BL:
+			case DaedalusOpcode::BZ:
+			case DaedalusOpcode::B: {
+				std::uint32_t v = 0;
+				std::memcpy(&v, code + 1, sizeof(v));
+				ins.address = v;
+				ins.size = 5;
+				break;
+			}
+			case DaedalusOpcode::PUSHI: {
+				std::int32_t v = 0;
+				std::memcpy(&v, code + 1, sizeof(v));
+				ins.immediate = v;
+				ins.size = 5;
+				break;
+			}
+			case DaedalusOpcode::BE:
+			case DaedalusOpcode::PUSHV:
+			case DaedalusOpcode::PUSHVI:
+			case DaedalusOpcode::GMOVI:
+			case DaedalusOpcode::PUSHVV: {
+				std::uint32_t v = 0;
+				std::memcpy(&v, code + 1, sizeof(v));
+				ins.symbol = v;
+				ins.size = 5;
+				if (ins.op == DaedalusOpcode::PUSHVV) {
+					ins.index = static_cast<std::uint8_t>(code[5]);
+					ins.size = 6;
+				}
+				break;
+			}
+			default:
+				break;
+			}
+			return ins;
+		}
+#else
 		[[nodiscard]] ZKAPI DaedalusInstruction instruction_at(std::uint32_t address) const;
+#endif
 
 		/// \return The total size of the script.
 		[[nodiscard]] ZKAPI std::uint32_t size() const noexcept;
@@ -1000,7 +1177,11 @@ namespace zenkit {
 
 		std::string* allocStringValues(std::uint32_t count);
 
+#ifdef __3DS__
+		std::vector<std::byte> _m_code;
+#else
 		mutable std::unique_ptr<Read> _m_text;
+#endif
 		std::uint8_t _m_version {0};
 
 		void _buildNameTable();

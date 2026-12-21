@@ -1,5 +1,8 @@
 #include "interactive.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <Tempest/Painter>
 #include <Tempest/Log>
 
@@ -11,9 +14,12 @@
 #include "world/objects/npc.h"
 #include "world/world.h"
 #include "physics/dynamicworld.h"
+#include "graphics/mesh/skeleton.h"
 #include "og_legacy.h"
+#include "og_diag.h"
 #include "utils/dbgpainter.h"
 #include "gothic.h"
+#include "og_npc_schedule.h"
 
 static Npc::Anim toNpcAnim(Interactive::Anim dir) {
   switch(dir) {
@@ -90,6 +96,25 @@ Interactive::Interactive(Vob* parent, World &world, const zenkit::VMovableObject
   setVisual(vob);
   mdlVisual = vob.visual->name;
 
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled() && vobType==zenkit::VirtualObjectType::oCMobDoor &&
+     showVisual && !mdlVisual.empty() && visual.protoMesh()!=nullptr) {
+    std::string vis = mdlVisual;
+    for(char& c:vis)
+      c = char(std::toupper(static_cast<unsigned char>(c)));
+    const bool bedLike = vis.find("BED")!=std::string::npos || vis.find("BETT")!=std::string::npos ||
+                         vis.find("HAMMOCK")!=std::string::npos;
+    if(!bedLike) {
+      legacyDoor      = true;
+      legacyDoorBase  = transform();
+      legacyDoorMatrix= legacyDoorBase;
+      legacyDoorAngle = 0.0f;
+      legacyDoorSide  = 1.0f;
+      legacyDoorUpdateXform();
+      }
+    }
+#endif
+
   if(isLadder() && !mdlVisual.empty()) {
     // NOTE: there must be else way to determinate steps count, but for now - we parse filename
     size_t at = mdlVisual.size()-1;
@@ -108,6 +133,7 @@ Interactive::Interactive(Vob* parent, World &world, const zenkit::VMovableObject
   }
 
 void Interactive::load(Serialize &fin) {
+  wakeTick();
   Vob::load(fin);
 
   fin.read(vobName,focName,mdlVisual);
@@ -144,6 +170,12 @@ void Interactive::load(Serialize &fin) {
   visual.load(fin, *this);
   visual.setObjMatrix(transform());
   visual.syncPhysics();
+#ifdef __3DS__
+  if(legacyDoor) {
+    legacyDoorAngle = (state>0 ? legacyDoorSide : 0.0f) * 1.5707963f;
+    legacyDoorUpdateXform();
+    }
+#endif
   }
 
 void Interactive::save(Serialize &fout) const {
@@ -172,6 +204,7 @@ void Interactive::save(Serialize &fout) const {
   }
 
 void Interactive::postValidate() {
+  wakeTick();
   for(auto& i:attPos)
     if(i.user!=nullptr && i.user->interactive()!=this)
       i.user = nullptr;
@@ -218,6 +251,7 @@ void Interactive::drawVobRay(DbgPainter& p, const Npc& npc) const {
   }
 
 void Interactive::resetPositionToTA(int32_t state) {
+  wakeTick();
   for(auto& i:attPos)
     if(i.user!=nullptr && i.user->isPlayer())
       return;
@@ -228,6 +262,12 @@ void Interactive::resetPositionToTA(int32_t state) {
     buf = string_frm("S_S",int(state));
   visual.startAnimAndGet(buf,world.tickCount(),true);
   setState(state);
+#ifdef __3DS__
+  if(legacyDoor) {
+    legacyDoorAngle = (state>0 ? legacyDoorSide : 0.0f) * 1.5707963f;
+    legacyDoorUpdateXform();
+    }
+#endif
   }
 
 void Interactive::setVisual(const zenkit::VirtualObject& vob) {
@@ -247,12 +287,33 @@ void Interactive::setVisual(const zenkit::VirtualObject& vob) {
   }
 
 void Interactive::updateAnimation(uint64_t dt) {
-  if(visual.updateAnimation(nullptr,this,world,dt,false))
+  if(visual.updateAnimation(nullptr,this,world,dt,false)) {
     animChanged = true;
+    wakeTick();
+    }
+  }
+
+bool Interactive::needsTick() const {
+  if(tickActive)
+    return true;
+#ifdef __3DS__
+  if(legacyDoor && legacyDoorMoving())
+    return true;
+#endif
+  return false;
   }
 
 void Interactive::tick(uint64_t dt) {
-  visual.processLayers(world);
+#ifdef __3DS__
+  legacyDoorTick(dt);
+#endif
+  tickActive = true;
+  if(!animChanged && attPos.empty() && !visual.hasPendingLayers()) {
+    tickActive = false;
+    return;
+    }
+  if(visual.hasPendingLayers())
+    visual.processLayers(world);
 
   if(animChanged) {
     visual.syncPhysics();
@@ -281,6 +342,7 @@ void Interactive::tick(uint64_t dt) {
         i.started = NotStarted;
         }
       }
+    tickActive = false;
     return;
     }
 
@@ -295,6 +357,7 @@ void Interactive::tick(uint64_t dt) {
   }
 
 void Interactive::onKeyInput(KeyCodec::Action act) {
+  wakeTick();
   if(world.tickCount()<waitAnim)
     return;
 
@@ -482,6 +545,7 @@ const Tempest::Vec3* Interactive::bBox() const {
   }
 
 bool Interactive::setMobState(std::string_view scheme, int32_t st) {
+  wakeTick();
   const bool ret = Vob::setMobState(scheme,st);
   if(state==st)
     return true;
@@ -774,6 +838,13 @@ bool Interactive::canQuitAtState(const Npc& npc, int32_t state) const {
 
 bool Interactive::attach(Npc& npc, Interactive::Pos& to) {
   assert(to.user==nullptr);
+  wakeTick();
+#ifdef __3DS__
+  if(legacyDoor) {
+    legacyDoorOpener   = npc.position();
+    legacyDoorHasOpener= true;
+    }
+#endif
 
   auto mat = nodeTranform(&npc,to);
 
@@ -843,6 +914,7 @@ bool Interactive::attach(Npc &npc) {
   }
 
 bool Interactive::detach(Npc &npc, bool quick) {
+  wakeTick();
   for(auto& i:attPos) {
     if(i.user==&npc && i.attachMode) {
       if(quick || canQuitAtState(*i.user,state)) {
@@ -970,6 +1042,7 @@ Tempest::Matrix4x4 Interactive::mapBone(std::string_view nodeName) const {
   }
 
 const Animation::Sequence* Interactive::setAnim(Interactive::Anim t) {
+  wakeTick();
   int  dir       = (t==Anim::Out || t==Anim::ToStand) ? -1 : 1;
   int  st[]      = {state,state+dir};
   char ss[2][12] = {};
@@ -1022,14 +1095,133 @@ bool Interactive::setAnim(Npc* npc, Anim dir) {
   }
 
 void Interactive::setState(int st) {
-  state = st;
+  wakeTick();
+  const int prev = state;
+  if(state != st) {
+    state = st;
+#ifdef __3DS__
+    PortEngine::NpcSchedule::Ticket::changed(this);
+#endif
+    }
 #ifdef __3DS__
   if(PortEngine::legacyWorldEnabled() && vobType==zenkit::VirtualObjectType::oCMobDoor &&
-     vobObjectID!=uint32_t(-1) && world.physic()!=nullptr)
-    world.physic()->setDynamicVobActive(vobObjectID, st<0);
+     vobObjectID!=uint32_t(-1) && world.physic()!=nullptr) {
+    if(legacyDoor) {
+      if(st>0 && prev<=0)
+        legacyDoorChooseSide();
+      if(prev!=st)
+        PortEngine::ogDiag("runtime.door state name=%s vis=%s state=%d prev=%d side=%.0f",
+                           vobName.c_str(), mdlVisual.c_str(), st, prev, double(legacyDoorSide));
+      } else
+      world.physic()->setDynamicVobActive(vobObjectID, st<0);
+    }
 #endif
   onStateChanged();
   }
+
+#ifdef __3DS__
+void Interactive::legacyDoorInit() {
+  if(!legacyDoor || legacyDoorPivotSet)
+    return;
+  legacyDoorPivotSet = true;
+  legacyDoorHinge[0] = legacyDoorHinge[1] = legacyDoorHinge[2] = 0.0f;
+  if(auto mesh = visual.protoMesh()) {
+    if(const Skeleton* sk = mesh->skeleton.get()) {
+      const size_t id = sk->findNode("BIP01 DOORANGLE");
+      if(id!=size_t(-1) && id<sk->tr.size()) {
+        const Tempest::Matrix4x4& m = sk->tr[id];
+        legacyDoorHinge[0] = m.at(3,0);
+        legacyDoorHinge[1] = m.at(3,1);
+        legacyDoorHinge[2] = m.at(3,2);
+        return;
+        }
+      }
+    if(const Tempest::Vec3* bb = mesh->bbox()) {
+      float lo[3] = {bb[0].x,bb[0].y,bb[0].z};
+      float hi[3] = {bb[1].x,bb[1].y,bb[1].z};
+      for(int a=0;a<3;++a)
+        if(lo[a]>hi[a])
+          std::swap(lo[a],hi[a]);
+      const int axis = (hi[0]-lo[0])>=(hi[2]-lo[2]) ? 0 : 2;
+      legacyDoorHinge[1] = lo[1];
+      if(axis==0) {
+        legacyDoorHinge[0] = std::fabs(lo[0])<std::fabs(hi[0]) ? lo[0] : hi[0];
+        legacyDoorHinge[2] = 0.5f*(lo[2]+hi[2]);
+        } else {
+        legacyDoorHinge[2] = std::fabs(lo[2])<std::fabs(hi[2]) ? lo[2] : hi[2];
+        legacyDoorHinge[0] = 0.5f*(lo[0]+hi[0]);
+        }
+      }
+    }
+  }
+
+float Interactive::legacyDoorWant() const {
+  return state>0 ? legacyDoorSide*1.5707963f : 0.0f;
+  }
+
+bool Interactive::legacyDoorMoving() const {
+  return legacyDoor && legacyDoorAngle!=legacyDoorWant();
+  }
+
+void Interactive::legacyDoorChooseSide() {
+  legacyDoorInit();
+  legacyDoorSide = 1.0f;
+  if(!legacyDoorHasOpener)
+    return;
+  Tempest::Matrix4x4 inv = legacyDoorBase;
+  inv.inverse();
+  Tempest::Vec3 local = legacyDoorOpener;
+  inv.project(local);
+  const bool alongX = std::fabs(legacyDoorHinge[0])>=std::fabs(legacyDoorHinge[2]);
+  if(alongX) {
+    const float leaf = legacyDoorHinge[0]<=0.0f ? 1.0f : -1.0f;
+    legacyDoorSide = (local.z>=0.0f ? 1.0f : -1.0f)*leaf;
+    } else {
+    const float leaf = legacyDoorHinge[2]<=0.0f ? 1.0f : -1.0f;
+    legacyDoorSide = (local.x>=0.0f ? -1.0f : 1.0f)*leaf;
+    }
+  }
+
+void Interactive::legacyDoorUpdateXform() {
+  if(!legacyDoor)
+    return;
+  legacyDoorInit();
+  Tempest::Matrix4x4 rot;
+  rot.identity();
+  rot.rotateOY(legacyDoorAngle*57.2957795f);
+  const Tempest::Vec3 h {legacyDoorHinge[0],legacyDoorHinge[1],legacyDoorHinge[2]};
+  Tempest::Vec3 rh = h;
+  rot.project(rh);
+  rot.set(3,0, h.x - rh.x);
+  rot.set(3,1, h.y - rh.y);
+  rot.set(3,2, h.z - rh.z);
+  legacyDoorMatrix = legacyDoorBase;
+  legacyDoorMatrix.mul(rot);
+  if(world.physic()!=nullptr && vobObjectID!=uint32_t(-1)) {
+    world.physic()->setDynamicVobTransform(vobObjectID,legacyDoorMatrix);
+    world.physic()->setDynamicVobActive(vobObjectID, legacyDoorAngle==0.0f);
+    }
+  }
+
+void Interactive::legacyDoorTick(uint64_t dt) {
+  if(!legacyDoor)
+    return;
+  const float want = legacyDoorWant();
+  if(legacyDoorAngle==want)
+    return;
+  const float step = float(dt)*(1.5707963f/800.0f);
+  if(step<=0.0f)
+    return;
+  const float diff = want-legacyDoorAngle;
+  if(std::fabs(diff)<=step)
+    legacyDoorAngle = want; else
+    legacyDoorAngle += diff>0.0f ? step : -step;
+  legacyDoorUpdateXform();
+  if(!legacyDoorMoving())
+    PortEngine::ogDiag("runtime.door done name=%s vis=%s state=%d angle=%.2f",
+                       vobName.c_str(), mdlVisual.c_str(), int(state), double(legacyDoorAngle));
+  }
+#endif
 
 const Animation::Sequence* Interactive::animNpc(const AnimationSolver &solver, Anim t) const {
   std::string_view tag      = schemeName();

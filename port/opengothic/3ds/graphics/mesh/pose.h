@@ -69,6 +69,7 @@ class Pose final {
     void               releaseSamples();
 
     void               processLayers(AnimationSolver &solver, uint64_t tickCount);
+    bool               transitionDue(uint64_t tickCount) const;
     bool               processEvents(uint64_t& barrier, uint64_t now, Animation::EvCount &ev) const;
 
     Tempest::Vec3      animMoveSpeed(uint64_t tickCount, uint64_t dt) const {
@@ -77,7 +78,7 @@ class Pose final {
         for(auto& lx:lay) {
           auto& d = *lx.seq->data;
           d.ensureMotion();
-          if(d.hasMoveTr) { st = 2; break; }
+          if(d.hasMoveTr && !(d.alwaysStill && lx.seq->animCls==Animation::Loop)) { st = 2; break; }
           }
         moveMotionState = st;
         }
@@ -88,7 +89,7 @@ class Pose final {
         auto& lx = lay[i];
         auto& d  = *lx.seq->data;
         d.ensureMotion();
-        if(!d.hasMoveTr)
+        if(!d.hasMoveTr || (d.alwaysStill && lx.seq->animCls==Animation::Loop))
           continue;
         return lx.seq->speed(tickCount-lx.sAnim,dt);
         }
@@ -119,13 +120,26 @@ class Pose final {
     bool               hasAnyAnim() const { return !lay.empty(); }
     bool               hasMoveEvents() const { return hasEvents>0; }
     bool               hasMoveTransitions() const { return hasTransitions>0; }
+    bool               knownStationary() const { return moveMotionState==1; }
+    bool               motionKnown() const {
+      if(moveMotionState!=2)
+        return moveMotionState==1;
+      for(auto i=lay.rbegin(); i!=lay.rend(); ++i) {
+        const auto& d = *i->seq->data;
+        if(!d.motionLoaded)
+          return false;
+        if(d.hasMoveTr)
+          return true;
+        }
+      return false;
+      }
     bool               hasMoveMotionNow() const {
       if(moveMotionState==0) {
         uint8_t st = 1;
         for(auto& lx:lay) {
           auto& d = *lx.seq->data;
           d.ensureMotion();
-          if(d.hasMoveTr) { st = 2; break; }
+          if(d.hasMoveTr && !(d.alwaysStill && lx.seq->animCls==Animation::Loop)) { st = 2; break; }
           }
         moveMotionState = st;
         }

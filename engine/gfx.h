@@ -97,6 +97,12 @@ void textureUpdateMask(Texture* t, const u8* texels);
 void textureUpdateEtc1(Texture* t, const u8* data);
 
 Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indices, u32 indexCount);
+// Simplified index-only mesh sharing `src`'s vertex buffer: each part's
+// vertices are clustered by position (and first bone slot) in cells of
+// `cellCm` cm, and degenerate triangles are dropped. outFirst/outCount get
+// the simplified part ranges. Null if nothing useful could be built.
+Mesh* meshCreateLod(const Mesh* src, const ModelPart* parts, u32 partCount, float posScale, float cellCm,
+                    u32* outFirst, u32* outCount);
 void meshDestroy(Mesh* m);
 // Overwrites the first `vertexCount` vertices of a mesh (at most as many as it
 // was made with); the indices stay. For geometry that changes every frame
@@ -105,6 +111,10 @@ void meshDestroy(Mesh* m);
 void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount);
 
 void frameBegin(const FrameDesc& f);
+// Hold the GPU API lock across a whole recorded frame (render thread) so UI
+// texture create/destroy on the game thread cannot touch gfx globals mid-frame.
+void apiLock();
+void apiUnlock();
 // Stereo 3D, two renders: with stereoActive() the frame is drawn twice. frameBegin starts the left eye; when its
 // draw calls (the scene and the overlay) are done, eyeBegin starts the right one, which is drawn in the same way and
 // ended by the one frameEnd. Where a backend has no second eye, stereoAvailable() is false and the rest does nothing.

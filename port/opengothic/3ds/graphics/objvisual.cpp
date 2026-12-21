@@ -284,6 +284,10 @@ bool ObjVisual::updateAnimation(Npc* npc, Interactive* mobsi, World& world, uint
   return false;
   }
 
+bool ObjVisual::hasPendingLayers() const {
+  return type==M_Mdl && mdl().view.hasPendingLayers();
+  }
+
 void ObjVisual::processLayers(World& world) {
   if(type==M_Mdl) {
     mdl().view.processLayers(world);

@@ -176,6 +176,7 @@ public:
 	const ModelNode& node(u32 i) const { return _nodes[i]; }
 	u32 partCount() const { return _h.partCount; }
 	const ModelPart& part(u32 i) const { return _parts[i]; }
+	bool partTextured(u32 i) const { return _textures && _textures[i]; }
 	// Node with this name hash, or -1.
 	int findNode(u32 nameHash) const;
 	// The clip with this name hash (hashName("S_RUNL")), or null.
@@ -229,7 +230,11 @@ public:
 	// and its head): the bone matrices are worked out once - `skin` gets
 	// nodeCount of them - and each model is drawn with them.
 	void skinMatrices(const Pose& pose, float yaw, float lean, const float* scale, Mat34* skin) const;
-	void drawSkinned(const Mat34* skin, Vec3 origin, const float light[3]) const;
+	void drawSkinned(const Mat34* skin, Vec3 origin, const float light[3], bool skipUntextured = false,
+	                 u32 minPartTris = 0, bool useLod = false) const;
+	// Builds (once) the simplified character mesh for distance LOD: vertices
+	// clustered in cells of `cellCm`; part ranges are kept per texture.
+	bool prepareLod(float cellCm);
 	// The body flattened onto a plane (a cast shadow), in PASS_BLEND: every bone matrix is followed by the affine map
 	// q -> k q + c (k: 9 floats, rows; c: 3), q being the place relative to `origin`. Drawn black with `tex` (its alpha is
 	// the shadow) at `opacity`; the parts' own textures are not used.
@@ -250,6 +255,10 @@ private:
 	u8* _clipTried = nullptr; // per clip: reading it has been tried
 	u32* _clipUsed = nullptr; // per clip: fetch()'s stamp when it was last asked for
 	gfx::Mesh* _mesh = nullptr;
+	gfx::Mesh* _lodMesh = nullptr;
+	u32* _lodFirst = nullptr;
+	u32* _lodCount = nullptr;
+	u8 _lodState = 0;
 	gfx::Texture** _textures = nullptr; // per part; shared pointers are freed once
 	TexturePool* _pool = nullptr;       // where the textures come from, if not our own
 	MeshPool* _meshPool = nullptr;      // ... and the mesh

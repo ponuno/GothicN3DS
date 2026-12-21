@@ -142,6 +142,15 @@ void usage() {
 	          "  --ao-extra N       the most triangles that may add (default 0: no cutting)\n"
 	          "  --ao-radius CM     how far a ray looks instead of the level's\n"
 	          "  --wind             Graphics+: trees, bushes and grass sway (marked by their names; see the report)\n"
+	          "  --impostor         bake 2D billboards for large static objects (trees, bushes, houses, ships): two crossed\n"
+	          "                     cut-out quads with a texture baked from the object, drawn as the far LOD (WORLDF_LOD;\n"
+	          "                     combine with --wind for sway; needs the game's 'Far geometry' setting on)\n"
+	          "  --impostor-tile N  edge of each view in the impostor texture, pixels (default 64; power of two)\n"
+	          "  --impostor-world   experimental: 2D far LOD for building-like cells of the world mesh (cities, houses, walls, roofs)\n"
+	          "  --impostor-world-cell M   cell edge, metres (default 16); --impostor-world-min N: min triangles (default 300)\n"
+	          "  --impostor-world-height CM  min height of a cell (default 400); --impostor-world-max N: at most N cells (0 all)\n"
+	          "  --npc-impostor     bake 2D billboards for characters seen from afar (one per look; needs characters baked)\n"
+	          "  --npc-impostor-tile N  edge of each view of a character impostor, pixels (default 32; power of two)\n"
 	          "  --simplify         fewer triangles in everything that is drawn: the world's objects and the level (edge\n"
 	          "                     collapse, a few cm of error; trees' leaves, water and glass stay) and the characters (the\n"
 	          "                     bones and the texture mapping are kept). Smaller archive, faster drawing; the look changes a little\n"
@@ -351,6 +360,16 @@ int main(int argc, char** argv) {
 			else if (a == "--ao-extra") opt.ao.maxExtra = u32(std::clamp(std::stoi(value()), 0, 5000000));
 			else if (a == "--ao-radius") opt.ao.radius = std::clamp(std::stof(value()), 10.0f, 5000.0f);
 			else if (a == "--wind") opt.wind = true;
+			else if (a == "--impostor") zen.impostor = true;
+			else if (a == "--impostor-tile") {
+				zen.impostorTile = std::clamp(std::stoi(value()), 16, 128);
+				opt.impostorWorld.tile = zen.impostorTile;
+			}
+			else if (a == "--impostor-world") opt.impostorWorld.enabled = true;
+			else if (a == "--impostor-world-cell") opt.impostorWorld.cellCm = std::clamp(std::stof(value()), 4.0f, 64.0f) * 100.0f;
+			else if (a == "--impostor-world-min") opt.impostorWorld.minTriangles = u32(std::clamp(std::stoi(value()), 20, 100000));
+			else if (a == "--impostor-world-height") opt.impostorWorld.minHeight = std::clamp(std::stof(value()), 50.0f, 5000.0f);
+			else if (a == "--impostor-world-max") opt.impostorWorld.maxCells = u32(std::clamp(std::stoi(value()), 0, 100000));
 			else if (a == "--simplify") opt.simplify.enabled = opt.simplifyModels.enabled = true;
 			else if (a == "--simplify-ratio") {
 				opt.simplify.ratio = std::clamp(std::stof(value()), 0.2f, 0.95f);
@@ -361,6 +380,8 @@ int main(int argc, char** argv) {
 			else if (a == "--simplify-error") opt.simplify.maxError = std::clamp(std::stof(value()), 0.5f, 50.0f);
 			else if (a == "--no-vcache") opt.vertexCache = false;
 			else if (a == "--npc-lod") opt.npcLod = true;
+			else if (a == "--npc-impostor") opt.npcImpostor = true;
+			else if (a == "--npc-impostor-tile") opt.npcImpostorTile = std::clamp(std::stoi(value()), 16, 128);
 			else if (a == "--npc-lod-ratio") opt.npcLodSimplify.ratio = std::clamp(std::stof(value()), 0.05f, 0.8f);
 			else if (a == "--npc-lod-error") opt.npcLodSimplify.maxError = std::clamp(std::stof(value()), 0.5f, 30.0f);
 			else if (a == "--simplify-no-characters") opt.simplifyModels.enabled = false;

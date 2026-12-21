@@ -1,5 +1,8 @@
 #include "og_vob_collision.h"
 #include "og_collision.h"
+#ifdef __3DS__
+#include "sys.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -10,6 +13,21 @@
 #include <memory>
 #include <new>
 #include <unordered_map>
+
+#ifdef __3DS__
+// ARMv6 VFP has no round-to-integral instruction; libm floorf/ceilf calls
+// are expensive in the collision inner loops. Coordinates are well inside
+// the int32 range here.
+static inline int g3dsFloorI(float x) {
+	int i = int(x);
+	return i - (x < float(i) ? 1 : 0);
+	}
+static inline int g3dsCeilI(float x) {
+	int i = int(x);
+	return i + (x > float(i) ? 1 : 0);
+	}
+#define G3DS_FLOOR_CEIL_HELPERS 1
+#endif
 
 #ifndef __3DS__
 #include "resources.h"
@@ -22,6 +40,7 @@
 #include <zenkit/MultiResolutionMesh.hh>
 #include <zenkit/Vfs.hh>
 #include <zenkit/vobs/VirtualObject.hh>
+
 #endif
 
 namespace PortEngine {
@@ -140,11 +159,16 @@ bool capsuleSegTri(const float A[3], const float B[3], float R, const float a[3]
 	vcross3(ab, ac, n);
 	const float nl2 = vdot3(n, n);
 	if (nl2 < 1e-12f) return false;
+	const float dAu = n[0] * (A[0] - a[0]) + n[1] * (A[1] - a[1]) + n[2] * (A[2] - a[2]);
+	const float dBu = n[0] * (B[0] - a[0]) + n[1] * (B[1] - a[1]) + n[2] * (B[2] - a[2]);
+	const float r2n = R * R * nl2;
+	if ((dAu > 0.f && dBu > 0.f && dAu * dAu > r2n && dBu * dBu > r2n) ||
+	    (dAu < 0.f && dBu < 0.f && dAu * dAu > r2n && dBu * dBu > r2n))
+		return false;
 	const float invn = 1.f / std::sqrt(nl2);
 	n[0] *= invn; n[1] *= invn; n[2] *= invn;
-	const float dA = n[0] * (A[0] - a[0]) + n[1] * (A[1] - a[1]) + n[2] * (A[2] - a[2]);
-	const float dB = n[0] * (B[0] - a[0]) + n[1] * (B[1] - a[1]) + n[2] * (B[2] - a[2]);
-	if ((dA > R && dB > R) || (dA < -R && dB < -R)) return false;
+	const float dA = dAu * invn;
+	const float dB = dBu * invn;
 	// Segment crossing the interior of the triangle.
 	const float sd[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]};
 	const float dn = vdot3(n, sd);
@@ -720,18 +744,18 @@ bool bakeStaticVobCollision(const std::vector<std::shared_ptr<zenkit::VirtualObj
 	float gridCell = 2000.0f;
 	int gw = 1, gh = 1;
 	for (;;) {
-		gw = std::max(1, int(std::floor((bbMax[0] - bbMin[0]) / gridCell)) + 1);
-		gh = std::max(1, int(std::floor((bbMax[2] - bbMin[2]) / gridCell)) + 1);
+		gw = std::max(1, g3dsFloorI((bbMax[0] - bbMin[0]) / gridCell) + 1);
+		gh = std::max(1, g3dsFloorI((bbMax[2] - bbMin[2]) / gridCell) + 1);
 		if (int64_t(gw) * int64_t(gh) <= 120000 || gridCell >= 32000.f) break;
 		gridCell *= 2.f;
 	}
 	if (gw > 1024 || gh > 1024) return fail("VOB spatial grid too large");
 	std::vector<uint32_t> counts(size_t(gw) * size_t(gh), 0);
 	auto cellRange = [&](const VobInstance& inst, int& x0, int& x1, int& z0, int& z1) {
-		x0 = std::clamp(int(std::floor((inst.bbMin[0] - bbMin[0]) / gridCell)), 0, gw - 1);
-		x1 = std::clamp(int(std::floor((inst.bbMax[0] - bbMin[0]) / gridCell)), 0, gw - 1);
-		z0 = std::clamp(int(std::floor((inst.bbMin[2] - bbMin[2]) / gridCell)), 0, gh - 1);
-		z1 = std::clamp(int(std::floor((inst.bbMax[2] - bbMin[2]) / gridCell)), 0, gh - 1);
+		x0 = std::clamp(g3dsFloorI((inst.bbMin[0] - bbMin[0]) / gridCell), 0, gw - 1);
+		x1 = std::clamp(g3dsFloorI((inst.bbMax[0] - bbMin[0]) / gridCell), 0, gw - 1);
+		z0 = std::clamp(g3dsFloorI((inst.bbMin[2] - bbMin[2]) / gridCell), 0, gh - 1);
+		z1 = std::clamp(g3dsFloorI((inst.bbMax[2] - bbMin[2]) / gridCell), 0, gh - 1);
 	};
 	for (const VobInstance& inst : instances) {
 		int x0, x1, z0, z1;
@@ -857,8 +881,177 @@ bool StaticVobCollision::readAt(uint32_t offset, void* dst, std::size_t size) co
 	return size == 0 || std::fread(dst, 1, size, file) == size;
 }
 
+#ifdef __3DS__
+extern "C" uint64_t gOgVobSubBuilt = 0;
+extern "C" uint64_t gOgVobSubUsed = 0;
+extern "C" uint64_t gOgVobSubBytes = 0;
+extern "C" uint64_t gOgKindTriTests = 0;
+extern "C" uint64_t gOgVobCand = 0;
+extern "C" uint64_t gOgVobInst = 0;
+extern "C" double gOgVobQGatherMs = 0;
+extern "C" double gOgVobQStaticMs = 0;
+extern "C" double gOgVobQDynMs = 0;
+extern "C" double gOgVobQRebuildMs = 0;
+extern "C" double gOgVobQLoopMs = 0;
+extern "C" double gOgVobQKindMs = 0;
+extern "C" uint64_t gOgVobQCalls = 0;
+extern "C" uint64_t gOgVobQRebuilds = 0;
+extern "C" uint64_t gOgVobQCells = 0;
+#endif
+namespace {
+size_t gKindSubGridBytes = 0;
+uint32_t gKindSubClock = 0;
+constexpr size_t kKindSubGridCap = 4u << 20;
+}
+
+void StaticVobCollision::freeKindSubGrid(const LoadedKind& kind) const {
+	if (kind.sub == nullptr) return;
+	gKindSubGridBytes = gKindSubGridBytes >= kind.sub->bytes ? gKindSubGridBytes - kind.sub->bytes : 0;
+#ifdef __3DS__
+	gOgVobSubBytes = gKindSubGridBytes;
+#endif
+	std::free(kind.sub->start);
+	std::free(kind.sub->items);
+	delete kind.sub;
+	kind.sub = nullptr;
+}
+
+StaticVobCollision::KindSubGrid* StaticVobCollision::ensureKindSubGrid(const LoadedKind& kind) const {
+	if (kind.sub != nullptr) {
+		kind.subLastUse = ++gKindSubClock;
+		return kind.sub;
+		}
+	if (kind.subQueries & 0x80000000u) return nullptr;
+	if (++kind.subQueries < 3) return nullptr;
+	const KindBlobHeader& h = kind.hdr;
+	if (h.triangleCount < 48 || h.gridW == 0 || h.gridH == 0) return nullptr;
+	const uint64_t baseCells = uint64_t(h.gridW) * uint64_t(h.gridH);
+	if (uint64_t(h.triangleCount) <= 4ull * baseCells) return nullptr;
+	int f = 1;
+	for (int cand = 2; cand <= 32; cand *= 2) {
+		const uint64_t sw = uint64_t(h.gridW) * uint64_t(cand);
+		const uint64_t sh = uint64_t(h.gridH) * uint64_t(cand);
+		if (sw * sh > 16384ull) break;
+		f = cand;
+		if (uint64_t(h.triangleCount) <= 4ull * sw * sh) break;
+		}
+	if (f <= 1) return nullptr;
+	const int sw = int(h.gridW) * f;
+	const int sh = int(h.gridH) * f;
+	const float scell = h.gridCell / float(f);
+	if (!(scell > 0.f)) return nullptr;
+	const uint32_t cells = uint32_t(sw) * uint32_t(sh);
+	uint32_t* start = static_cast<uint32_t*>(std::calloc(cells + 1, sizeof(uint32_t)));
+	if (start == nullptr) return nullptr;
+	const int32_t minX = h.gridX0, minZ = h.gridZ0;
+	const uint16_t* idx = kind.indices;
+	const int16_t* pos = kind.positions;
+	const uint32_t tc = h.triangleCount;
+	const uint32_t vc = h.vertexCount;
+	auto triRange = [&](uint32_t t, int& x0, int& x1, int& z0, int& z1) -> bool {
+		const uint16_t i0 = idx[size_t(t) * 3 + 0], i1 = idx[size_t(t) * 3 + 1], i2 = idx[size_t(t) * 3 + 2];
+		if (i0 >= vc || i1 >= vc || i2 >= vc) return false;
+		const int16_t* p0 = &pos[size_t(i0) * 3];
+		const int16_t* p1 = &pos[size_t(i1) * 3];
+		const int16_t* p2 = &pos[size_t(i2) * 3];
+		const int mnx = std::min(int(p0[0]), std::min(int(p1[0]), int(p2[0])));
+		const int mxx = std::max(int(p0[0]), std::max(int(p1[0]), int(p2[0])));
+		const int mnz = std::min(int(p0[2]), std::min(int(p1[2]), int(p2[2])));
+		const int mxz = std::max(int(p0[2]), std::max(int(p1[2]), int(p2[2])));
+		x0 = std::clamp(int(float(mnx - minX) / scell), 0, sw - 1);
+		x1 = std::clamp(int(float(mxx - minX) / scell), 0, sw - 1);
+		z0 = std::clamp(int(float(mnz - minZ) / scell), 0, sh - 1);
+		z1 = std::clamp(int(float(mxz - minZ) / scell), 0, sh - 1);
+		return true;
+	};
+	for (uint32_t t = 0; t < tc; ++t) {
+		int x0, x1, z0, z1;
+		if (!triRange(t, x0, x1, z0, z1)) continue;
+		for (int z = z0; z <= z1; ++z)
+			for (int x = x0; x <= x1; ++x) ++start[size_t(x) * size_t(sh) + size_t(z) + 1];
+	}
+	for (uint32_t i = 1; i <= cells; ++i) start[i] += start[i - 1];
+	const uint32_t total = start[cells];
+	const size_t bytes = size_t(cells + 1) * sizeof(uint32_t) + size_t(total) * sizeof(uint16_t);
+	if (gKindSubGridBytes + bytes > kKindSubGridCap) {
+		kind.subQueries = 0x80000000u;
+		std::free(start);
+		return nullptr;
+		}
+	uint16_t* items = static_cast<uint16_t*>(std::malloc(size_t(total) * sizeof(uint16_t)));
+	if (items == nullptr) { kind.subQueries = 0x80000000u; std::free(start); return nullptr; }
+	std::vector<uint32_t> fill(start, start + cells);
+	for (uint32_t t = 0; t < tc; ++t) {
+		int x0, x1, z0, z1;
+		if (!triRange(t, x0, x1, z0, z1)) continue;
+		for (int z = z0; z <= z1; ++z)
+			for (int x = x0; x <= x1; ++x) {
+				const size_t ci = size_t(x) * size_t(sh) + size_t(z);
+				items[fill[ci]++] = uint16_t(t);
+			}
+	}
+	KindSubGrid* sg = new (std::nothrow) KindSubGrid();
+	if (sg == nullptr) { kind.subQueries = 0x80000000u; std::free(start); std::free(items); return nullptr; }
+	sg->minX = float(minX);
+	sg->minZ = float(minZ);
+	sg->cell = scell;
+	sg->w = sw;
+	sg->h = sh;
+	sg->start = start;
+	sg->items = items;
+	sg->bytes = bytes;
+	kind.sub = sg;
+	kind.subLastUse = ++gKindSubClock;
+	gKindSubGridBytes += bytes;
+#ifdef __3DS__
+	gOgVobSubBytes = gKindSubGridBytes;
+	++gOgVobSubBuilt;
+#endif
+	return sg;
+}
+
+bool StaticVobCollision::instanceInverse(uint32_t ii, const Instance& inst, bool isDyn,
+                                         float inv[3][3], float invT[3], float* invScale) const {
+	auto calcScale = [&]() -> float {
+		const float c0 = inst.m[0][0] * inst.m[0][0] + inst.m[1][0] * inst.m[1][0] + inst.m[2][0] * inst.m[2][0];
+		const float c1 = inst.m[0][1] * inst.m[0][1] + inst.m[1][1] * inst.m[1][1] + inst.m[2][1] * inst.m[2][1];
+		const float c2 = inst.m[0][2] * inst.m[0][2] + inst.m[1][2] * inst.m[1][2] + inst.m[2][2] * inst.m[2][2];
+		const float maxC = std::max(c0, std::max(c1, c2));
+		return maxC > 1e-12f ? 1.f / std::sqrt(maxC) : 0.f;
+		};
+	if(isDyn) {
+		if(!transformInverse(inst, inv, invT))
+			return false;
+		if(invScale != nullptr)
+			*invScale = calcScale();
+		return true;
+		}
+	auto& ce = invCache[(ii * 2654435761u) >> 22];
+	if(ce.idx == ii) {
+		std::memcpy(inv, ce.inv, sizeof(ce.inv));
+		std::memcpy(invT, ce.invT, sizeof(ce.invT));
+		if(invScale != nullptr) {
+			if(!(ce.invScale > 0.f))
+				ce.invScale = calcScale();
+			*invScale = ce.invScale;
+			}
+		return true;
+		}
+	if(!transformInverse(inst, inv, invT))
+		return false;
+	ce.idx = ii;
+	std::memcpy(ce.inv, inv, sizeof(ce.inv));
+	std::memcpy(ce.invT, invT, sizeof(ce.invT));
+	ce.invScale = invScale != nullptr ? calcScale() : 0.f;
+	if(invScale != nullptr)
+		*invScale = ce.invScale;
+	return true;
+}
+
 void StaticVobCollision::close() {
+	for(auto& ce : invCache) ce.idx = 0xFFFFFFFFu;
 	for (auto& k : loaded) {
+		freeKindSubGrid(k);
 		std::free(k.data);
 		k.data = nullptr;
 	}
@@ -869,6 +1062,11 @@ void StaticVobCollision::close() {
 	instances.clear();
 	dynRecords.clear();
 	dynLookup.clear();
+	dynRanges.clear();
+	dynMoved.clear();
+	dynMovedFlag.clear();
+	dynCounts.clear();
+	dynFill.clear();
 	dynGridStart.clear();
 	dynGridItems.clear();
 	dynVisitStamp.clear();
@@ -948,6 +1146,49 @@ bool StaticVobCollision::open(const char* path, std::string* error) {
 			return fail("invalid VOB collision grid offsets");
 	for (uint32_t v : gridItems)
 		if (v >= instances.size()) return fail("invalid VOB collision grid item");
+	// Runtime broadphase: 10 m cells instead of the file's 20 m.  The file
+	// grid remains compact on disk, while queries touch far fewer instances
+	// around the ship and in dense towns.
+	{
+		const float runtimeCell = 1000.f;
+		const int rgw = std::max(1, g3dsFloorI((header.bbMax[0] - header.gridMinX) / runtimeCell) + 1);
+		const int rgh = std::max(1, g3dsFloorI((header.bbMax[2] - header.gridMinZ) / runtimeCell) + 1);
+		if (rgw > 0 && rgh > 0 && rgw <= 2048 && rgh <= 2048) {
+			const size_t rcells = size_t(rgw) * size_t(rgh);
+			std::vector<uint32_t> rcount(rcells, 0);
+			auto cellRange = [&](const Instance& inst, int& x0, int& x1, int& z0, int& z1) {
+				x0 = std::clamp(g3dsFloorI((inst.bbMin[0] - header.gridMinX) / runtimeCell), 0, rgw - 1);
+				x1 = std::clamp(g3dsFloorI((inst.bbMax[0] - header.gridMinX) / runtimeCell), 0, rgw - 1);
+				z0 = std::clamp(g3dsFloorI((inst.bbMin[2] - header.gridMinZ) / runtimeCell), 0, rgh - 1);
+				z1 = std::clamp(g3dsFloorI((inst.bbMax[2] - header.gridMinZ) / runtimeCell), 0, rgh - 1);
+			};
+			for (const auto& inst : instances) {
+				int x0, x1, z0, z1;
+				cellRange(inst, x0, x1, z0, z1);
+				for (int z = z0; z <= z1; ++z)
+					for (int x = x0; x <= x1; ++x) ++rcount[size_t(x) * size_t(rgh) + size_t(z)];
+			}
+			std::vector<uint32_t> rstart(rcells + 1, 0);
+			for (size_t i = 0; i < rcells; ++i) rstart[i + 1] = rstart[i] + rcount[i];
+			std::vector<uint32_t> ritems(rstart[rcells]);
+			std::vector<uint32_t> rfill(rstart.begin(), rstart.end() - 1);
+			for (uint32_t i = 0; i < uint32_t(instances.size()); ++i) {
+				int x0, x1, z0, z1;
+				cellRange(instances[i], x0, x1, z0, z1);
+				for (int z = z0; z <= z1; ++z)
+					for (int x = x0; x <= x1; ++x) {
+						const size_t ci = size_t(x) * size_t(rgh) + size_t(z);
+						ritems[rfill[ci]++] = i;
+					}
+			}
+			gridStart = std::move(rstart);
+			gridItems = std::move(ritems);
+			header.gridW = rgw;
+			header.gridH = rgh;
+			header.gridCell = runtimeCell;
+			header.gridItemCount = uint32_t(gridItems.size());
+		}
+	}
 	loaded.resize(kinds.size());
 	visitStamp.assign(instances.size(), 0);
 	if (header.reserved[0] != 0 || header.reserved[1] != 0) {
@@ -967,49 +1208,67 @@ bool StaticVobCollision::open(const char* path, std::string* error) {
 				    !std::isfinite(rec.inst.bbMin[q]) || !std::isfinite(rec.inst.bbMax[q]))
 					return fail("non-finite dynamic VOB collision instance");
 		}
+		dynRanges.resize(dynRecords.size());
+		for (uint32_t i = 0; i < uint32_t(dynRecords.size()); ++i) calcDynRange(i);
 		dynLookup.reserve(dynRecords.size());
 		for (uint32_t i = 0; i < uint32_t(dynRecords.size()); ++i)
 			dynLookup.push_back((uint64_t(dynRecords[i].vobId) << 32) | i);
 		std::sort(dynLookup.begin(), dynLookup.end());
 	}
 	dynVisitStamp.assign(dynRecords.size(), 0);
+	dynMovedFlag.assign(dynRecords.size(), 0);
+	dynMoved.clear();
 	dynDirty = true;
 	instancesCount = instances.size();
 	kindsCount = kinds.size();
 	return true;
 }
 
+void StaticVobCollision::calcDynRange(uint32_t index) const {
+	if (index >= dynRecords.size()) return;
+	const int gw = header.gridW, gh = header.gridH;
+	if (gw <= 0 || gh <= 0 || !(header.gridCell > 0.f)) {
+		dynRanges[index] = DynRange {};
+		return;
+	}
+	const Instance& inst = dynRecords[index].inst;
+	DynRange& r = dynRanges[index];
+	r.x0 = uint16_t(std::clamp(g3dsFloorI((inst.bbMin[0] - header.gridMinX) / header.gridCell), 0, gw - 1));
+	r.x1 = uint16_t(std::clamp(g3dsFloorI((inst.bbMax[0] - header.gridMinX) / header.gridCell), 0, gw - 1));
+	r.z0 = uint16_t(std::clamp(g3dsFloorI((inst.bbMin[2] - header.gridMinZ) / header.gridCell), 0, gh - 1));
+	r.z1 = uint16_t(std::clamp(g3dsFloorI((inst.bbMax[2] - header.gridMinZ) / header.gridCell), 0, gh - 1));
+}
+
 void StaticVobCollision::rebuildDynGrid() const {
-	dynGridStart.clear();
-	dynGridItems.clear();
 	dynDirty = false;
-	if (dynRecords.empty()) return;
+	for (uint32_t i : dynMoved) {
+		if (i < dynMovedFlag.size()) dynMovedFlag[i] = 0;
+	}
+	dynMoved.clear();
+	if (dynRecords.empty()) {
+		dynGridStart.clear();
+		dynGridItems.clear();
+		return;
+	}
 	const int gw = header.gridW, gh = header.gridH;
 	if (gw <= 0 || gh <= 0 || !(header.gridCell > 0.f)) return;
-	std::vector<uint32_t> counts(size_t(gw) * size_t(gh), 0);
-	auto cellRange = [&](const Instance& inst, int& x0, int& x1, int& z0, int& z1) {
-		x0 = std::clamp(int(std::floor((inst.bbMin[0] - header.gridMinX) / header.gridCell)), 0, gw - 1);
-		x1 = std::clamp(int(std::floor((inst.bbMax[0] - header.gridMinX) / header.gridCell)), 0, gw - 1);
-		z0 = std::clamp(int(std::floor((inst.bbMin[2] - header.gridMinZ) / header.gridCell)), 0, gh - 1);
-		z1 = std::clamp(int(std::floor((inst.bbMax[2] - header.gridMinZ) / header.gridCell)), 0, gh - 1);
-	};
-	for (const auto& rec : dynRecords) {
-		int x0, x1, z0, z1;
-		cellRange(rec.inst, x0, x1, z0, z1);
-		for (int z = z0; z <= z1; ++z)
-			for (int x = x0; x <= x1; ++x) ++counts[size_t(x) * size_t(gh) + size_t(z)];
+	const size_t cells = size_t(gw) * size_t(gh);
+	dynCounts.assign(cells, 0);
+	for (const DynRange& r : dynRanges) {
+		for (int z = r.z0; z <= r.z1; ++z)
+			for (int x = r.x0; x <= r.x1; ++x) ++dynCounts[size_t(x) * size_t(gh) + size_t(z)];
 	}
-	dynGridStart.assign(counts.size() + 1, 0);
-	for (size_t i = 0; i < counts.size(); ++i) dynGridStart[i + 1] = dynGridStart[i] + counts[i];
-	dynGridItems.resize(dynGridStart.back());
-	std::vector<uint32_t> fill(dynGridStart.begin(), dynGridStart.end() - 1);
+	dynGridStart.resize(cells + 1);
+	dynGridStart[0] = 0;
+	for (size_t i = 0; i < cells; ++i) dynGridStart[i + 1] = dynGridStart[i] + dynCounts[i];
+	dynGridItems.resize(dynGridStart[cells]);
+	dynFill.assign(dynGridStart.begin(), dynGridStart.end() - 1);
 	for (uint32_t i = 0; i < uint32_t(dynRecords.size()); ++i) {
-		int x0, x1, z0, z1;
-		cellRange(dynRecords[i].inst, x0, x1, z0, z1);
-		for (int z = z0; z <= z1; ++z)
-			for (int x = x0; x <= x1; ++x) {
+		const DynRange& r = dynRanges[i];
+		for (int z = r.z0; z <= r.z1; ++z)
+			for (int x = r.x0; x <= r.x1; ++x) {
 				const size_t ci = size_t(x) * size_t(gh) + size_t(z);
-				dynGridItems[fill[ci]++] = i;
+				dynGridItems[dynFill[ci]++] = i;
 			}
 	}
 }
@@ -1017,13 +1276,22 @@ void StaticVobCollision::rebuildDynGrid() const {
 void StaticVobCollision::gatherDynBox(float minX, float minZ, float maxX, float maxZ,
                                       std::vector<uint32_t>& out) const {
 	if (dynRecords.empty()) return;
-	if (dynDirty) rebuildDynGrid();
+	if (dynDirty || dynGridStart.empty()) {
+#ifdef __3DS__
+		const double rb0 = g3::sys::timeMs();
+#endif
+		rebuildDynGrid();
+#ifdef __3DS__
+		gOgVobQRebuildMs += g3::sys::timeMs() - rb0;
+		++gOgVobQRebuilds;
+#endif
+	}
 	if (dynGridStart.empty()) return;
 	const int gw = header.gridW, gh = header.gridH;
-	int x0 = std::clamp(int(std::floor((minX - header.gridMinX) / header.gridCell)), 0, gw - 1);
-	int x1 = std::clamp(int(std::floor((maxX - header.gridMinX) / header.gridCell)), 0, gw - 1);
-	int z0 = std::clamp(int(std::floor((minZ - header.gridMinZ) / header.gridCell)), 0, gh - 1);
-	int z1 = std::clamp(int(std::floor((maxZ - header.gridMinZ) / header.gridCell)), 0, gh - 1);
+	int x0 = std::clamp(g3dsFloorI((minX - header.gridMinX) / header.gridCell), 0, gw - 1);
+	int x1 = std::clamp(g3dsFloorI((maxX - header.gridMinX) / header.gridCell), 0, gw - 1);
+	int z0 = std::clamp(g3dsFloorI((minZ - header.gridMinZ) / header.gridCell), 0, gh - 1);
+	int z1 = std::clamp(g3dsFloorI((maxZ - header.gridMinZ) / header.gridCell), 0, gh - 1);
 	if (++dynVisitGen == 0) {
 		std::fill(dynVisitStamp.begin(), dynVisitStamp.end(), 0);
 		dynVisitGen = 1;
@@ -1039,6 +1307,7 @@ void StaticVobCollision::gatherDynBox(float minX, float minZ, float maxX, float 
 			const size_t ci = size_t(x) * size_t(gh) + size_t(z);
 			for (uint32_t k = dynGridStart[ci]; k < dynGridStart[ci + 1]; ++k) add(dynGridItems[k]);
 		}
+	for (uint32_t idx : dynMoved) add(idx);
 }
 
 bool StaticVobCollision::setDynamicTransform(uint32_t vobId, const float m[3][4]) {
@@ -1047,8 +1316,14 @@ bool StaticVobCollision::setDynamicTransform(uint32_t vobId, const float m[3][4]
 	if (it == dynLookup.end() || uint32_t(*it >> 32) != vobId) return false;
 	const uint32_t index = uint32_t(*it & 0xFFFFFFFFu);
 	DynRecord& rec = dynRecords[index];
+	bool changed = false;
 	for (int r = 0; r < 3; ++r)
-		for (int c = 0; c < 4; ++c) rec.inst.m[r][c] = m[r][c];
+		for (int c = 0; c < 4; ++c) {
+			if (rec.inst.m[r][c] != m[r][c]) changed = true;
+			rec.inst.m[r][c] = m[r][c];
+		}
+	if (!changed) return true;
+	++dynVersion_;
 	const KindEntry& k = kinds[rec.inst.kind];
 	for (int q = 0; q < 3; ++q) {
 		rec.inst.bbMin[q] = 1e30f;
@@ -1065,7 +1340,13 @@ bool StaticVobCollision::setDynamicTransform(uint32_t vobId, const float m[3][4]
 			rec.inst.bbMax[r] = std::max(rec.inst.bbMax[r], wp);
 		}
 	}
-	dynDirty = true;
+	if (index < dynRanges.size()) calcDynRange(index);
+	if (index >= dynMovedFlag.size()) dynMovedFlag.resize(dynRecords.size(), 0);
+	if (!dynMovedFlag[index]) {
+		dynMovedFlag[index] = 1;
+		dynMoved.push_back(index);
+		if (dynMoved.size() >= 32) dynDirty = true;
+	}
 	return true;
 }
 
@@ -1074,13 +1355,16 @@ bool StaticVobCollision::setDynamicActive(uint32_t vobId, bool active) {
 	                           [](uint64_t a, uint64_t b) { return a < b; });
 	if (it == dynLookup.end() || uint32_t(*it >> 32) != vobId) return false;
 	const uint32_t index = uint32_t(*it & 0xFFFFFFFFu);
+	const uint32_t oldReserved = dynRecords[index].inst.reserved;
 	if (active) dynRecords[index].inst.reserved &= ~kDynInactive;
 	else        dynRecords[index].inst.reserved |=  kDynInactive;
+	if (dynRecords[index].inst.reserved != oldReserved) ++dynVersion_;
 	return true;
 }
 
 void StaticVobCollision::releaseKinds() const {
 	for (auto& k : loaded) {
+		freeKindSubGrid(k);
 		std::free(k.data);
 		k.data = nullptr;
 		k.lastUse = 0;
@@ -1102,6 +1386,7 @@ void StaticVobCollision::evictToFit(std::size_t need, uint32_t keep) const {
 			}
 		}
 		if (!found) break;
+		freeKindSubGrid(loaded[victim]);
 		std::free(loaded[victim].data);
 		loaded[victim] = LoadedKind {};
 		loadedBytes = loadedBytes >= kinds[victim].blobSize ? loadedBytes - kinds[victim].blobSize : 0;
@@ -1125,7 +1410,7 @@ const StaticVobCollision::LoadedKind* StaticVobCollision::loadKind(uint32_t inde
 	if (e.blobSize < sizeof(KindBlobHeader)) return nullptr;
 	std::unique_ptr<uint8_t, decltype(&std::free)> buf(
 	    static_cast<uint8_t*>(std::malloc(e.blobSize)), &std::free);
-	if (!buf) throw std::bad_alloc();
+	if (!buf) return nullptr;
 	if (!readAt(e.blobOffset, buf.get(), e.blobSize)) return nullptr;
 	KindBlobHeader h {};
 	std::memcpy(&h, buf.get(), sizeof(h));
@@ -1143,6 +1428,7 @@ const StaticVobCollision::LoadedKind* StaticVobCollision::loadKind(uint32_t inde
 		return nullptr;
 	uint8_t* data = buf.release();
 	LoadedKind& lk = loaded[index];
+	freeKindSubGrid(lk);
 	lk = LoadedKind {};
 	lk.data = data;
 	lk.hdr = h;
@@ -1184,10 +1470,10 @@ void StaticVobCollision::gatherBox(float minX, float minZ, float maxX, float max
 	out.clear();
 	if (instances.empty()) return;
 	const int gw = header.gridW, gh = header.gridH;
-	int x0 = int(std::floor((minX - header.gridMinX) / header.gridCell));
-	int x1 = int(std::floor((maxX - header.gridMinX) / header.gridCell));
-	int z0 = int(std::floor((minZ - header.gridMinZ) / header.gridCell));
-	int z1 = int(std::floor((maxZ - header.gridMinZ) / header.gridCell));
+	int x0 = g3dsFloorI((minX - header.gridMinX) / header.gridCell);
+	int x1 = g3dsFloorI((maxX - header.gridMinX) / header.gridCell);
+	int z0 = g3dsFloorI((minZ - header.gridMinZ) / header.gridCell);
+	int z1 = g3dsFloorI((maxZ - header.gridMinZ) / header.gridCell);
 	x0 = std::clamp(x0, 0, gw - 1);
 	x1 = std::clamp(x1, 0, gw - 1);
 	z0 = std::clamp(z0, 0, gh - 1);
@@ -1214,19 +1500,198 @@ void StaticVobCollision::gatherBox(float minX, float minZ, float maxX, float max
 		}
 }
 
+void StaticVobCollision::gatherRay(float fromX, float fromZ, float toX, float toZ, std::vector<uint32_t>& out) const {
+	out.clear();
+	if (instances.empty()) return;
+	const int gw = header.gridW, gh = header.gridH;
+	if (gw <= 0 || gh <= 0 || !(header.gridCell > 0.f)) return;
+	const float cs = header.gridCell;
+	const float minX = header.gridMinX, minZ = header.gridMinZ;
+	const float maxX = minX + float(gw) * cs, maxZ = minZ + float(gh) * cs;
+	const float dx = toX - fromX, dz = toZ - fromZ;
+	float t0 = 0.f, t1 = 1.f;
+	auto clip = [&](float p, float q) {
+		if (p == 0.f) return q >= 0.f;
+		const float t = q / p;
+		if (p < 0.f) {
+			if (t > t1) return false;
+			if (t > t0) t0 = t;
+		} else {
+			if (t < t0) return false;
+			if (t < t1) t1 = t;
+		}
+		return true;
+	};
+	if (!clip(-dx, fromX - minX) || !clip(dx, maxX - fromX) || !clip(-dz, fromZ - minZ) ||
+	    !clip(dz, maxZ - fromZ) || t1 < t0)
+		return;
+	const bool haveDyn = !dynRecords.empty();
+	if (haveDyn && (dynDirty || dynGridStart.empty()))
+		rebuildDynGrid();
+	if (++visitGen == 0) {
+		std::fill(visitStamp.begin(), visitStamp.end(), 0);
+		visitGen = 1;
+	}
+	const uint32_t gen = visitGen;
+	uint32_t dgen = 0;
+	if (haveDyn) {
+		if (++dynVisitGen == 0) {
+			std::fill(dynVisitStamp.begin(), dynVisitStamp.end(), 0);
+			dynVisitGen = 1;
+		}
+		dgen = dynVisitGen;
+	}
+	auto addStatic = [&](uint32_t idx) {
+		if (idx >= visitStamp.size() || visitStamp[idx] == gen) return;
+		visitStamp[idx] = gen;
+		out.push_back(idx);
+	};
+	auto addDyn = [&](uint32_t idx) {
+		if (idx >= dynVisitStamp.size() || dynVisitStamp[idx] == dgen) return;
+		dynVisitStamp[idx] = dgen;
+		out.push_back(kDynIndexFlag | idx);
+	};
+	const float ax = fromX + dx * t0, az = fromZ + dz * t0;
+	const float bx = fromX + dx * t1, bz = fromZ + dz * t1;
+	const float invCs = 1.f / cs;
+	int cx = std::clamp(g3dsFloorI((ax - minX) * invCs), 0, gw - 1);
+	int cz = std::clamp(g3dsFloorI((az - minZ) * invCs), 0, gh - 1);
+	const float sdx = bx - ax, sdz = bz - az;
+	const int stepX = sdx > 0.f ? 1 : (sdx < 0.f ? -1 : 0);
+	const int stepZ = sdz > 0.f ? 1 : (sdz < 0.f ? -1 : 0);
+	const float INF = std::numeric_limits<float>::infinity();
+	const float invSdx = stepX != 0 ? 1.f / sdx : INF;
+	const float invSdz = stepZ != 0 ? 1.f / sdz : INF;
+	const float deltaX = stepX != 0 ? std::fabs(cs * invSdx) : INF;
+	const float deltaZ = stepZ != 0 ? std::fabs(cs * invSdz) : INF;
+	auto distToEdgeX = [&](int cell) {
+		if (stepX > 0) return (minX + float(cell + 1) * cs - ax) * invSdx;
+		return (minX + float(cell) * cs - ax) * invSdx;
+	};
+	auto distToEdgeZ = [&](int cell) {
+		if (stepZ > 0) return (minZ + float(cell + 1) * cs - az) * invSdz;
+		return (minZ + float(cell) * cs - az) * invSdz;
+	};
+	float tMaxX = stepX != 0 ? distToEdgeX(cx) : INF;
+	float tMaxZ = stepZ != 0 ? distToEdgeZ(cz) : INF;
+	if (tMaxX < 0.f) tMaxX = 0.f;
+	if (tMaxZ < 0.f) tMaxZ = 0.f;
+	const bool haveDynGrid = haveDyn && !dynGridStart.empty();
+	for (int guard = 0; guard < gw + gh + 8; ++guard) {
+		const size_t ci = size_t(cx) * size_t(gh) + size_t(cz);
+		for (uint32_t k = gridStart[ci]; k < gridStart[ci + 1]; ++k)
+			addStatic(gridItems[k]);
+		if (haveDynGrid) {
+			for (uint32_t k = dynGridStart[ci]; k < dynGridStart[ci + 1]; ++k)
+				addDyn(dynGridItems[k]);
+		}
+		if ((stepX == 0 || tMaxX > 1.f) && (stepZ == 0 || tMaxZ > 1.f)) break;
+		if (tMaxX < tMaxZ) {
+			if (stepX == 0) break;
+			cx += stepX;
+			if (cx < 0 || cx >= gw) break;
+			tMaxX += deltaX;
+		} else {
+			if (stepZ == 0) break;
+			cz += stepZ;
+			if (cz < 0 || cz >= gh) break;
+			tMaxZ += deltaZ;
+		}
+	}
+	if (haveDyn) {
+		for (uint32_t idx : dynMoved)
+			addDyn(idx);
+	}
+}
+
 bool StaticVobCollision::rayKind(const LoadedKind& kind, const float lf[3], const float lt[3],
                                  int cx0, int cx1, int cz0, int cz1, float& bestT, float bestN[3],
                                  uint8_t& bestGroup) const {
+	(void)cx0; (void)cx1; (void)cz0; (void)cz1;
 	const float dir[3] = {lt[0] - lf[0], lt[1] - lf[1], lt[2] - lf[2]};
 	const float o[3] = {kind.hdr.origin[0], kind.hdr.origin[1], kind.hdr.origin[2]};
 	const float sc = kind.hdr.posScale;
+	const float segMinX = std::min(lf[0], lt[0]) - 0.01f, segMaxX = std::max(lf[0], lt[0]) + 0.01f;
+	const float segMinY = std::min(lf[1], lt[1]) - 0.01f, segMaxY = std::max(lf[1], lt[1]) + 0.01f;
+	const float segMinZ = std::min(lf[2], lt[2]) - 0.01f, segMaxZ = std::max(lf[2], lt[2]) + 0.01f;
+	const float invSc = 1.f / sc;
+	const int qx0i = g3dsFloorI((segMinX - o[0]) * invSc) - 2;
+	const int qx1i = g3dsCeilI((segMaxX - o[0]) * invSc) + 2;
+	const int qy0i = g3dsFloorI((segMinY - o[1]) * invSc) - 2;
+	const int qy1i = g3dsCeilI((segMaxY - o[1]) * invSc) + 2;
+	const int qz0i = g3dsFloorI((segMinZ - o[2]) * invSc) - 2;
+	const int qz1i = g3dsCeilI((segMaxZ - o[2]) * invSc) + 2;
+	int gw = int(kind.hdr.gridW), gh = int(kind.hdr.gridH);
+	if (gw <= 0 || gh <= 0 || !(kind.hdr.gridCell > 0.f)) return false;
+	float cs = kind.hdr.gridCell;
+	float minX = float(kind.hdr.gridX0), minZ = float(kind.hdr.gridZ0);
+	const uint32_t* gridStart = kind.cellStart;
+	const uint16_t* gridItems = kind.cellItems;
+	const KindSubGrid* sg = ensureKindSubGrid(kind);
+	if (sg != nullptr) {
+		gw = sg->w; gh = sg->h; cs = sg->cell;
+		minX = sg->minX; minZ = sg->minZ;
+		gridStart = sg->start; gridItems = sg->items;
+	}
+#ifdef __3DS__
+	if (sg != nullptr) ++gOgVobSubUsed;
+#endif
+	const float invCs = 1.f / cs;
+	const float maxX = minX + float(gw) * cs, maxZ = minZ + float(gh) * cs;
+	const float qfx = (lf[0] - o[0]) * invSc, qtx = (lt[0] - o[0]) * invSc;
+	const float qfz = (lf[2] - o[2]) * invSc, qtz = (lt[2] - o[2]) * invSc;
+	const float dxq = qtx - qfx, dzq = qtz - qfz;
+	float t0 = 0.f, t1 = 1.f;
+	auto clip = [&](float p, float q) {
+		if (p == 0.f) return q >= 0.f;
+		const float t = q / p;
+		if (p < 0.f) {
+			if (t > t1) return false;
+			if (t > t0) t0 = t;
+		} else {
+			if (t < t0) return false;
+			if (t < t1) t1 = t;
+		}
+		return true;
+	};
+	if (!clip(-dxq, qfx - minX) || !clip(dxq, maxX - qfx) || !clip(-dzq, qfz - minZ) ||
+	    !clip(dzq, maxZ - qfz) || t1 < t0)
+		return false;
+	const float ax = qfx + dxq * t0, az = qfz + dzq * t0;
+	const float bx = qfx + dxq * t1, bz = qfz + dzq * t1;
+	int cx = std::clamp(g3dsFloorI((ax - minX) * invCs), 0, gw - 1);
+	int cz = std::clamp(g3dsFloorI((az - minZ) * invCs), 0, gh - 1);
+	const float sdx = bx - ax, sdz = bz - az;
+	const int stepX = sdx > 0.f ? 1 : (sdx < 0.f ? -1 : 0);
+	const int stepZ = sdz > 0.f ? 1 : (sdz < 0.f ? -1 : 0);
+	const float INF = std::numeric_limits<float>::infinity();
+	const float invSdx = stepX != 0 ? 1.f / sdx : INF;
+	const float invSdz = stepZ != 0 ? 1.f / sdz : INF;
+	const float deltaX = stepX != 0 ? std::fabs(cs * invSdx) : INF;
+	const float deltaZ = stepZ != 0 ? std::fabs(cs * invSdz) : INF;
+	auto distToEdgeX = [&](int cell) {
+		if (stepX > 0) return (minX + float(cell + 1) * cs - ax) * invSdx;
+		return (minX + float(cell) * cs - ax) * invSdx;
+	};
+	auto distToEdgeZ = [&](int cell) {
+		if (stepZ > 0) return (minZ + float(cell + 1) * cs - az) * invSdz;
+		return (minZ + float(cell) * cs - az) * invSdz;
+	};
+	float tMaxX = stepX != 0 ? distToEdgeX(cx) : INF;
+	float tMaxZ = stepZ != 0 ? distToEdgeZ(cz) : INF;
+	if (tMaxX < 0.f) tMaxX = 0.f;
+	if (tMaxZ < 0.f) tMaxZ = 0.f;
+	uint32_t tested = 0;
 	bool hit = false;
-	for (int cz = cz0; cz <= cz1; ++cz)
-	for (int cx = cx0; cx <= cx1; ++cx) {
-		const uint32_t cell = uint32_t(cx) * uint32_t(kind.hdr.gridH) + uint32_t(cz);
-		const uint32_t e0 = kind.cellStart[cell], e1 = kind.cellStart[cell + 1];
+	for (int guard = 0; guard < gw + gh + 8; ++guard) {
+#ifdef __3DS__
+		++gOgVobQCells;
+#endif
+		const uint32_t cell = uint32_t(cx) * uint32_t(gh) + uint32_t(cz);
+		const uint32_t e0 = gridStart[cell], e1 = gridStart[cell + 1];
 		for (uint32_t e = e0; e < e1; ++e) {
-			const uint16_t t = kind.cellItems[e];
+			++tested;
+			const uint16_t t = gridItems[e];
 			if (t >= kind.hdr.triangleCount) continue;
 			const uint16_t i0 = kind.indices[size_t(t) * 3 + 0];
 			const uint16_t i1 = kind.indices[size_t(t) * 3 + 1];
@@ -1235,23 +1700,42 @@ bool StaticVobCollision::rayKind(const LoadedKind& kind, const float lf[3], cons
 			const int16_t* p0 = &kind.positions[size_t(i0) * 3];
 			const int16_t* p1 = &kind.positions[size_t(i1) * 3];
 			const int16_t* p2 = &kind.positions[size_t(i2) * 3];
+			if (std::max(int(p0[0]), std::max(int(p1[0]), int(p2[0]))) < qx0i ||
+			    std::min(int(p0[0]), std::min(int(p1[0]), int(p2[0]))) > qx1i) continue;
+			if (std::max(int(p0[1]), std::max(int(p1[1]), int(p2[1]))) < qy0i ||
+			    std::min(int(p0[1]), std::min(int(p1[1]), int(p2[1]))) > qy1i) continue;
+			if (std::max(int(p0[2]), std::max(int(p1[2]), int(p2[2]))) < qz0i ||
+			    std::min(int(p0[2]), std::min(int(p1[2]), int(p2[2]))) > qz1i) continue;
 			const float a[3] = {o[0] + p0[0] * sc, o[1] + p0[1] * sc, o[2] + p0[2] * sc};
 			const float b[3] = {o[0] + p1[0] * sc, o[1] + p1[1] * sc, o[2] + p1[2] * sc};
 			const float c[3] = {o[0] + p2[0] * sc, o[1] + p2[1] * sc, o[2] + p2[2] * sc};
-			float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-			float ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-			float n[3];
-			vcross3(ab, ac, n);
-			const float denom = vdot3(n, dir);
-			if (std::fabs(denom) < 1e-10f) continue;
-			const float af[3] = {a[0] - lf[0], a[1] - lf[1], a[2] - lf[2]};
-			const float tt = vdot3(n, af) / denom;
+			if (std::max(a[0], std::max(b[0], c[0])) < segMinX || std::min(a[0], std::min(b[0], c[0])) > segMaxX ||
+			    std::max(a[1], std::max(b[1], c[1])) < segMinY || std::min(a[1], std::min(b[1], c[1])) > segMaxY ||
+			    std::max(a[2], std::max(b[2], c[2])) < segMinZ || std::min(a[2], std::min(b[2], c[2])) > segMaxZ)
+				continue;
+			const float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+			const float e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+			const float pvec[3] = {dir[1] * e2[2] - dir[2] * e2[1],
+			                       dir[2] * e2[0] - dir[0] * e2[2],
+			                       dir[0] * e2[1] - dir[1] * e2[0]};
+			const float det = vdot3(e1, pvec);
+			if (std::fabs(det) < 1e-10f) continue;
+			const float invDet = 1.f / det;
+			const float tvec[3] = {lf[0] - a[0], lf[1] - a[1], lf[2] - a[2]};
+			const float u = vdot3(tvec, pvec) * invDet;
+			if (u < -1e-4f) continue;
+			const float qvec[3] = {tvec[1] * e1[2] - tvec[2] * e1[1],
+			                       tvec[2] * e1[0] - tvec[0] * e1[2],
+			                       tvec[0] * e1[1] - tvec[1] * e1[0]};
+			const float v = vdot3(dir, qvec) * invDet;
+			if (v < -1e-4f || u + v > 1.0001f) continue;
+			const float tt = vdot3(e2, qvec) * invDet;
 			if (tt < 0.f || tt >= bestT || tt > 1.f) continue;
-			const float pt[3] = {lf[0] + dir[0] * tt, lf[1] + dir[1] * tt, lf[2] + dir[2] * tt};
-			if (!pointInTri(pt, a, b, c, n)) continue;
+			float n[3];
+			vcross3(e1, e2, n);
 			const float nl2 = vdot3(n, n);
 			if (nl2 < 1e-12f) continue;
-			float inv = 1.f / std::sqrt(nl2);
+			const float inv = 1.f / std::sqrt(nl2);
 			float nn[3] = {n[0] * inv, n[1] * inv, n[2] * inv};
 			if (vdot3(nn, dir) > 0.f) {
 				nn[0] = -nn[0]; nn[1] = -nn[1]; nn[2] = -nn[2];
@@ -1261,24 +1745,70 @@ bool StaticVobCollision::rayKind(const LoadedKind& kind, const float lf[3], cons
 			bestGroup = kind.groups[t];
 			hit = true;
 		}
+		if ((stepX == 0 || tMaxX > 1.f) && (stepZ == 0 || tMaxZ > 1.f)) break;
+		if (tMaxX < tMaxZ) {
+			if (stepX == 0) break;
+			cx += stepX;
+			if (cx < 0 || cx >= gw) break;
+			tMaxX += deltaX;
+		} else {
+			if (stepZ == 0) break;
+			cz += stepZ;
+			if (cz < 0 || cz >= gh) break;
+			tMaxZ += deltaZ;
+		}
 	}
+#ifdef __3DS__
+	gOgKindTriTests += tested;
+#endif
 	return hit;
 }
 
 bool StaticVobCollision::queryRay(const float from[3], const float to[3], CollisionHit& out) const {
 	out = CollisionHit {};
 	if (instances.empty()) return false;
+	if (from[0] == to[0] && from[1] == to[1] && from[2] == to[2]) return false;
+#ifdef __3DS__
+	const double qT0 = g3::sys::timeMs();
+	++gOgVobQCalls;
+#endif
 	std::vector<uint32_t>& cand = scratch;
-	gatherBox(std::min(from[0], to[0]), std::min(from[2], to[2]),
-	          std::max(from[0], to[0]), std::max(from[2], to[2]), cand);
-	gatherDynBox(std::min(from[0], to[0]), std::min(from[2], to[2]),
-	             std::max(from[0], to[0]), std::max(from[2], to[2]), cand);
+	gatherRay(from[0], from[2], to[0], to[2], cand);
+#ifdef __3DS__
+	const double qT1 = g3::sys::timeMs();
+	gOgVobQStaticMs += qT1 - qT0;
+	gOgVobQGatherMs += qT1 - qT0;
+	gOgVobCand += cand.size();
+#endif
 	const float segMin[3] = {std::min(from[0], to[0]), std::min(from[1], to[1]), std::min(from[2], to[2])};
 	const float segMax[3] = {std::max(from[0], to[0]), std::max(from[1], to[1]), std::max(from[2], to[2])};
 	bool found = false;
 	float bestT = 1.f;
 	float bestWorldN[3] = {0.f, 1.f, 0.f};
 	uint8_t bestGroup = 0;
+	float invDir[3] = {0.f, 0.f, 0.f};
+	bool  parDir[3] = {false, false, false};
+	for (int k = 0; k < 3; ++k) {
+		const float d = to[k] - from[k];
+		if (std::fabs(d) < 1e-12f) parDir[k] = true;
+		else invDir[k] = 1.f / d;
+	}
+	auto segAabb = [&](const Instance& inst) -> bool {
+		float t0 = 0.f, t1 = 1.f;
+		for (int k = 0; k < 3; ++k) {
+			const float mn = inst.bbMin[k] - 0.01f, mx = inst.bbMax[k] + 0.01f;
+			if (parDir[k]) {
+				if (from[k] < mn || from[k] > mx) return false;
+				continue;
+			}
+			float a = (mn - from[k]) * invDir[k], b = (mx - from[k]) * invDir[k];
+			if (a > b) std::swap(a, b);
+			if (a > t0) t0 = a;
+			if (b < t1) t1 = b;
+			if (t0 > t1) return false;
+		}
+		return true;
+	};
 	for (uint32_t ii : cand) {
 		const bool isDyn = (ii & kDynIndexFlag) != 0;
 		const Instance& inst = isDyn ? dynRecords[size_t(ii & ~kDynIndexFlag)].inst : instances[ii];
@@ -1287,8 +1817,12 @@ bool StaticVobCollision::queryRay(const float from[3], const float to[3], Collis
 		    segMax[1] < inst.bbMin[1] || segMin[1] > inst.bbMax[1] ||
 		    segMax[2] < inst.bbMin[2] || segMin[2] > inst.bbMax[2])
 			continue;
+		if (!segAabb(inst)) continue;
+#ifdef __3DS__
+		++gOgVobInst;
+#endif
 		float inv[3][3], invT[3];
-		if (!transformInverse(inst, inv, invT)) continue;
+		if (!instanceInverse(ii, inst, isDyn, inv, invT)) continue;
 		float lf[3], lt[3];
 		for (int r = 0; r < 3; ++r) {
 			lf[r] = inv[r][0] * from[0] + inv[r][1] * from[1] + inv[r][2] * from[2] + invT[r];
@@ -1298,25 +1832,34 @@ bool StaticVobCollision::queryRay(const float from[3], const float to[3], Collis
 		if (kind == nullptr) continue;
 		const float o[3] = {kind->hdr.origin[0], kind->hdr.origin[1], kind->hdr.origin[2]};
 		const float sc = kind->hdr.posScale;
-		const float qfx = (lf[0] - o[0]) / sc, qfz = (lf[2] - o[2]) / sc;
-		const float qtx = (lt[0] - o[0]) / sc, qtz = (lt[2] - o[2]) / sc;
+		const float invSc = 1.f / sc;
+		const float qfx = (lf[0] - o[0]) * invSc, qfz = (lf[2] - o[2]) * invSc;
+		const float qtx = (lt[0] - o[0]) * invSc, qtz = (lt[2] - o[2]) * invSc;
 		const float minx = std::min(qfx, qtx), maxx = std::max(qfx, qtx);
 		const float minz = std::min(qfz, qtz), maxz = std::max(qfz, qtz);
 		const int gw = kind->hdr.gridW, gh = kind->hdr.gridH;
-		const float cs = kind->hdr.gridCell;
-		int cx0 = int(std::floor((minx - kind->hdr.gridX0) / cs));
-		int cx1 = int(std::floor((maxx - kind->hdr.gridX0) / cs));
-		int cz0 = int(std::floor((minz - kind->hdr.gridZ0) / cs));
-		int cz1 = int(std::floor((maxz - kind->hdr.gridZ0) / cs));
+		const float invCs = 1.f / kind->hdr.gridCell;
+		int cx0 = g3dsFloorI((minx - kind->hdr.gridX0) * invCs);
+		int cx1 = g3dsFloorI((maxx - kind->hdr.gridX0) * invCs);
+		int cz0 = g3dsFloorI((minz - kind->hdr.gridZ0) * invCs);
+		int cz1 = g3dsFloorI((maxz - kind->hdr.gridZ0) * invCs);
 		cx0 = std::clamp(cx0, 0, gw - 1); cx1 = std::clamp(cx1, 0, gw - 1);
 		cz0 = std::clamp(cz0, 0, gh - 1); cz1 = std::clamp(cz1, 0, gh - 1);
 		float localT = bestT;
 		float localN[3] = {0.f, 1.f, 0.f};
 		uint8_t localGroup = 0;
-		if (!rayKind(*kind, lf, lt, cx0, cx1, cz0, cz1, localT, localN, localGroup))
+#ifdef __3DS__
+		const double qK0 = g3::sys::timeMs();
+		const bool khit = rayKind(*kind, lf, lt, cx0, cx1, cz0, cz1, localT, localN, localGroup);
+		gOgVobQKindMs += g3::sys::timeMs() - qK0;
+#else
+		const bool khit = rayKind(*kind, lf, lt, cx0, cx1, cz0, cz1, localT, localN, localGroup);
+#endif
+		if (!khit)
 			continue;
 		// Local fraction equals world segment fraction for affine transforms.
 		bestT = localT;
+		out.movable = isDyn;
 		float wn[3];
 		for (int r = 0; r < 3; ++r)
 			wn[r] = inst.m[r][0] * localN[0] + inst.m[r][1] * localN[1] + inst.m[r][2] * localN[2];
@@ -1329,6 +1872,10 @@ bool StaticVobCollision::queryRay(const float from[3], const float to[3], Collis
 		bestGroup = localGroup;
 		found = true;
 	}
+#ifdef __3DS__
+	const double qT2 = g3::sys::timeMs();
+	gOgVobQLoopMs += qT2 - qT1;
+#endif
 	if (!found) return false;
 	out.hasCol = true;
 	out.v[0] = from[0] + (to[0] - from[0]) * bestT;
@@ -1374,13 +1921,10 @@ bool StaticVobCollision::capsule(float cx, float cy, float cz, float R, float ha
 		if (ax1 < inst.bbMin[0] || ax0 > inst.bbMax[0] || hiY < inst.bbMin[1] || loY > inst.bbMax[1] ||
 		    az1 < inst.bbMin[2] || az0 > inst.bbMax[2])
 			continue;
-		float inv[3][3], invT[3];
-		if (!transformInverse(inst, inv, invT)) continue;
-		const float colScale = std::max({std::sqrt(inst.m[0][0] * inst.m[0][0] + inst.m[1][0] * inst.m[1][0] + inst.m[2][0] * inst.m[2][0]),
-		                                std::sqrt(inst.m[0][1] * inst.m[0][1] + inst.m[1][1] * inst.m[1][1] + inst.m[2][1] * inst.m[2][1]),
-		                                std::sqrt(inst.m[0][2] * inst.m[0][2] + inst.m[1][2] * inst.m[1][2] + inst.m[2][2] * inst.m[2][2])});
-		if (!(colScale > 1e-6f)) continue;
-		const float localR = R / colScale;
+		float inv[3][3], invT[3], invScale = 0.f;
+		if (!instanceInverse(ii, inst, isDyn, inv, invT, &invScale)) continue;
+		if (!(invScale > 0.f)) continue;
+		const float localR = R * invScale;
 		float lA[3], lB[3];
 		for (int r = 0; r < 3; ++r) {
 			lA[r] = inv[r][0] * A[0] + inv[r][1] * A[1] + inv[r][2] * A[2] + invT[r];
@@ -1396,30 +1940,35 @@ bool StaticVobCollision::capsule(float cx, float cy, float cz, float R, float ha
 		const float maxLZ = std::max(lA[2], lB[2]) + localR;
 		const float minLY = std::min(lA[1], lB[1]) - localR;
 		const float maxLY = std::max(lA[1], lB[1]) + localR;
-		const int qx0i = int(std::floor((double(minLX) - o[0]) / sc)) - 2;
-		const int qx1i = int(std::ceil ((double(maxLX) - o[0]) / sc)) + 2;
-		const int qy0i = int(std::floor((double(minLY) - o[1]) / sc)) - 2;
-		const int qy1i = int(std::ceil ((double(maxLY) - o[1]) / sc)) + 2;
-		const int qz0i = int(std::floor((double(minLZ) - o[2]) / sc)) - 2;
-		const int qz1i = int(std::ceil ((double(maxLZ) - o[2]) / sc)) + 2;
-		const float qx0 = (std::min(lA[0], lB[0]) - localR - o[0]) / sc;
-		const float qx1 = (std::max(lA[0], lB[0]) + localR - o[0]) / sc;
-		const float qy0 = (std::min(lA[1], lB[1]) - localR - o[1]) / sc;
-		const float qy1 = (std::max(lA[1], lB[1]) + localR - o[1]) / sc;
-		const float qz0 = (std::min(lA[2], lB[2]) - localR - o[2]) / sc;
-		const float qz1 = (std::max(lA[2], lB[2]) + localR - o[2]) / sc;
-		const int gw = kind->hdr.gridW, gh = kind->hdr.gridH;
-		const float cs = kind->hdr.gridCell;
-		int cx0 = std::clamp(int(std::floor((qx0 - kind->hdr.gridX0) / cs)), 0, gw - 1);
-		int cx1 = std::clamp(int(std::floor((qx1 - kind->hdr.gridX0) / cs)), 0, gw - 1);
-		int cz0 = std::clamp(int(std::floor((qz0 - kind->hdr.gridZ0) / cs)), 0, gh - 1);
-		int cz1 = std::clamp(int(std::floor((qz1 - kind->hdr.gridZ0) / cs)), 0, gh - 1);
+		const float invSc = 1.f / sc;
+		const int qx0i = g3dsFloorI((minLX - o[0]) * invSc) - 2;
+		const int qx1i = g3dsCeilI((maxLX - o[0]) * invSc) + 2;
+		const int qy0i = g3dsFloorI((minLY - o[1]) * invSc) - 2;
+		const int qy1i = g3dsCeilI((maxLY - o[1]) * invSc) + 2;
+		const int qz0i = g3dsFloorI((minLZ - o[2]) * invSc) - 2;
+		const int qz1i = g3dsCeilI((maxLZ - o[2]) * invSc) + 2;
+		const float qx0 = (minLX - o[0]) * invSc, qx1 = (maxLX - o[0]) * invSc;
+		const float qy0 = (minLY - o[1]) * invSc, qy1 = (maxLY - o[1]) * invSc;
+		const float qz0 = (minLZ - o[2]) * invSc, qz1 = (maxLZ - o[2]) * invSc;
+		const KindSubGrid* sg = ensureKindSubGrid(*kind);
+		const int gw = sg != nullptr ? sg->w : int(kind->hdr.gridW);
+		const int gh = sg != nullptr ? sg->h : int(kind->hdr.gridH);
+		const float cs = sg != nullptr ? sg->cell : kind->hdr.gridCell;
+		const float invCs = 1.f / cs;
+		const float gx0 = sg != nullptr ? sg->minX : kind->hdr.gridX0;
+		const float gz0 = sg != nullptr ? sg->minZ : kind->hdr.gridZ0;
+		const uint32_t* gridStart = sg != nullptr ? sg->start : kind->cellStart;
+		const uint16_t* gridItems = sg != nullptr ? sg->items : kind->cellItems;
+		int cx0 = std::clamp(g3dsFloorI((qx0 - gx0) * invCs), 0, gw - 1);
+		int cx1 = std::clamp(g3dsFloorI((qx1 - gx0) * invCs), 0, gw - 1);
+		int cz0 = std::clamp(g3dsFloorI((qz0 - gz0) * invCs), 0, gh - 1);
+		int cz1 = std::clamp(g3dsFloorI((qz1 - gz0) * invCs), 0, gh - 1);
 		for (int gx = cx0; gx <= cx1; ++gx) {
 			for (int gz = cz0; gz <= cz1; ++gz) {
 				const uint32_t ci = uint32_t(gx) * uint32_t(gh) + uint32_t(gz);
-				const uint32_t e0 = kind->cellStart[ci], e1 = kind->cellStart[ci + 1];
+				const uint32_t e0 = gridStart[ci], e1 = gridStart[ci + 1];
 				for (uint32_t e = e0; e < e1; ++e) {
-					const uint16_t t = kind->cellItems[e];
+					const uint16_t t = gridItems[e];
 					if (t >= kind->hdr.triangleCount) continue;
 					const uint16_t i0 = kind->indices[size_t(t) * 3 + 0];
 					const uint16_t i1 = kind->indices[size_t(t) * 3 + 1];

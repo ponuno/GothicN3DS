@@ -79,6 +79,7 @@ struct CollisionHit {
 	zenkit::MaterialGroup mat = zenkit::MaterialGroup::UNDEFINED;
 	const char* sector = nullptr;
 	bool water = false;
+	bool movable = false;
 };
 
 void setSkipWorldMeshForCollision(bool skip);
@@ -188,6 +189,13 @@ public:
 	static_assert(sizeof(BlobHeader) == 64, "collision blob header layout");
 
 private:
+	struct SubGrid {
+		float minX = 0.f, minZ = 0.f, cell = 0.f;
+		int w = 0, h = 0;
+		uint32_t* start = nullptr;
+		uint16_t* items = nullptr;
+		size_t bytes = 0;
+	};
 	struct Blob {
 		uint8_t*  data = nullptr;
 		BlobHeader hdr {};
@@ -196,11 +204,15 @@ private:
 		const uint16_t* materials = nullptr;
 		const uint32_t* cellStart = nullptr;
 		const uint16_t* cellItems = nullptr;
+		SubGrid*  sub = nullptr;
+		uint32_t subQueries = 0;
+		uint32_t subLastUse = 0;
 		float rayMargin = 0.f;
 		uint64_t lastUse = 0;
 	};
 	struct State {
 		Blob* blob = nullptr;
+		uint8_t ref = 0;
 	};
 	struct ReadBlock {
 		uint32_t index = 0xFFFFFFFFu;
@@ -208,9 +220,14 @@ private:
 		uint64_t lastUse = 0;
 	};
 	static constexpr uint32_t kReadBlockSize  = 65536u;
-	static constexpr uint32_t kReadBlockSlots = 8u;
+	// Chunks are stored in spatial order and consecutive chunks nearly always
+	// share a 64 KB block, so a handful of blocks covers the active area while
+	// cutting SD seeks/reads sharply.
+	static constexpr uint32_t kReadBlockSlots = 4u;
 
 	Blob* loadBlob(uint32_t index) const;
+	void   destroyBlob(Blob* b) const;
+	SubGrid* ensureSubGrid(Blob* b) const;
 	void   evictToFit(std::size_t extra, uint32_t keep) const;
 	bool   readAt(uint32_t offset, void* dst, std::size_t size) const;
 	bool   readBlockCached(uint32_t offset, void* dst, std::size_t size) const;
@@ -229,12 +246,14 @@ private:
 	std::vector<uint32_t> gridItems;
 	std::vector<uint32_t> bigItems;
 	mutable std::vector<State> states;
+	mutable std::vector<Blob*> subBlobs;
 	mutable std::vector<uint32_t> visitStamp;
 	mutable std::vector<uint32_t> scratch;
 	mutable uint32_t visitGen = 0;
 	std::size_t budget = 1u << 20;
 	mutable std::size_t loadedBytes = 0;
 	mutable uint64_t useCounter = 0;
+	mutable uint32_t clockHand = 0;
 	mutable std::size_t hits = 0;
 	mutable std::size_t misses = 0;
 	mutable std::size_t bytesRead = 0;

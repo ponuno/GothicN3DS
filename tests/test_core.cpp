@@ -36,6 +36,7 @@
 #include "water_fx.h"
 #include "water_texture.h"
 #include "model_bake.h"
+#include "model.h"
 #include "pacer.h"
 #include "stereo.h"
 #include "readahead.h"
@@ -52,6 +53,7 @@
 #include "test_models.h"
 #include "texture_bake.h"
 #include "vertex_fx.h"
+#include "impostor.h"
 #include "video_bake.h"
 #include "lz4.h"
 
@@ -419,6 +421,148 @@ static void testWaterReflect() {
 	for (size_t i = 0; same && i < on.size(); ++i)
 		for (int k = 0; k < 3; ++k) same = same && std::equal(par[i].v[k].rgba, par[i].v[k].rgba + 4, on[i].v[k].rgba);
 	CHECK(same);
+}
+
+
+// 2D impostors (--impostor): the two-view atlas and the far-LOD batches the chunker writes.
+static void testImpostors() {
+	SrcImage tex;
+	tex.width = tex.height = 8;
+	tex.rgba.assign(8 * 8 * 4, 0);
+	for (int y = 1; y < 7; ++y)
+		for (int x = 1; x < 7; ++x) {
+			u8* p = &tex.rgba[(size_t(y) * 8 + size_t(x)) * 4];
+			p[0] = 200; p[1] = 80; p[2] = 40; p[3] = 255;
+		}
+	ImpostorTri t;
+	for (int k = 0; k < 3; ++k)
+		for (int a = 0; a < 3; ++a) t.n[k][a] = a == 1 ? 1.0f : 0.0f;
+	const float P[3][3] = {{-100, -100, 0}, {100, -100, 0}, {100, 100, 0}};
+	for (int k = 0; k < 3; ++k) {
+		for (int a = 0; a < 3; ++a) t.p[k][a] = P[k][a];
+		t.uv[k][0] = (P[k][0] + 100) / 200.0f;
+		t.uv[k][1] = (100 - P[k][1]) / 200.0f;
+	}
+	t.tex = &tex;
+	std::vector<ImpostorTri> tris;
+	tris.push_back(t);
+	// A second triangle completes the quad.
+	ImpostorTri t2 = t;
+	// (-100,-100), (100,100), (-100,100)
+	const float P2[3][3] = {{-100, -100, 0}, {100, 100, 0}, {-100, 100, 0}};
+	for (int k = 0; k < 3; ++k) {
+		for (int a = 0; a < 3; ++a) t2.p[k][a] = P2[k][a];
+		t2.uv[k][0] = (P2[k][0] + 100) / 200.0f;
+		t2.uv[k][1] = (100 - P2[k][1]) / 200.0f;
+	}
+	tris.push_back(t2);
+	// A quad in the ZY plane, so the view from +X has something to draw too.
+	const float P3[3][3] = {{0, -100, -100}, {0, 100, -100}, {0, 100, 100}};
+	const float P4[3][3] = {{0, -100, -100}, {0, 100, 100}, {0, -100, 100}};
+	for (const float (*P)[3] : {P3, P4}) {
+		ImpostorTri q = t;
+		for (int k = 0; k < 3; ++k) {
+			for (int a = 0; a < 3; ++a) q.p[k][a] = P[k][a];
+			q.uv[k][0] = (P[k][2] + 100) / 200.0f;
+			q.uv[k][1] = (100 - P[k][1]) / 200.0f;
+		}
+		tris.push_back(q);
+	}
+	ImpostorAtlas atlas = renderImpostorAtlas(tris, 32, 1);
+	CHECK(atlas.tile == 32 && atlas.image.width == 64 && atlas.image.height == 32);
+	CHECK(atlas.opaque > 0);
+	CHECK(std::fabs(atlas.center[0]) < 1e-3f && std::fabs(atlas.center[1]) < 1e-3f);
+	CHECK(std::fabs(atlas.half - 100.0f) < 1e-3f);
+	// Both tiles got the quad and the cut-out border is transparent.
+	CHECK(atlas.image.rgba[(size_t(16) * 64 + 16) * 4 + 3] > 128);
+	CHECK(atlas.image.rgba[(size_t(16) * 64 + 48) * 4 + 3] > 128);
+	CHECK(atlas.image.rgba[3] == 0);
+
+	// The chunker keeps the BatchLod bits: full-only and far-only triangles become separate batches.
+	SrcScene scene;
+	scene.materials.resize(2);
+	scene.materials[0].name = "full";
+	scene.materials[0].texture = "FULL";
+	scene.materials[1].name = "far";
+	scene.materials[1].texture = "FAR";
+	scene.materials[1].impostor = true;
+	auto vert = [](float x, float y) {
+		SrcVertex v {};
+		v.pos[0] = x; v.pos[1] = y; v.pos[2] = 0;
+		v.rgba[0] = v.rgba[1] = v.rgba[2] = 255;
+		return v;
+	};
+	SrcTriangle a, b;
+	a.material = 0; a.lod = 1;
+	a.v[0] = vert(0, 0); a.v[1] = vert(100, 0); a.v[2] = vert(100, 100);
+	b.material = 1; b.lod = 2;
+	b.v[0] = vert(0, 0); b.v[1] = vert(100, 0); b.v[2] = vert(100, 100);
+	scene.triangles = {a, b};
+	ChunkerOptions co;
+	co.chunkSize = 10000.0f;
+	co.seal = false;
+	ChunkerStats cs;
+	const std::vector<BakedChunk> chunks = buildChunks(scene, {0, 1}, {0, 1}, co, cs);
+	CHECK(chunks.size() == 1);
+	bool seenFull = false, seenFar = false;
+	for (const ChunkBatch& cb : chunks[0].batches) {
+		seenFull = seenFull || (cb.material == 0 && batchLod(cb.detail) == BATCH_LOD_FULL_ONLY);
+		seenFar = seenFar || (cb.material == 1 && batchLod(cb.detail) == BATCH_LOD_FAR_ONLY);
+	}
+	CHECK(seenFull && seenFar);
+
+	// 2D world impostors (--impostor-world): building-like triangles of the world mesh are grouped
+	// into a cell, replaced at distance by billboards, and marked with the far-LOD bits.
+	SrcScene ws;
+	ws.materials.resize(2);
+	ws.materials[0].name = "city_house_wall";
+	ws.materials[0].texture = "WALL";
+	ws.materials[1].name = "ground_dirt";
+	ws.materials[1].texture = "DIRT";
+	ws.loadTexture = [&](const std::string&, SrcImage& out) {
+		out = tex;
+		return true;
+	};
+	auto tri = [&](float x, float y, float z, u16 mat) {
+		SrcTriangle st;
+		st.material = mat;
+		for (int k = 0; k < 3; ++k) {
+			st.v[k].pos[0] = x + (k == 1 ? 200.0f : 0.0f);
+			st.v[k].pos[1] = y + (k == 2 ? 600.0f : 0.0f);
+			st.v[k].pos[2] = z;
+			st.v[k].uv[0] = k == 1 ? 1.0f : 0.0f;
+			st.v[k].uv[1] = k == 2 ? 1.0f : 0.0f;
+			st.v[k].rgba[0] = st.v[k].rgba[1] = st.v[k].rgba[2] = 200;
+			st.v[k].rgba[3] = 255;
+		}
+		ws.triangles.push_back(st);
+	};
+	for (int i = 0; i < 40; ++i) tri(0, 0, float(i) * 5.0f, 0);
+	tri(0, 0, 5000.0f, 1); // dirt: left alone
+	ws.worldTriangles = ws.triangles.size();
+	WorldImpostorOptions wo;
+	wo.enabled = true;
+	wo.cellCm = 1600.0f;
+	wo.minTriangles = 20;
+	wo.minHeight = 400.0f;
+	wo.tile = 16;
+	WorldImpostorStats wst;
+	buildWorldImpostors(ws, wo, wst);
+	CHECK(wst.cells == 1 && wst.textures == 1);
+	CHECK(wst.fullTriangles == 40 && wst.billboardTriangles == 8);
+	CHECK(ws.hasImpostors);
+	CHECK(ws.materials.size() == 3 && ws.materials[2].impostor);
+	CHECK(ws.images.size() == 1);
+	CHECK(ws.triangles.size() == 49);
+	int fullLod = 0, farLod = 0;
+	for (size_t i = 0; i < 41; ++i) {
+		if (ws.triangles[i].lod == 1) ++fullLod;
+		if (ws.triangles[i].lod == 2) ++farLod;
+	}
+	CHECK(fullLod == 40 && farLod == 0);
+	CHECK(ws.triangles[40].lod == 0); // dirt untouched
+	for (size_t i = 41; i < 49; ++i) CHECK(ws.triangles[i].lod == 2);
+	CHECK(ws.triangles[41].material == 2);
 }
 
 static void testHash() {
@@ -5162,7 +5306,7 @@ static void testSky() {
 static void testInhabitants() {
 	SrcScript script;
 	buildSyntheticScript(script);
-	const auto bake = [&](const std::string& path, const BakeScripts& scripts, BakeResult* result = nullptr) {
+	const auto bake = [&](const std::string& path, const BakeScripts& scripts, BakeResult* result = nullptr, bool npcImpostor = false) {
 		std::vector<BakeWorld> worlds(2);
 		worlds[0].name = "world";
 		worlds[0].level = "WORLD.ZEN";
@@ -5182,6 +5326,8 @@ static void testInhabitants() {
 		bo.tex.quality = 0;
 		bo.threads = 2;
 		bo.quiet = true;
+		bo.npcImpostor = npcImpostor;
+		bo.npcImpostorTile = 16;
 		PakWriter writer;
 		const BakeResult r = bakeWorlds(worlds, models, scripts, bo, writer);
 		if (result) *result = r;
@@ -5197,6 +5343,30 @@ static void testInhabitants() {
 	CHECK(!baked.scriptChecked); // nothing to check a built-in script against
 
 	gfx::init();
+	// --npc-impostor: meta/npclod and one crossed-quad model per look, all loadable as models.
+	{
+		const std::string impPath = gDir + "/people_imp.pak";
+		bake(impPath, scripts, nullptr, true);
+		Pak pak;
+		CHECK(pak.open(impPath.c_str()));
+		const PakEntry* e = pak.find("meta/npclod");
+		CHECK(e != nullptr && e->type == ASSET_META && e->size >= sizeof(NpcLodHeader));
+		if (e != nullptr && e->size >= sizeof(NpcLodHeader)) {
+			std::vector<u8> blob(e->size);
+			CHECK(pak.read(*e, blob.data()));
+			NpcLodHeader h {};
+			std::memcpy(&h, blob.data(), sizeof(h));
+			CHECK(h.magic == NPCLOD_MAGIC && h.version == NPCLOD_VERSION && h.count == 6);
+			CHECK(blob.size() == sizeof(h) + size_t(h.count) * sizeof(NpcLodEntry));
+			const NpcLodEntry* rows = reinterpret_cast<const NpcLodEntry*>(blob.data() + sizeof(h));
+			for (u32 i = 0; i < h.count && i < 6; ++i) {
+				Model m;
+				CHECK(m.loadEntry(pak, rows[i].model, nullptr, true));
+				CHECK(m.hasMesh() && m.partCount() == 1);
+				CHECK(m.header().vertexCount == 8 && m.header().indexCount == 24);
+			}
+		}
+	}
 	const float dt = 1.0f / 30.0f;
 	{
 		App app;
@@ -16142,6 +16312,7 @@ int main(int argc, char** argv) {
 	             {"triggers", testTriggers},
              {"camera flight", testCameraFlight},
 	             {"vertex cache", testVertexCache},
+	             {"impostors", testImpostors},
 	             {"chunker", testChunker},
 	             {"seams", testSeams},
 	             {"math", testMath},

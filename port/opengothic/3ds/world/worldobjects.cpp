@@ -18,6 +18,9 @@
 #ifdef __3DS__
 #include "og_diag.h"
 #include "sys.h"
+#include "og_collision.h"
+#include "og_vob_collision.h"
+#include "og_loadstats.h"
 #endif
 #include <Tempest/Painter>
 #include <Tempest/Application>
@@ -65,9 +68,33 @@ WorldObjects::WorldObjects(World& owner):owner(owner){
   }
 
 WorldObjects::~WorldObjects() {
+  wakeDormant();
+  }
+
+void WorldObjects::wakeDormant(bool includeFar) {
+  dormant.drain([this](size_t i) {
+    npcArr[i]->wakeSleep();
+    });
+  if(includeFar) {
+    for(auto& n:npcArr)
+      if(n && n->isFarSleeping())
+        n->wakeSleep();
+    }
+  }
+
+void WorldObjects::checkCenter(const Npc& player) {
+  // Park only outside 71 m. With <10 m displacement every parked NPC
+  // remains outside both the AI and perception policy boundaries.
+  const auto pos = player.position();
+  if(!((pos-sleepCenter).quadLength()<1000.f*1000.f)) {
+    wakeDormant(false);
+    sleepCenter = pos;
+    }
   }
 
 void WorldObjects::load(Serialize &fin) {
+  wakeDormant();
+  bubble = {};
   {
   uint16_t v = 0;
   fin.setEntry("worlds/",fin.worldName(),"/version");
@@ -127,32 +154,102 @@ void WorldObjects::save(Serialize &fout) {
   fout.setEntry("worlds/",fout.worldName(),"/version");
   fout.write(Serialize::Version::Current);
 
-  for(size_t i=0; i<npcArr.size(); ++i)
+#ifdef __3DS__
+  PortEngine::ogDiag("save: npcs begin n=%u", unsigned(npcArr.size()));
+  uint64_t saveNpcT0 = g3::sys::timeMs();
+#endif
+  for(size_t i=0; i<npcArr.size(); ++i) {
+#ifdef __3DS__
+    if((i & 63u) == 0) {
+      PortEngine::ogDiagMem("save npcs");
+      PortEngine::ogDiag("save: npc %.0f/%u ms=%llu", (double)i, unsigned(npcArr.size()),
+                          (unsigned long long)(g3::sys::timeMs() - saveNpcT0));
+    }
+#endif
     npcArr[i]->save(fout,i,"/npc/");
+    }
+#ifdef __3DS__
+  PortEngine::ogDiag("save: npcs done ms=%llu", (unsigned long long)(g3::sys::timeMs() - saveNpcT0));
+  PortEngine::ogDiag("save: invalid begin n=%u", unsigned(npcInvalid.size()));
+#endif
   for(size_t i=0; i<npcInvalid.size(); ++i)
     npcInvalid[i]->save(fout,i,"/npc_invalid/");
+#ifdef __3DS__
+  PortEngine::ogDiag("save: invalid done");
+#endif
 
   fout.setEntry("worlds/",fout.worldName(),"/items");
   fout.write(uint32_t(itemArr.size()));
+#ifdef __3DS__
+  PortEngine::ogDiag("save: items begin n=%u", unsigned(itemArr.size()));
+#endif
   for(auto& i:itemArr)
     i->save(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: items done");
+#endif
 
   fout.setEntry("worlds/",fout.worldName(),"/mobsi");
+#ifdef __3DS__
+  PortEngine::ogDiag("save: mobsi begin n=%u", unsigned(rootVobs.size()));
+#endif
   for(auto& i:rootVobs)
     i->saveVobTree(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: mobsi done");
+#endif
 
   fout.setEntry("worlds/",fout.worldName(),"/triggerEvents");
   fout.write(uint32_t(triggerEvents.size()));
   for(auto& i:triggerEvents)
     i.save(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: triggerEvents done");
+#endif
 
   fout.setEntry("worlds/",fout.worldName(),"/routines");
   fout.write(uint32_t(routines.size()));
   for(auto& i:routines)
     i.save(fout);
+#ifdef __3DS__
+  PortEngine::ogDiag("save: routines done");
+#endif
   }
 
+#ifdef __3DS__
+extern "C" {
+uint64_t gOgNpcStageCycles[32] = {};
+uint32_t gOgNpcStageCalls[32] = {};
+uint64_t gOgNpcCounters[32] = {};
+uint64_t gOgTimerPairCycles = 0;
+uint32_t gOgTimerPairs = 0;
+uint32_t gOgNpcProfOn = 0;
+uint32_t gOgNpcProfThis = 0;
+uint32_t gOgNpcSampleCtr = 0;
+uint32_t gOgNpcSampled = 0;
+}
+namespace {
+struct WobjPerf2 {
+  double npc=0, rout=0, zone=0, inter=0, tkTrig=0, trigEvt=0, evt=0, nearBuild=0, nearTick=0, perc=0, total=0;
+  uint32_t n=0;
+  void add(double a,double b,double c,double d,double e,double f,double g,double h,double i,double j,double k) {
+    npc+=a; rout+=b; zone+=c; inter+=d; tkTrig+=e; trigEvt+=f; evt+=g; nearBuild+=h; nearTick+=i; perc+=j; total+=k; ++n;
+    if(n < 60) return;
+    const double s = 1.0/double(n);
+    PortEngine::ogDiag("runtime.wobj2 n=%u npc=%.2f rout=%.2f zone=%.2f inter=%.2f tkTrig=%.2f trigEvt=%.2f evt=%.2f nearBuild=%.2f nearTick=%.2f perc=%.2f total=%.2f",
+                       unsigned(n),npc*s,rout*s,zone*s,inter*s,tkTrig*s,trigEvt*s,evt*s,nearBuild*s,nearTick*s,perc*s,total*s);
+    *this = WobjPerf2();
+  }
+};
+WobjPerf2 gWobjPerf2;
+}
+#endif
+
 void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
+#ifdef __3DS__
+  const double pt0 = g3::sys::timeMs();
+  const auto dispatchStart = svcGetSystemTick();
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   static uint32_t dbgTick = 0;
   const uint64_t t0 = g3::sys::timeMs();
@@ -160,32 +257,252 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
   auto passive=std::move(sndPerc);
   sndPerc.clear();
 
-  bool needSort = false;
-  for(size_t i=1; i<npcArr.size(); ++i) {
-    auto& a = npcArr[i-1];
-    auto& b = npcArr[i-0];
-    if(a->handle().id>b->handle().id) {
+  using namespace PortEngine::NpcSchedule;
+  Links      links;
+  ActiveSet  active;
+  const auto now      = owner.tickCount();
+  const auto pl       = owner.player();
+  dormant.previous = dormant.now;
+  dormant.now      = now;
+  dormant.cursor   = 0;
+  if(!pl || bubble.failed || now<dormant.previous) {
+    wakeDormant();
+    } else {
+    checkCenter(*pl);
+    dormant.expire(now,[this,now](size_t i) { return npcArr[i]->expireSleep(now); });
+    }
+  bool       needSort = false;
+  for(size_t i=dormant.next(0); i<npcArr.size(); i=dormant.next(i+1)) {
+    auto& npc = *npcArr[i];
+    if(!bubble.failed && !npc.due(now))
+      active.defer(i);
+    else if(!bubble.failed)
+      npc.pinLinks(links);
+    if(!needSort && ((i>0 && npcArr[i-1]->handle().id>npc.handle().id) ||
+                     (i+1<npcArr.size() && npc.handle().id>npcArr[i+1]->handle().id))) {
       needSort = true;
-      break;
       }
     }
 
   if(needSort) {
+    wakeDormant();
     std::sort(npcArr.begin(),npcArr.end(),[](std::unique_ptr<Npc>& a, std::unique_ptr<Npc>& b){
       return a->handle().id<b->handle().id;
       });
+    active = {};
     }
 
   auto       camera  = Gothic::inst().camera();
   const bool freeCam = (camera!=nullptr && camera->isFree());
-  const auto pl      = owner.player();
+#ifdef __3DS__
+  static uint32_t profTick = 0;
+  static uint64_t prepareCycles = 0, sleepCycles = 0, sleepSamples = 0;
+  prepareCycles += svcGetSystemTick()-dispatchStart;
+  const bool profNow = ((++profTick % 60u) == 0u);
+  gOgNpcProfOn = profNow ? 1u : 0u;
+  fullWhyOn = profNow ? 1u : 0u;
+  if(profNow) {
+    gOgNpcSampleCtr = 0;
+    gOgNpcSampled   = 0;
+    for(int k=0;k<8;++k) {
+      uint64_t a = (uint64_t)svcGetSystemTick();
+      uint64_t b = (uint64_t)svcGetSystemTick();
+      gOgTimerPairCycles += b - a;
+      ++gOgTimerPairs;
+    }
+  }
+  const auto& loads      = PortEngine::loadStats();
+  const auto  man0       = loads.manSamples;
+  const auto  hdr0       = loads.manOpen;
+  costs = {};
+  costs.enabled = bubble.observed==240;
+#endif
+  uint32_t predicted = 0, deferred = 0, woken = 0;
+  uint32_t skipped = 0;
+  const auto farPlPos = pl!=nullptr ? pl->position() : Tempest::Vec3();
   for(size_t i=0; i<npcArr.size(); ++i) {
+    const auto next = std::min(dormant.next(i),npcArr.size());
+    skipped += uint32_t(next-i);
+    if(next==npcArr.size())
+      break;
+    i = next;
+    dormant.cursor = i+1;
     auto& npc = *npcArr[i];
-    uint64_t d = (pl==&npc ? dtPlayer : dt);
+    const uint64_t d = (pl==&npc ? dtPlayer : dt);
     if(freeCam && pl==&npc)
       continue;
-    npc.tick(d);
+    if(pl==nullptr || bubble.failed) {
+      npc.tick(d);
+      continue;
+      }
+    const bool linked = links.contains(&npc);
+    const float plD2 = (npc.position() - farPlPos).quadLength();
+    if(npc.isFarSleeping()) {
+      if(!linked && plD2 >= 3000.f * 3000.f) {
+        checkCenter(*pl);
+        continue;
+        }
+      npc.wakeSleep();
+      }
+    const bool observe = bubble.observed < 240;
+    if(!observe && plD2 > 6000.f * 6000.f && npc.farSleepEligible(linked, *pl)) {
+      if(npc.enterFarSleep()) {
+        checkCenter(*pl);
+        continue;
+        }
+      }
+    if(!active.active(i)) {
+#ifdef __3DS__
+      const auto start = ((i + profTick) % 32 == 0) ? svcGetSystemTick() : 0;
+#endif
+      const bool slept = npc.resumeSleep(d,linked);
+#ifdef __3DS__
+      if(start!=0) {
+        sleepCycles += svcGetSystemTick() - start;
+        ++sleepSamples;
+        }
+#endif
+      if(slept) {
+        npc.park(dormant,i,sleepCenter);
+        ++predicted;
+        ++deferred;
+        continue;
+        }
+      ++woken;
+      }
+    npc.updateBand(*pl);
+    auto       work    = observe ? npc.bubbleWork(d, linked, false) : Work::Full;
+    const auto actual  = npc.tick(d);
+    if(actual==Work::Full && profNow) {
+      npc.bubbleWork(d,linked,false);
+      const float d2 = (npc.position() - pl->position()).quadLength();
+      const int band = d2 < 3000.f*3000.f ? 0 : (d2 < 6000.f*6000.f ? 1 : (d2 < 7100.f*7100.f ? 2 : 3));
+      ++fullDist[band];
+      }
+    checkCenter(*pl);
+    npc.pinLinks(links);
+    if(!observe && bubble.enabled(actual))
+      work = npc.bubbleWork(d, linked, true);
+    if(work!=Work::Full) {
+      ++predicted;
+      bubble.verify(work,actual);
+      if(bubble.enabled(work))
+        npc.schedule(work);
+      if(bubble.failed) {
+        wakeDormant();
+        PortEngine::ogDiag("runtime.bubble mismatch id=%d expected=%u actual=%u",
+                           int(npc.handle().id),unsigned(work),unsigned(actual));
+        }
+      }
     }
+  dormant.cursor = Dormant::capacity;
+  bubble.finishTick();
+#ifdef __3DS__
+  gOgNpcCounters[27] += skipped;
+  gOgNpcCounters[30] += skipped;
+  costs.enabled = false;
+  const double npcMs = g3::sys::timeMs()-pt0;
+  if(npcMs>=35 && costs.peak!=0) {
+    PortEngine::ogDiag("runtime.npcslow ms=%.2f id=%d command=%d peak=%.2f action=%.2f man=%.2f hdr=%.2f",
+                       npcMs, costs.peakNpc, costs.peakStage, double(costs.peak) / 268000.0,
+                       double(costs.cycles[9]) / 268000.0, loads.manSamples.ms - man0.ms,
+                       loads.manOpen.ms - hdr0.ms);
+    }
+  static uint32_t candidates = 0, bypassed = 0, visits = 0, lateWake = 0, parked = 0;
+  parked += skipped;
+  lateWake   += woken;
+  candidates += predicted;
+  bypassed   += deferred;
+  visits     += uint32_t(npcArr.size());
+  gOgNpcProfOn = 0;
+  gOgNpcProfThis = 0;
+  if(profNow) {
+    const double ovh = gOgTimerPairs ? double(gOgTimerPairCycles)/double(gOgTimerPairs) : 0.0;
+    const double scale = gOgNpcSampled ? (double(gOgNpcSampleCtr)/double(gOgNpcSampled))/268000.0 : 0.0;
+    const double guard = sleepSamples ? double(sleepCycles) / double(sleepSamples) - ovh : 0.0;
+    PortEngine::ogDiag("runtime.dispatch prepare=%.3f sleepEstimate=%.3f samples=%u deep=%u",
+                       double(prepareCycles) / (60 * 268000.), guard * double(bypassed + lateWake) / (60 * 268000.),
+                       unsigned(sleepSamples),unsigned(parked/60));
+    PortEngine::ogDiag("runtime.park try=%u dry=%u barrier=%u idle=%u policy=%u still=%u trans=%u near=%u busy=%u ok=%u",
+                       unsigned(parkStats[0]/60), unsigned(parkStats[1]/60), unsigned(parkStats[2]/60),
+                       unsigned(parkStats[3]/60), unsigned(parkStats[4]/60), unsigned(parkStats[5]/60),
+                       unsigned(parkStats[6]/60), unsigned(parkStats[7]/60), unsigned(parkStats[8]/60),
+                       unsigned(parkStats[9]/60));
+    PortEngine::ogDiag("runtime.why linked=%u player=%u down=%u attack=%u talk=%u target=%u look=%u go=%u unused=%u cast=%u queue=%u unstarted=%u loop=%u routine=%u noanim=%u events=%u script=%u trans=%u mob=%u unknown=%u move=%u",
+                       unsigned(fullWhy[0]), unsigned(fullWhy[1]), unsigned(fullWhy[2]), unsigned(fullWhy[3]),
+                       unsigned(fullWhy[4]), unsigned(fullWhy[5]), unsigned(fullWhy[6]), unsigned(fullWhy[7]),
+                       unsigned(fullWhy[8]), unsigned(fullWhy[9]), unsigned(fullWhy[10]), unsigned(fullWhy[11]),
+                       unsigned(fullWhy[12]), unsigned(fullWhy[13]), unsigned(fullWhy[14]), unsigned(fullWhy[15]),
+                       unsigned(fullWhy[16]), unsigned(fullWhy[17]), unsigned(fullWhy[18]), unsigned(fullWhy[19]),
+                       unsigned(fullWhy[20]));
+    for(auto& v : fullWhy) v = 0;
+    PortEngine::ogDiag("runtime.fullwhy bands=%u/%u/%u/%u skip mob=%u flags=%u nocol=%u mov=%u slide=%u stable=%u pos=%u y=%u cw=%u water=%u anim=%u",
+                       unsigned(fullDist[0]), unsigned(fullDist[1]), unsigned(fullDist[2]), unsigned(fullDist[3]),
+                       unsigned(skipWhy[0]), unsigned(skipWhy[1]), unsigned(skipWhy[2]), unsigned(skipWhy[3]),
+                       unsigned(skipWhy[4]), unsigned(skipWhy[5]), unsigned(skipWhy[6]), unsigned(skipWhy[7]),
+                       unsigned(skipWhy[8]), unsigned(skipWhy[9]), unsigned(skipWhy[10]));
+    for(auto& v : skipWhy) v = 0;
+    for(auto& v : fullDist) v = 0;
+    fullWhyOn = 0;
+    for(auto& v : parkStats) v = 0;
+    prepareCycles = sleepCycles = sleepSamples = 0;
+    PortEngine::ogDiag("runtime.bubble observed=%u verified=%u failed=%u candidates=%u bypass=%u full=%u lateWake=%u",
+                       unsigned(bubble.observed),unsigned(bubble.verified),unsigned(bubble.failed),
+                       unsigned((candidates+parked)/60),unsigned((bypassed+parked)/60),
+                       unsigned((visits-bypassed-parked)/60),unsigned(lateWake/60));
+    candidates = bypassed = visits = lateWake = parked = 0;
+    PortEngine::ogDiag("runtime.npcprof sampled=%u ovh=%.1f", unsigned(gOgNpcSampled), ovh);
+    if(auto* cc = owner.physic() ? owner.physic()->collisionCachePtr() : nullptr) {
+      PortEngine::ogDiag("runtime.colstat reads=%llu bytes=%llu evict=%llu hit=%llu miss=%llu solid=%llu water=%llu mixed=%llu skip=%llu cached=%llu",
+        (unsigned long long)cc->readCalls(), (unsigned long long)cc->readBytes(),
+        (unsigned long long)cc->evictionCount(), (unsigned long long)cc->cacheHits(),
+        (unsigned long long)cc->cacheMisses(), (unsigned long long)cc->missSolidOnly(),
+        (unsigned long long)cc->missWaterOnly(), (unsigned long long)cc->missMixed(),
+        (unsigned long long)cc->layerSkipped(), (unsigned long long)cc->cachedBytes());
+    }
+    if(auto* vc = owner.physic() ? owner.physic()->vobCollisionPtr() : nullptr) {
+      PortEngine::ogDiag("runtime.vobcache reads=%llu bytes=%llu evict=%llu hit=%llu miss=%llu cached=%llu",
+        (unsigned long long)vc->kindReads(), (unsigned long long)vc->kindBytesRead(),
+        (unsigned long long)vc->kindEvictions(), (unsigned long long)vc->kindHits(),
+        (unsigned long long)vc->kindMisses(), (unsigned long long)vc->cachedKindBytes());
+    }
+    for(int base=0; base<30; base+=6) {
+      char line[512]; int n=0;
+      n += snprintf(line+n,sizeof(line)-size_t(n),"runtime.npcst%d", base/6);
+      for(int k=0;k<6 && base+k<30;++k) {
+        const int id=base+k;
+        double c = double(gOgNpcStageCycles[id]);
+        if(gOgNpcStageCalls[id]>0) {
+          double sub = ovh*double(gOgNpcStageCalls[id]);
+          if(c>sub) c-=sub; else c=0;
+        }
+        n += snprintf(line+n,sizeof(line)-size_t(n)," s%d=%.2f/%u", id, c*scale, unsigned(gOgNpcStageCalls[id]));
+      }
+      PortEngine::ogDiag("%s", line);
+    }
+    PortEngine::ogDiag("runtime.npccnt w=%llu go=%llu atk=%llu look=%llu mv=%llu ai=%llu idle=%llu ev=%llu tr=%llu dead=%llu mvc=%llu stay=%llu full=%llu trymv=%llu drop=%llu wat=%llu hcol=%llu landcap=%llu rayd=%llu wsurf=%llu skip=%llu",
+      (unsigned long long)(gOgNpcCounters[0]/60), (unsigned long long)(gOgNpcCounters[1]/60),
+      (unsigned long long)(gOgNpcCounters[2]/60), (unsigned long long)(gOgNpcCounters[3]/60),
+      (unsigned long long)(gOgNpcCounters[4]/60), (unsigned long long)(gOgNpcCounters[5]/60),
+      (unsigned long long)(gOgNpcCounters[6]/60), (unsigned long long)(gOgNpcCounters[7]/60),
+      (unsigned long long)(gOgNpcCounters[8]/60), (unsigned long long)(gOgNpcCounters[9]/60),
+      (unsigned long long)(gOgNpcCounters[11]/60), (unsigned long long)(gOgNpcCounters[12]/60),
+      (unsigned long long)(gOgNpcCounters[13]/60), (unsigned long long)(gOgNpcCounters[14]/60),
+      (unsigned long long)(gOgNpcCounters[15]/60), (unsigned long long)(gOgNpcCounters[16]/60),
+      (unsigned long long)(gOgNpcCounters[17]/60), (unsigned long long)(gOgNpcCounters[18]/60),
+      (unsigned long long)(gOgNpcCounters[19]/60), (unsigned long long)(gOgNpcCounters[20]/60),
+      (unsigned long long)(gOgNpcCounters[30]/60));
+    PortEngine::ogDiag("runtime.schedule barrier=%u loopWait=%u sleeping=%u active=%u stationaryDeferred=%u",
+      unsigned(gOgNpcCounters[26]/60),unsigned(gOgNpcCounters[27]/60),
+      unsigned(gOgNpcCounters[28]/60),unsigned(gOgNpcCounters[29]/60),unsigned(gOgNpcCounters[30]/60));
+    for(auto& v : gOgNpcStageCycles) v = 0;
+    for(auto& v : gOgNpcStageCalls) v = 0;
+    for(auto& v : gOgNpcCounters) v = 0;
+    gOgTimerPairCycles = 0;
+    gOgTimerPairs = 0;
+  }
+  const double ptNpc = g3::sys::timeMs();
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   const uint64_t tNpc = g3::sys::timeMs();
 #endif
@@ -197,6 +514,9 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
       i.curState = s;
       }
     }
+#ifdef __3DS__
+  const double ptRout = g3::sys::timeMs();
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   const uint64_t tRoutines = g3::sys::timeMs();
 #endif
@@ -207,24 +527,38 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
 
   for(CollisionZone* z:collisionZn)
     z->tick(dt);
+#ifdef __3DS__
+  const double ptZone = g3::sys::timeMs();
+#endif
 
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   { OgProf _p(20);
   for(auto& i:interactiveObj)
-    i->tick(dt);
+    if(i->needsTick())
+      i->tick(dt);
   }
 #else
   for(auto& i:interactiveObj)
-    i->tick(dt);
+    if(i->needsTick())
+      i->tick(dt);
+#endif
+#ifdef __3DS__
+  const double ptInter = g3::sys::timeMs();
 #endif
 
   for(auto i:triggersTk)
     i->tick(dt);
+#ifdef __3DS__
+  const double ptTkTrig = g3::sys::timeMs();
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   const uint64_t tTrig = g3::sys::timeMs();
 #endif
 
   tickTriggers(dt);
+#ifdef __3DS__
+  const double ptTrigEvt = g3::sys::timeMs();
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   const uint64_t tEvt = g3::sys::timeMs();
 #endif
@@ -243,16 +577,26 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
       ++i;
       }
     }
+#ifdef __3DS__
+  const double ptEvt = g3::sys::timeMs();
+#endif
 
   npcNear.clear();
+  npcAnimNear.clear();
   //const int   PERC_DIST_INTERMEDIAT = 1000;
   const float nearDist              = 3000*3000;
   const float farDist               = 6000*6000;
+  const float animDist              = 5000.f*5000.f;
 
   auto cpos  = camera!=nullptr ? camera->originLwc() : Vec3();
   auto plPos = pl!=nullptr ? pl->position() : cpos;
-  for(auto& i:npcArr) {
+  if(pl)
+    checkCenter(*pl);
+  for(size_t index=dormant.next(0); index<npcArr.size(); index=dormant.next(index+1)) {
+    auto& i = npcArr[index];
     float dist = (i->position()-plPos).quadLength();
+    if(dist<animDist)
+      npcAnimNear.push_back(uint32_t(index));
     if(dist<nearDist){
       npcNear.push_back(i.get());
       if(i.get()!=pl)
@@ -267,12 +611,23 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
     // if(i.get()!=pl)
     //   i->setProcessPolicy(NpcProcessPolicy::AiFar2);
     }
+#ifdef __3DS__
+  const double ptNearBuild = g3::sys::timeMs();
+#endif
   tickNear(dt);
+#ifdef __3DS__
+  const double ptNear = g3::sys::timeMs();
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   const uint64_t tNear = g3::sys::timeMs();
 #endif
 
   if(pl==nullptr) {
+#ifdef __3DS__
+    gWobjPerf2.add(ptNpc-pt0, ptRout-ptNpc, ptZone-ptRout, ptInter-ptZone, ptTkTrig-ptInter,
+                   ptTrigEvt-ptTkTrig, ptEvt-ptTrigEvt, ptNearBuild-ptEvt, ptNear-ptNearBuild,
+                   0, ptNear-pt0);
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
     PortEngine::ogDiag("runtime.wobj tick=%u npc=%llu rout=%llu inter=%llu trig=%llu evt=%llu rest=%llu near=%llu perc=0",
                        unsigned(dbgTick), (unsigned long long)(tNpc - t0),
@@ -299,6 +654,12 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
         passivePerceptionProcess(r, *ptr, *pl);
       }
     }
+#ifdef __3DS__
+  const double ptEnd = g3::sys::timeMs();
+  gWobjPerf2.add(ptNpc-pt0, ptRout-ptNpc, ptZone-ptRout, ptInter-ptZone, ptTkTrig-ptInter,
+                 ptTrigEvt-ptTkTrig, ptEvt-ptTrigEvt, ptNearBuild-ptEvt, ptNear-ptNearBuild,
+                 ptEnd-ptNear, ptEnd-pt0);
+#endif
 #if defined(__3DS__) && defined(G3DS_OG_PROFILE)
   const uint64_t tEnd = g3::sys::timeMs();
   PortEngine::ogDiag("runtime.wobj tick=%u npc=%llu rout=%llu inter=%llu trig=%llu evt=%llu rest=%llu near=%llu perc=%llu",
@@ -393,6 +754,10 @@ Npc* WorldObjects::insertPlayer(std::unique_ptr<Npc> &&npc, std::string_view at)
     if(p)
       pos=p;
     }
+#ifdef __3DS__
+  PortEngine::ogDiag("player spawn: marker=%.1f,%.1f,%.1f groundY=%.1f",
+                     pos->position().x,pos->position().y,pos->position().z,pos->groundPos.y);
+#endif
   npc->setPosition  (pos->groundPos  );
   npc->setDirection (pos->direction());
   npc->attachToPoint(pos);
@@ -405,6 +770,7 @@ std::unique_ptr<Npc> WorldObjects::takeNpc(const Npc* ptr) {
   for(size_t i=0; i<npcArr.size(); ++i){
     auto& npc=*npcArr[i];
     if(&npc==ptr){
+      wakeDormant();
       auto ret=std::move(npcArr[i]);
       npcArr.erase(npcArr.begin() + int32_t(i));
       return ret;
@@ -425,12 +791,70 @@ void WorldObjects::removeNpc(Npc& npc) {
   }
 
 void WorldObjects::tickNear(uint64_t /*dt*/) {
+#ifdef __3DS__
+  static bool dbgNear = false;
+  if(!dbgNear) {
+    dbgNear = true;
+    PortEngine::ogDiag("runtime.near npc=%zu zones=%zu", npcNear.size(), collisionZn.size());
+  }
+#endif
+  // One coarse cell covers the near list (normally within 3000 of the player).
+  // Retain original indices: callbacks can append zones or leave null slots.
+  constexpr float cellRadius = 8192.f;
+  size_t          candidates[128];
+  size_t          count = 0;
+  Vec3            center;
+  bool            dirty    = true;
+  bool            overflow = false;
   for(Npc* i:npcNear) {
-    // note collisionZn might be changed by callbacks - need to be careful
-    for(size_t r=0; r<collisionZn.size(); ++r) {
+    // Hoist the NPC bounds out of the zone loop. Callbacks can move the NPC,
+    // so refresh them after an intersection before checking later zones.
+    auto prepare = [i](Tempest::Vec3& p, Tempest::Vec3& sz) {
+      p  = i->centerPosition();
+      sz = Tempest::Vec3(0);
+      if(const Tempest::Vec3* bbox = i->bBox()) {
+        sz = (bbox[1]-bbox[0])*0.5f;
+        p += (bbox[1]+bbox[0])*0.5f;
+        }
+      };
+    Tempest::Vec3 p, sz;
+    prepare(p,sz);
+    if(dirty) {
+      center   = p;
+      count    = 0;
+      dirty    = false;
+      overflow = false;
+      for(size_t r=0; r<collisionZn.size(); ++r) {
+        auto* z = collisionZn[r];
+        if(z == nullptr || !z->overlapsXZ(center, cellRadius))
+          continue;
+        if(count==std::size(candidates)) {
+          overflow = true;
+          break;
+          }
+        candidates[count++] = r;
+        }
+      }
+    // Capsules use the NPC's X extent for both axes. Leave a margin for
+    // roundoff and use the exact scan for outliers and crowded cells.
+    const float extent  = std::max(std::fabs(sz.x), std::fabs(sz.z));
+    bool        indexed = !overflow && std::fabs(p.x - center.x) + extent < cellRadius - 1.f &&
+                          std::fabs(p.z - center.z) + extent < cellRadius - 1.f;
+    for(size_t k=0; k<(indexed ? count : collisionZn.size()); ++k) {
+      const size_t   r = indexed ? candidates[k] : k;
       CollisionZone* z = collisionZn[r];
-      if(z!=nullptr && z->checkPos(*i))
+      if(z!=nullptr && z->checkPosPrepared(p,sz)) {
+        const auto& inside = z->intersections();
+        if(std::find(inside.begin(), inside.end(), i) != inside.end())
+          continue;
+        // A new intersection can move any zone or NPC. Finish this NPC
+        // against the live array, then rebuild for the next one.
+        dirty   = true;
+        indexed = false;
+        k       = r;
         z->onIntersect(*i);
+        prepare(p,sz);
+        }
       }
     }
   }
@@ -560,12 +984,39 @@ void WorldObjects::detectNpc(const float x, const float y, const float z,
 
 void WorldObjects::detectItem(const float x, const float y, const float z,
                               const float r, const std::function<void(Item&)>& f) {
-  float maxDist=r*r;
+  const Vec3 p{x,y,z};
+  const float maxDist=r*r;
+#ifdef __3DS__
+  // Use the resident spatial tree; the callback still applies the exact
+  // original radius test so the result set is unchanged.
+  items.find(p,r,[&](Item& i){
+    if((i.position()-p).quadLength()<maxDist)
+      f(i);
+    });
+#else
   for(auto& i:itemArr) {
-    auto qDist = (i->position()-Vec3(x,y,z)).quadLength();
+    auto qDist = (i->position()-p).quadLength();
     if(qDist<maxDist)
       f(*i);
     }
+#endif
+  }
+
+void WorldObjects::detectInteractive(const float x, const float y, const float z,
+                                     const float r, const std::function<void(Interactive&)>& f) {
+  const Vec3 p{x,y,z};
+  const float maxDist=r*r;
+#ifdef __3DS__
+  interactiveObj.find(p,r,[&](Interactive& i){
+    if((i.position()-p).quadLength()<maxDist)
+      f(i);
+    });
+#else
+  for(auto& i:interactiveObj) {
+    if((i->position()-p).quadLength()<maxDist)
+      f(*i);
+    }
+#endif
   }
 
 void WorldObjects::addTrigger(AbstractTrigger* tg) {
@@ -1027,6 +1478,7 @@ void WorldObjects::passivePerceptionProcess(PerceptionMsg& msg, Npc& npc, Npc& p
   }
 
 void WorldObjects::resetPositionToTA() {
+  wakeDormant();
   for(auto& r:routines)
     r.curState = 0;
 

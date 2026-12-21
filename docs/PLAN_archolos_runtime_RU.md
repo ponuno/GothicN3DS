@@ -1,5 +1,8 @@
 # Архолос на New 3DS: план работ для агента
 
+**Продолжение после запуска с динамическими VOB:** [план оптимизации до 60 FPS](PLAN_archolos_60fps_RU.md).
+Актуальные пути стенда, порядок замеров и критерии приёмки приведены там.
+
 Срез исходников: `d05c124` **плюс незакоммиченные правки и новые файлы**.
 Продолжение [исходного задания](HANDOFF_archolos_3ds_RU.md). Старое падение при
 разборе меша уже пройдено. Текущий блокер — `std::bad_alloc` на первом тике
@@ -377,6 +380,26 @@ Remove-Item Env:G3DS_OG_BAKE_COLLISION, Env:G3DS_OG_VERIFY_COLLISION
 печатает результат; exit 0 недостаточно. Если исходный ZEN не найден, сверить
 данные мода и VFS, не принимать пустой bake.
 
+### Бинарный кэш дерева объектов
+
+Для ASCII ZEN с разделами `MeshAndBsp` → `VobTree` создать дополнительный
+файл из того же архива, который попал в `data.pak`. Пример для Архолоса:
+
+```powershell
+cmake --build $b --target g3ds-og-vbt
+& "$b\port\opengothic\g3ds-og-vbt.exe" "$game\Data\KM_Worlds.mod" ARCHOLOS_MAINLAND.ZEN 2 "$b\archolos_mainland.vbt"
+if ($LASTEXITCODE -ne 0) { throw 'VobTree bake failed' }
+Copy-Item "$b\archolos_mainland.vbt" "$b\azahar-g3-bvh\user\sdmc\3ds\gothic3ds\collision\"
+```
+
+Число `2` — версия формата игры (G1: `1`). Утилита записывает поля,
+прочитанные ZenKit, с исходными индексами объектов. Перед записью файла
+она повторно разбирает бинарное дерево и сравнивает байты повторной записи.
+В порте кэш опционален: до создания объектов проверяются версия, смещение,
+размер и CRC32 данных кэша и исходного раздела. Проверить `world vbt source=binary`
+и `world vobs streamed roots=41` в `g3og.log`. `source=zen` означает обычный
+разбор исходного мира. Файл `.vbt` не заменяет `.vbs`, `.col` или `.wp`.
+
 Azahar: каталог `build-og/azahar-g3-bvh/user/sdmc/3ds/gothic3ds/`.
 `build-og/archolos_data.pak` → `data.pak`, `build-og/archolos_legacy.pak` →
 `legacy.pak`, `collision/archolos_mainland.col`, `mod.txt`, `world.txt`,
@@ -384,6 +407,19 @@ Azahar: каталог `build-og/azahar-g3-bvh/user/sdmc/3ds/gothic3ds/`.
 `%LOCALAPPDATA%\Temp\opencode\run_archolos_diag.ps1` **убивает процесс
 после tick=4 или ошибки**. Для длинного прогона использовать отдельный
 запуск с проверкой реально представленных кадров, таймаута и ошибок.
+
+## Регрессия: корабль → берег (Q101)
+
+1. Стартовый `zCVobStartpoint` с именем `START_KM` находится в трюме.
+   Герой на полу `Y≈-1888`, в Legacy используется `HUM_HEAD_MARVIN`, лицо 213.
+2. В разговоре капитана с Йорном и Тимо проверить смену говорящего,
+   возврат внешности и экипировки, отсутствие `_TRIA_Copy: Invalid NPC`.
+3. После прыжка герой переносится к `PART_13_START`. Для `Npc_GetDistToWP`
+   нужен **узел WayNet** `START_KM` у берега, даже когда первым в индексе
+   стоит одноимённый стартовый маркер. Ожидается около 26 м, а до каждого
+   `Q101_BLOCKPATH_01..03` — более 12,5 м. Должно вернуться управление.
+   Если узел не найден, дистанция `INT_MAX` превышает порог 95 м:
+   `EVENTSMANAGER_Q101` вызывает `PlayVideo("FishFood.BIK")` и `ExitSession`.
 
 ## Формат отчёта при каждой передаче
 

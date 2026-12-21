@@ -880,8 +880,9 @@ struct OpenGothicPresenter::Impl {
 		std::vector<g3::WorldVertex>().swap(mergeVerts);
 		std::vector<uint16_t>().swap(mergeIndices);
 		cache.clear();
-		cache.rehash(0);
-		cache.reserve(512);
+		// Reset is also used during low-memory recovery. Release the bucket
+		// array without allocating a replacement until the next draw.
+		decltype(cache){}.swap(cache);
 		cachedWorld = nullptr;
 		cacheBytes = 0;
 		terrainRevisionKey = 0;

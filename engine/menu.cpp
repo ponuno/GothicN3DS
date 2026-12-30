@@ -84,15 +84,28 @@ const char* const kShadowNotes[] = {"Без теней под ногами", "К
 // issue #2: saving and loading next to "continue", as the original's menu has them near the top.
 const Item kMain[] = {
     {"Продолжить", ACTION, nullptr, nullptr, 0, 0, 0, nullptr, MENU_CLOSED, nullptr, nullptr},
+#ifdef G3DS_RG52
+    {"Сохранить игру", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_SAVE, nullptr, nullptr},
+    {"Загрузить игру", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_LOAD, nullptr, nullptr},
+#else
     {"Сохранить игру", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_SAVE, "10 ячеек; быстро — R + START в игре", nullptr},
     {"Загрузить игру", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_LOAD, "Быстрая загрузка — R + SELECT в игре", nullptr},
+#endif
     {"Графика", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_GRAPHICS, "Дальность и набор графики", nullptr},
     {"Игра", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_GAME, "Бой и предметы", nullptr},
     {"Управление", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_CONTROLS, "Схема, камера", nullptr},
+#ifdef G3DS_RG52
+    {"Интерфейс", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_INTERFACE, "Язык, подсказки", nullptr},
+#else
     {"Интерфейс", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_INTERFACE, "Язык, подсказки, нижний экран", nullptr},
+#endif
     {"Звук", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_SOUND, "Громкость", nullptr},
+#ifdef G3DS_RG52
+    {"Выйти из игры", ACTION, nullptr, nullptr, 0, 0, 0, nullptr, MENU_EXIT, nullptr, nullptr},
+#else
     {"Отладка", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_DEBUG, nullptr, nullptr},
     {"Выйти в Homebrew Launcher", ACTION, nullptr, nullptr, 0, 0, 0, nullptr, MENU_EXIT, "Позиция и настройки сохранятся", nullptr},
+#endif
 };
 // fix223: the Graphics page holds the draw distance and the set; every single value is on Graphics+.
 const Item kGraphics[] = {
@@ -124,14 +137,20 @@ const Item kInterface[] = {
     {"Шрифт", CHOICE, &Settings::interfaceFont, kFonts, 2, 0, 0, nullptr, 0, "Буквы слиплись — выберите «Встроенный»", nullptr},
     {"Интерфейс в игре", TOGGLE, &Settings::hud, nullptr, 0, 0, 0, nullptr, 0, "Здоровье, цель, подсказки", nullptr},
     {"Показывать FPS", TOGGLE, &Settings::showFps, nullptr, 0, 0, 0, nullptr, 0, "Счётчик кадров сверху справа", nullptr},
+#ifndef G3DS_RG52
     {"Нижний экран", CHOICE, &Settings::report, kBottom, 2, 0, 0, nullptr, 0, "Отчёт: цифры для проверки", nullptr},
+#endif
 };
 // The start menu's "options" (the original's MENU_OPTIONS): the settings' pages.
 const Item kOptions[] = {
     {"Графика", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_GRAPHICS, "Дальность и набор графики", nullptr},
     {"Игра", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_GAME, "Бой и предметы", nullptr},
     {"Управление", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_CONTROLS, "Схема, камера", nullptr},
+#ifdef G3DS_RG52
+    {"Интерфейс", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_INTERFACE, "Язык, подсказки", nullptr},
+#else
     {"Интерфейс", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_INTERFACE, "Язык, подсказки, нижний экран", nullptr},
+#endif
     {"Звук", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_SOUND, "Громкость", nullptr},
 };
 const Item kSound[] = {
@@ -141,8 +160,10 @@ const Item kSound[] = {
     {"Гром Барьера", CHOICE, &Settings::barrierThunder, kBarrierThunder, 5, 0, 0, nullptr, 0, nullptr, kBarrierThunderNotes},
 };
 const Item kGfxPlus[] = {
+#ifndef G3DS_RG52
     {"Частота кадров", CHOICE, &Settings::frameRate, kFrames, 3, 0, 0, nullptr, 0, nullptr, kFrameNotes},
     {"Экран", CHOICE, &Settings::stereo, kScreen, 3, 0, 0, nullptr, 0, "Ползунок 3D или 800x240; после перезапуска", nullptr},
+#endif
     {"Сглаживание", CHOICE, &Settings::antialias, kAntialias, 3, 0, 0, nullptr, 0, nullptr, kAntialiasNotes},
     {"Мелкие и средние объекты", CHOICE, &Settings::objects, kObjects, 3, 0, 0, nullptr, 0, nullptr, kObjectNotes},
     {"Густота мелких объектов", CHOICE, &Settings::density, kDensity, 3, 0, 0, nullptr, 0, nullptr, kDensityNotes},
@@ -169,7 +190,9 @@ const Item kGfxPlus[] = {
     {"Видимость", TOGGLE, &Settings::visibility, nullptr, 0, 0, 0, nullptr, 0, "Не рисовать скрытое стенами (мир с --vis)", nullptr},
     {"Чтение наперёд", TOGGLE, &Settings::readAhead, nullptr, 0, 0, 0, nullptr, 0, "Модели и чанки читаются с карты заранее", nullptr},
     {"Доворот кадра", TOGGLE, &Settings::reproject, nullptr, 0, 0, 0, nullptr, 0, "Старый кадр довёрнут, пока ждём новый", nullptr},
+#ifndef G3DS_RG52
     {"Экспериментально", PAGE, nullptr, nullptr, 0, 0, 0, nullptr, Menu::PAGE_EXPERIMENTAL, "Разгон экрана: 40 Гц, 80 Гц. Риск!", nullptr},
+#endif
     {"Сбросить графику", ACTION, nullptr, nullptr, 0, 0, 0, nullptr, MENU_RESET_GRAPHICS, "Набор «Скорость», дальность 120 м", nullptr},
 };
 const Item kDebug[] = {

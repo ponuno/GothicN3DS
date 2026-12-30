@@ -53,22 +53,41 @@ void AiQueue::load(Serialize& fin) {
   }
 
 void AiQueue::clear() {
-  aiActions.clear();
+  std::vector<AiAction>().swap(aiActions);
+  head = 0;
+  }
+
+void AiQueue::compact() {
+  const size_t live = aiActions.size() - head;
+  if(live==0) {
+    if(aiActions.capacity() > 4)
+      std::vector<AiAction>().swap(aiActions);
+    else
+      aiActions.clear();
+    head = 0;
+    return;
+    }
+  if(aiActions.capacity() <= 8 || live * 4 > aiActions.capacity())
+    return;
+  std::vector<AiAction> next;
+  next.reserve(live);
+  for(size_t i=head; i<aiActions.size(); ++i)
+    next.push_back(std::move(aiActions[i]));
+  aiActions.swap(next);
   head = 0;
   }
 
 void AiQueue::pushBack(AiAction&& a) {
   if(aiActions.size()>head) {
     if(aiActions.back().act==AI_LookAtNpc && a.act==AI_LookAtNpc) {
-      aiActions.back() = a;
+      aiActions.back() = std::move(a);
       return;
       }
     }
   if(head==aiActions.size()) {
-    aiActions.clear();
-    head = 0;
+    compact();
     }
-  aiActions.push_back(a);
+  aiActions.push_back(std::move(a));
   }
 
 void AiQueue::pushFront(AiQueue::AiAction&& a) {
@@ -77,9 +96,9 @@ void AiQueue::pushFront(AiQueue::AiAction&& a) {
     assert(a.s1.empty());
     }
   if(head>0) {
-    aiActions[--head] = a;
+    aiActions[--head] = std::move(a);
     } else {
-    aiActions.insert(aiActions.begin(), a);
+    aiActions.insert(aiActions.begin(), std::move(a));
     }
   }
 
@@ -87,10 +106,7 @@ AiQueue::AiAction AiQueue::pop() {
   auto act = std::move(aiActions[head]);
   aiActions[head] = AiAction();
   ++head;
-  if(head==aiActions.size()) {
-    aiActions.clear();
-    head = 0;
-    }
+  compact();
   return act;
   }
 
@@ -459,5 +475,27 @@ AiQueue::AiAction AiQueue::aiPrintScreen(int time, std::string_view font, int x,
   a.s0     = msg;
   a.i2     = time;
   a.s1     = font;
+  return a;
+  }
+
+AiQueue::AiAction AiQueue::aiSndPlay(std::string_view sound) {
+  AiAction a;
+  a.act = AI_SndPlay;
+  a.s0  = sound;
+  return a;
+  }
+
+AiQueue::AiAction AiQueue::aiSndPlay3D(Npc* origin, std::string_view sound) {
+  AiAction a;
+  a.act    = AI_SndPlay3D;
+  a.target = origin;
+  a.s0     = sound;
+  return a;
+  }
+
+AiQueue::AiAction AiQueue::aiShootAt(Npc* target) {
+  AiAction a;
+  a.act    = AI_ShootAt;
+  a.target = target;
   return a;
   }

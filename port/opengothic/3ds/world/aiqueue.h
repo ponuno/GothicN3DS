@@ -12,6 +12,13 @@ class Item;
 class WayPoint;
 class Serialize;
 
+// Port-only actions for externals that OpenGothic does not implement
+// (AI_Snd_Play, AI_Snd_Play3D, AI_ShootAt). Values are appended after the
+// upstream Action enum so existing saves keep their action numbers.
+inline constexpr Action AI_SndPlay    = static_cast<Action>(uint32_t(AI_TurnAway)+1);
+inline constexpr Action AI_SndPlay3D  = static_cast<Action>(uint32_t(AI_TurnAway)+2);
+inline constexpr Action AI_ShootAt    = static_cast<Action>(uint32_t(AI_TurnAway)+3);
+
 class AiQueue {
   public:
     AiQueue();
@@ -39,6 +46,7 @@ class AiQueue {
     void     pushBack (AiAction&& a);
     void     pushFront(AiAction&& a);
     AiAction pop();
+    void     compact();
     int      aiOutputOrderId() const;
     bool     hasFence(int id) const;
     static int nextFence();
@@ -95,6 +103,9 @@ class AiQueue {
     static AiAction aiPointAtNpc(Npc& other);
     static AiAction aiStopPointAt();
     static AiAction aiPrintScreen(int time, std::string_view font, int x,int y, std::string_view msg);
+    static AiAction aiSndPlay(std::string_view sound);
+    static AiAction aiSndPlay3D(Npc* origin, std::string_view sound);
+    static AiAction aiShootAt(Npc* target);
 
   private:
     // 3DS: std::deque allocates a node even when empty. Every NPC owns two

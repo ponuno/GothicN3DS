@@ -24,10 +24,13 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 #include "g3ds/game.h"
 #include "g3ds/model.h"
 #include "graphics/mesh/pose.h"
+#ifdef G3DS_RG52
+#include "graphics/mesh/protomesh.h"
+#endif
 #include "graphics/mesh/skeleton.h"
 #include "world/objects/interactive.h"
 #include "world/objects/item.h"
@@ -85,7 +88,7 @@ struct LegacyScene::Impl {
 	bool active = false;
 	bool console = false;
 
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 	struct CharModel {
 		g3::Model body;
 		g3::Model head;
@@ -139,7 +142,11 @@ struct LegacyScene::Impl {
 		const uint32_t hash = g3::hashName(entryName.c_str());
 		auto it = vobModels.find(hash);
 		if (it != vobModels.end()) return it->second ? it->second.get() : nullptr;
+#ifdef G3DS_RG52
+		if (newVobsThisFrame >= 6) { ++vobWait; return nullptr; }
+#else
 		if (vobModels.size() >= 128 || newVobsThisFrame >= 3) { ++vobWait; return nullptr; }
+#endif
 		++newVobsThisFrame;
 		const g3::PakEntry* e = pak.find(hash);
 		if (!e || e->type != g3::ASSET_MODEL) {
@@ -155,6 +162,9 @@ struct LegacyScene::Impl {
 			return nullptr;
 		}
 		VobModel* ret = vm.get();
+#ifdef G3DS_RG52
+		ogDiag("legacy object loaded: %s",stem.c_str());
+#endif
 		vobModels.emplace(hash, std::move(vm));
 		++vobModelCount;
 		return ret;
@@ -274,7 +284,7 @@ struct LegacyScene::Impl {
 			if (cm->haveBody) return cm;
 			if (cm->bodyTried) return nullptr;
 		}
-		if (charModels.size() >= 128 || le.body == 0) return nullptr;
+		if ((cm == nullptr && charModels.size() >= 128) || le.body == 0) return nullptr;
 		if (newModelsThisFrame >= 2) return nullptr; // stream characters in over frames
 		++newModelsThisFrame;
 		if (cm == nullptr) {
@@ -294,9 +304,9 @@ struct LegacyScene::Impl {
 		if (cm->haveHead) {
 			for (uint32_t i = 0; i < cm->head.partCount(); ++i) {
 				if (!cm->head.partTextured(i))
-					ogDiag("legacy: head texture missing key=%08x head=%08x part=%u tex=%08x pool=%u lin=%u",
+					ogDiag("legacy: head texture missing key=%08x head=%08x part=%u tex=%08x pool=%u",
 					       unsigned(key), unsigned(le.head), unsigned(i), unsigned(cm->head.part(i).texture),
-					       unsigned(texPool.count()), unsigned(linearSpaceFree()));
+					       unsigned(texPool.count()));
 			}
 		}
 		++charModelCount;
@@ -391,7 +401,7 @@ struct LegacyScene::Impl {
 		c.waves = s.waveHeightCm();
 		c.waterGlint = s.waterGlint();
 		c.skipCollision = true;
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 		characterRangeCm = s.npcRangeCm() + 300.0f;
 #endif
 		c.sunMasks = s.sunShadows != 0;
@@ -410,7 +420,10 @@ struct LegacyScene::Impl {
 		c.background = false;
 		c.worker = false;
 		c.memoryBudget = console ? (6u << 20) : (64u << 20);
-		c.memoryReserve = console ? (2u << 20) : 0u;
+		// Keep more linear memory free for the first render frames and the
+		// collision cache; the Legacy world streams the remaining chunks in
+		// over the following frames.
+		c.memoryReserve = console ? ((5u << 20) + (512u << 10)) : 0u;
 #ifdef __3DS__
 		c.freeMemory = console ? legacyFreeLinear : nullptr;
 #else
@@ -430,18 +443,23 @@ bool LegacyScene::indoor() const { return impl_ && impl_->active && impl_->world
 
 std::string LegacyScene::worldName() const { return impl_ ? impl_->worldName : std::string(); }
 
-bool LegacyScene::probe(const char* pakPath, std::string_view worldName) {
+bool LegacyScene::probe(const char* pakPath, std::string_view worldName, const g3::Pak* sharedPak) {
 	if (pakPath == nullptr || *pakPath == '\0') return false;
-	g3::Pak pak;
-	if (!pak.open(pakPath)) return false;
+	g3::Pak tmp;
+	const g3::Pak* pak = sharedPak;
+	if (pak == nullptr || !pak->isOpen() || std::strcmp(pak->path(), pakPath) != 0) {
+		if (!tmp.open(pakPath)) return false;
+		pak = &tmp;
+	}
 	const std::string stem = legacyWorldStem(worldName);
 	if (stem.empty()) return false;
 	const std::string entry = "world/" + stem;
-	const g3::PakEntry* e = pak.find(entry.c_str());
+	const g3::PakEntry* e = pak->find(entry.c_str());
 	return e != nullptr && e->type == g3::ASSET_WORLD;
 }
 
-bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3::Settings& settings, bool console) {
+bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3::Settings& settings, bool console,
+                       const g3::Pak* sharedPak) {
 	close();
 	if (pakPath == nullptr || *pakPath == '\0') return false;
 #ifdef __3DS__
@@ -453,7 +471,10 @@ bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3
 		ogDiag("legacy preopen fopen=%d errno=%d lin=%u", dbg != nullptr ? 1 : 0, e0, unsigned(linearSpaceFree()));
 	}
 #endif
-	if (!impl_->pak.open(pakPath)) {
+	const bool shared = sharedPak != nullptr && sharedPak->isOpen() &&
+	                    std::strcmp(sharedPak->path(), pakPath) == 0;
+	const bool opened = shared ? impl_->pak.openFrom(pakPath, *sharedPak) : impl_->pak.open(pakPath);
+	if (!opened) {
 #ifdef __3DS__
 		const int e1 = errno;
 		void* pm = std::malloc(800000);
@@ -463,6 +484,7 @@ bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3
 		ogDiag("legacy: cannot open pak %s", pakPath);
 		return false;
 	}
+	ogDiag("legacy: pak %s shared=%d", pakPath, int(shared));
 	const std::string stem = legacyWorldStem(worldName);
 	if (stem.empty()) {
 		impl_->pak.close();
@@ -483,7 +505,10 @@ bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3
 		c.background = false;
 		c.worker = false;
 		c.memoryBudget = console ? (6u << 20) : (64u << 20);
-		c.memoryReserve = console ? (2u << 20) : 0u;
+		// Keep more linear memory free for the first render frames and the
+		// collision cache; the Legacy world streams the remaining chunks in
+		// over the following frames.
+		c.memoryReserve = console ? ((5u << 20) + (512u << 10)) : 0u;
 #ifdef __3DS__
 		c.freeMemory = console ? legacyFreeLinear : nullptr;
 #endif
@@ -494,6 +519,12 @@ bool LegacyScene::open(const char* pakPath, std::string_view worldName, const g3
 		impl_->worldName.clear();
 		return false;
 	}
+#ifdef __3DS__
+	// World::open() needs the largest LZ4 scratch buffer (the whole header
+	// table); chunks read later are smaller. Drop it so the tight linear heap
+	// can use the space until a chunk actually needs a scratch buffer again.
+	impl_->pak.releaseScratch();
+#endif
 	impl_->configure(settings);
 	impl_->active = true;
 	ogDiag("legacy: opened world/%s chunks=%u mats=%u", stem.c_str(), unsigned(impl_->world.header().chunkCount),
@@ -507,7 +538,7 @@ void LegacyScene::close() {
 		impl_->sky.release();
 		impl_->world.close();
 	}
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 	impl_->charModels.clear();
 	impl_->heroModel.reset();
 	impl_->charModelCount = 0;
@@ -601,7 +632,7 @@ void LegacyScene::drawCharacters(::World& world, const float light[3], const flo
                                  uint32_t timeMs) {
 	if (!impl_ || !impl_->active) return;
 	(void)world; (void)light; (void)eye; (void)viewProj; (void)timeMs;
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 	impl_->loadLooks();
 	if (impl_->looks.empty()) return;
 	impl_->newModelsThisFrame = 0;
@@ -615,7 +646,13 @@ void LegacyScene::drawCharacters(::World& world, const float light[3], const flo
 	const bool trace = scene && timeMs - lastSceneTrace >= 2000;
 	if (trace) lastSceneTrace = timeMs;
 	static g3::Mat34 skin[g3::MODEL_MAX_NODES];
-	for (uint32_t i = 0; i < count; ++i) {
+#ifdef G3DS_RG52
+	const auto* mask = world.rgCullMask({eye[0],eye[1],eye[2]},draw);
+	auto nextNpc = [mask](uint32_t i) { return mask ? uint32_t(mask->next(i)) : i; };
+#else
+	auto nextNpc = [](uint32_t i) { return i; };
+#endif
+	for (uint32_t i = nextNpc(0); i < count; i = nextNpc(i+1)) {
 		Npc* npc = world.npcById(i);
 		if (npc == nullptr) continue;
 		const Tempest::Vec3 pos = npc->position();
@@ -699,23 +736,28 @@ void LegacyScene::drawCharacters(::World& world, const float light[3], const flo
 			if (cm->haveHead) Impl::buildNodeMap(cm->head, sk, cm->headNodeToOg);
 		}
 		const Pose& pose = npc->legacyPose();
-		const uint32_t lodBody = dd2 > 1500.f * 1500.f ? 220u : (dd2 > 800.f * 800.f ? 120u : (dd2 > 350.f * 350.f ? 40u : 0u));
-		const uint32_t lodHead = dd2 > 350.f * 350.f ? 40u : 0u;
-		const bool useLod = dd2 > 600.f * 600.f;
+		const bool useLod = !npc->isPlayer() && dd2 > 600.f * 600.f;
 		if (useLod) {
 			cm->body.prepareLod(7.0f);
 			if (cm->haveHead) cm->head.prepareLod(4.0f);
 		}
 		Impl::skinFromPose(cm->body, cm->bodyNodeToOg, pose, skin);
-		cm->body.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, lodBody, useLod);
+		cm->body.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, 0, useLod);
 		if (cm->haveHead) {
 			Impl::skinFromPose(cm->head, cm->headNodeToOg, pose, skin);
-			cm->head.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, lodHead, useLod);
+			cm->head.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, 0, useLod);
 		}
 		++impl_->charDrawn;
 		if (trace) ogDiag("runtime.cs drawn sym=%u", unsigned(npc->instanceSymbol()));
 	}
 	(void)timeMs;
+#ifdef G3DS_RG52
+	if (timeMs/1000 != lastSceneTrace/1000) {
+		lastSceneTrace = timeMs;
+		ogDiag("actors: candidates=%u drawn=%u missing=%u skeletonMissing=%u",impl_->charCandidates,
+		       impl_->charDrawn,impl_->charKeyMiss,impl_->charNoSkel);
+	}
+#endif
 #endif
 }
 
@@ -723,7 +765,7 @@ void LegacyScene::drawObjects(::World& world, const float light[3], const float 
                               uint32_t timeMs, const g3::Settings& settings) {
 	if (!impl_ || !impl_->active) return;
 	(void)world; (void)light; (void)eye; (void)viewProj; (void)timeMs; (void)settings;
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 	impl_->newVobsThisFrame = 0;
 	impl_->vobDrawn = impl_->vobMiss = impl_->vobWait = 0;
 	const g3::Frustum fr = g3::frustumFromViewProj(viewProj);
@@ -750,17 +792,55 @@ void LegacyScene::drawObjects(::World& world, const float light[3], const float 
 		vm->model.drawSkinned(skin, origin, lit);
 		++impl_->vobDrawn;
 	};
+#ifdef G3DS_RG52
+	g3::gfx::setTwoSided(true);
+	world.detectInteractive(Tempest::Vec3{eye[0],eye[1],eye[2]},draw,[&](Interactive& it) {
+		if (!it.rgVisible() || (!it.isDoor() && !it.isContainer())) return;
+		const auto& name=it.rgVisualName();
+		const auto& visual=it.rgVisual();
+		const auto* proto=visual.protoMesh();
+		const auto* sk=proto ? proto->skeleton.get() : nullptr;
+		const auto* pose=visual.rgPose();
+		if (it.isDoor()) {
+			auto mt=it.transform();
+			if (sk && pose) {
+				const auto id=sk->findNode("BIP01 DOORANGLE");
+				if (id<pose->boneCount() && id<sk->tr.size()) {
+					auto inv=sk->tr[id];
+					inv.inverse();
+					mt=pose->bone(id)*inv;
+				}
+			}
+			drawVisual(name,mt,350.f);
+		} else if (sk && pose) {
+			// The body is in the static chunks; the baked lid is in bone space.
+			for (auto bone:{"BIP01 CHEST_BIG_1","BIP01 CHEST_SMALL_1","BIP01 DECKELH","BIP01 DECKELV"}) {
+				const auto id=sk->findNode(bone);
+				if (id>=pose->boneCount()) continue;
+				drawVisual(Impl::vobStem(name)+"_g3lid",pose->bone(id),160.f);
+				break;
+			}
+		}
+	});
+#endif
+#if defined(__3DS__) || defined(G3DS_RG52)
 	for (const auto& mover : world.legacyMovers())
 		drawVisual(mover.visual, mover.object->transform(), mover.radius);
+#endif
+#ifdef G3DS_RG52
+	g3::gfx::setTwoSided(false);
+#endif
 	world.detectItem(Tempest::Vec3 {eye[0], eye[1], eye[2]}, draw, [&](Item& it) {
 		if (it.handle().visual.empty()) return;
 		drawVisual(it.handle().visual, it.transform());
 	});
+#ifdef __3DS__
 	world.detectInteractive(Tempest::Vec3 {eye[0], eye[1], eye[2]}, draw, [&](Interactive& it) {
 		if (!it.legacyShowVisual()) return;
 		if (it.legacyVisual().protoMesh() == nullptr) return;
 		drawVisual(it.legacyVisualName(), it.legacyTransform());
 	});
+#endif
 #endif
 }
 
@@ -922,17 +1002,16 @@ void LegacyScene::drawCharacters(const LegacyFrameSnapshot& frame, const float l
 			Impl::buildNodeMapFromHashes(cm->body, e.skelHashes, cm->bodyNodeToOg);
 			if (cm->haveHead) Impl::buildNodeMapFromHashes(cm->head, e.skelHashes, cm->headNodeToOg);
 			}
-		const uint32_t lodMinTris = d2 > 800.f * 800.f ? 120u : 0u;
-		const bool useLod = d2 > 600.f * 600.f;
+		const bool useLod = !e.isPlayer && d2 > 600.f * 600.f;
 		if (useLod) {
 			cm->body.prepareLod(7.0f);
 			if (cm->haveHead) cm->head.prepareLod(4.0f);
 		}
 		Impl::skinFromPoseBones(cm->body, cm->bodyNodeToOg, e.bones, skin);
-		cm->body.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, lodMinTris, useLod);
+		cm->body.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, 0, useLod);
 		if (cm->haveHead) {
 			Impl::skinFromPoseBones(cm->head, cm->headNodeToOg, e.bones, skin);
-			cm->head.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, lodMinTris, useLod);
+			cm->head.drawSkinned(skin, g3::Vec3 {0, 0, 0}, light, true, 0, useLod);
 			}
 		++impl_->charDrawn;
 		}
@@ -975,7 +1054,7 @@ void LegacyScene::drawItemShowcase(std::string_view visual, const float eye[3], 
                                     const float up[3], float fovY, int screenW, int screenH, int infoX0, int infoX1, int infoY0,
                                     int infoY1, int modelW, float angle) {
 	if (!impl_ || !impl_->active || visual.empty()) return;
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 	const std::string stem = Impl::vobStem(std::string(visual));
 	if (stem.empty()) return;
 	const std::string entryName = "model/item." + stem;
@@ -1062,7 +1141,7 @@ LegacyStats LegacyScene::stats() const {
 	o.collisionBytes = s.collisionBytes;
 	o.loadFailures = s.loadFailures;
 	o.hasFar = impl_->world.hasFarLayer();
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
 	o.charCandidates = impl_->charCandidates;
 	o.charKeyMiss = impl_->charKeyMiss;
 	o.charModelWait = impl_->charModelWait;

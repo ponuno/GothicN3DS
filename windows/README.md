@@ -1,69 +1,88 @@
-# Baking the game data on Windows (no WSL, no installs)
+# Baking the game data on Windows (one file, no WSL, no installs)
 
-> **The game's data is not distributed.** You need your own legal copy of Gothic. The files you bake (`data.pak`, `music.pak`, `speech.pak`, `video.pak`) contain the game's content: keep them for yourself and never publish them.
+> **The game's data is not distributed.** You need your own legal copy of the game. The files you bake (`data.pak`, `legacy.pak`, `music.pak`, `speech*.pak`, `video.pak`) contain the game's content: keep them for yourself and never publish them.
 
 ## What you need
 
 - Windows 10 or 11 (64-bit).
-- Your own copy of **Gothic** (Steam, GOG or disc), installed.
-- From the project's **Releases** page (or the `g3ds-bake-windows` build), four files:
-  - `Gothic3DS-Baker.exe` - the window you use
-  - `g3ds-bake.exe` - the converter it calls
-  - `dmrender.exe` - renders the game's music to sound files
-  - `ffmpeg.exe` - reads the game's videos (Bink); without it there are no videos, the rest works
-- `gothic3ds.3dsx` from the same release (the game itself, it contains no game data).
+- Your own legal copy of **Gothic**, **Gothic II** or **Chronicles of Myrtana: Archolos**, installed.
+- **One file:** `Gothic3DS-Baker.exe`. It contains the baker and the music renderer itself; at the first start it unpacks them into `%LOCALAPPDATA%\Gothic3DS\Baker\bin` automatically.
+- A ready `gothic3ds.3dsx` (or `gothic3ds.cia`) for the console.
+
+`ffmpeg.exe` is not required to be beside the program: for the videos the baker uses `ffmpeg.exe` if it is on `PATH` or in its own unpacked folder, otherwise it downloads it once (about 100 MB) into that folder. Without internet the rest still works; only `video.pak` is skipped.
 
 ## Steps
 
-1. Create a new folder anywhere (for example `C:\Gothic3DS`) and put **all the `.exe` files in the same folder**.
-2. Double-click **`Gothic3DS-Baker.exe`**.
+1. Put `Gothic3DS-Baker.exe` anywhere (for example `C:\Gothic3DS`) and double-click it.
    - Windows SmartScreen may say "Windows protected your PC" because the program is new and unsigned. Click **More info**, then **Run anyway**.
-3. Press **Browse...** and select your Gothic folder: the one that contains the `Data` and `_work` folders (Steam: `...\steamapps\common\Gothic`). It is filled in for you if the game is in a usual place.
-4. Press **Recommended settings**: it selects the settings that suit Gothic best (music, voices as compact IMA ADPCM, Graphics+, finer far view, 256 px textures, baked light, sun shadows, finer and clearer water, new grass) and fills in the Gothic folder if it is in a usual place. They are already selected when the window opens. Every single option is under **Advanced settings...**; the line under the buttons says whether they are the recommended ones or custom. (The **Game** list has only Gothic for now; Gothic II and Archolos come later.)
-5. Press **Bake** and wait. The log shows what is happening; the window may look idle for minutes during the long steps. Do not close it.
-6. When it says **Done**, these files are in the **same folder as the `.exe` files**:
-   - `data.pak` - worlds, characters, sounds
-   - `music.pak` - music (only if the music box was ticked)
-   - `speech.pak` - voices
-   - `video.pak` - the game's videos (the intro, the chapters, the end), if `ffmpeg.exe` was beside the baker; a few minutes
-     and 100-250 MB more. To skip them put `--no-video` into `bake_args.txt`; `--video-fps 10` makes them smaller.
-   - `bake.log` - the full log (send it if something goes wrong)
-   - `bake_debug.txt` - only with the "Debug report" box ticked: what the game's scripts did while the worlds were populated, which engine functions and Ikarus/LeGo/Union code are missing (send it with `bake.log` for a modded game)
+2. Choose the game in the **Game** list:
+   - **Gothic** — the folder with `Data` and `_work` (Steam: `...\steamapps\common\Gothic`);
+   - **Gothic II** — the folder with `Data` and `_work`;
+   - **Archolos: Chronicles of Myrtana** — the folder with `Data` (1.2.11 also has `_work` and `system\TheChroniclesOfMyrtana.ini`; **2.0** has `Data\KM_*.mod` and `system\Gothic.ini`, with no `_work` and no mod `.ini`).
+   The usual Steam/GOG paths are filled in automatically.
+3. **Recommended settings** are already selected: music, voices as compact IMA ADPCM, Graphics+, finer far view, 256 px textures, baked light, sun shadows, finer and clearer water, new grass, 2D far objects/characters/buildings. Everything can be changed in **Advanced settings...**.
+4. Press **Bake everything** and wait. The log shows progress; the window may look idle for minutes during long steps. Do not close it.
 
-In Advanced settings: **Voices** (untick to skip `speech.pak`: faster, smaller; the game then shows subtitles only), **Compact voices** (IMA ADPCM, a quarter the size of 16-bit samples: about 2 GB less; untick for full quality), **Finer water** (`--water-grid 2`, the recommended value for Gothic) and **Debug report**.
+## What it does
 
-**New grass** (on by default) bakes the new grass into `data.pak` (about 2.5 MB more); in the game it is switched on in Graphics+ → Grass. Three more: **Clearer water** (`--water-clear`: the baker's water is less opaque and a little lighter, so the bottom and the shore show through; `--water-alpha` / `--water-color` in `bake_args.txt` still win), **Original water texture** (the game's own water instead of the baker's wind ripples) and **Grass report for testing** (writes `grass_<world>.txt` and `.png` pictures next to the program: where new grass could grow and what it would cost; `data.pak` is the same with or without it).
+The single program automatically:
 
-## Put it on the 3DS
+1. unpacks its embedded tools (`g3ds-bake.exe`, `dmrender.exe`, and for Gothic II/Archolos `g3ds-og-host.exe`);
+2. **unpacks** the game's original archives/scripts needed by the runtime and packs them into **`data.pak`** (the VFS: original VDF/MOD archives, `system\*.ini`, compiled scripts, cutscene tables; audio archives are left out because they are baked separately);
+3. extracts music themes from the game archives, renders them to WAV with `dmrender` and packs them into **`music.pak`**;
+4. bakes the whole game — **worlds, models, textures, animations, characters, sounds, voices, videos, fonts, 2D LOD/impostors** — into **`legacy.pak`** (plus `speech.pak` / `speech2..4.pak` and `video.pak` beside it);
+5. for **Gothic II / Archolos** builds the collision caches **`collision\<world>.col/.vbs/.wp`** and extracts the loose world ZEN next to them (plus writes `mod.txt`/`world.txt` for Archolos);
+6. removes temporary files.
+
+## Results
+
+Next to `Gothic3DS-Baker.exe` you get:
+
+- `data.pak` — original game files for the runtime VFS;
+- `legacy.pak` — baked worlds, characters, textures, sounds and graphics data;
+- `music.pak` — rendered music (if music was enabled);
+- `speech.pak` (and `speech2.pak` … `speech4.pak` if large) — voices;
+- `video.pak` — videos (if ffmpeg was available);
+- `bake.log` — the full log (send it if something goes wrong);
+- `bake_debug.txt` — only with **Debug report** ticked;
+- `collision\` — for Gothic II / Archolos: `<world>.col`, `.vbs`, `.wp` and the loose world `.ZEN`;
+- `mod.txt` / `world.txt` — for Archolos.
+
+Tick **Copy finished files to SD card** and choose the SD card root (the drive with `Nintendo 3DS` / `3ds`, or the `3ds\gothic3ds` folder itself) to copy all produced archives into `SD:\3ds\gothic3ds\` automatically.
+
+## Put it on the 3DS manually
 
 Copy to the SD card:
 
 ```
-SD:/3ds/gothic3ds/gothic3ds.3dsx
+SD:/3ds/gothic3ds/gothic3ds.3dsx   (or install gothic3ds.cia with FBI)
 SD:/3ds/gothic3ds/data.pak
+SD:/3ds/gothic3ds/legacy.pak
 SD:/3ds/gothic3ds/music.pak
-SD:/3ds/gothic3ds/speech.pak
-SD:/3ds/gothic3ds/video.pak    <- if it was made (A, B or START skip a video in the game)
-SD:/3ds/dspfirm.cdc          <- once, dumped from your console with DSP1 (needed for any sound)
+SD:/3ds/gothic3ds/speech.pak       (and speech2..4.pak if present)
+SD:/3ds/gothic3ds/video.pak        (if it was made)
 ```
 
-Start the game from the Homebrew Launcher. More detail (including the DSP firmware dump): [README.md](../README.md), step 8.
+For Gothic 1 no `world.txt`/`mod.txt` is needed. For Archolos 1.2.11 put `mod.txt` = `TheChroniclesOfMyrtana.ini`, `world.txt` = `ARCHOLOS_MAINLAND.ZEN`; for Archolos 2.0 put `mod.txt` = `Gothic.ini` (there is no mod `.ini`; all `Data\KM_*.mod` are mounted) and `world.txt` = the start world from `Gothic.ini` `[INTERNAL] gamePath` (usually `ARCHOLOS_MAINLAND.ZEN`). Put `collision\<world>.col/.vbs/.wp` + `collision\<WORLD>.ZEN` on the card (the **Copy finished files to SD card** option does all of this automatically).
 
 ## Troubleshooting
 
 | Problem | What to do |
 |---|---|
-| "This folder has no Data subfolder" | Select the folder where Gothic is installed, the one that contains `Data` and `_work`, not `Data` itself. |
-| "g3ds-bake.exe is not next to this program" | All three `.exe` files must be in the same folder. |
-| No `music.pak` | Music was unticked, or `dmrender.exe` is missing, or the music could not be rendered. Read the log; the rest still works, the game is just silent apart from effects. |
+| "This folder has no Data subfolder" | Select the folder where the game is installed, the one that contains `Data` (older games also have `_work`), not `Data` itself. |
+| No `music.pak` | Music was unticked, or the music could not be rendered. Read the log; the rest still works. |
 | The window seems frozen | It is working. Baking takes several minutes, music rendering up to 30 more. |
-| Antivirus quarantines an `.exe` | False alarm for new unsigned programs. Allow it, or build the programs yourself (below). |
-| Failed | Send `bake.log` (next to the `.exe` files) when asking for help. |
+| Antivirus quarantines an `.exe` | False alarm for new unsigned programs. Allow it, or build the program yourself (below). |
+| Failed | Send `bake.log` when asking for help. |
 
-Gothic II and mods: run `g3ds-bake.exe` from a command prompt, for example `g3ds-bake.exe world --game "C:\Games\Gothic II" --mod Archolos -o data.pak --no-script-check` (see `g3ds-bake.exe --help`).
+## Command line (for scripts and testing)
 
-## Build the programs yourself
+`Gothic3DS-Baker.exe --bake-cli "<game folder>" "<output folder>" [game: 0=G1, 1=G2, 2=Archolos] [quick]`
 
-Run `build_baker.bat` in this folder (needs internet; installs the free MSYS2 compiler kit with `winget`; 10-15 minutes). It creates the three `.exe` files here and starts the window. The automatic build for releases is `.github/workflows/windows-baker.yml`.
+`quick` skips music, voices, videos, sounds and extra graphics options for a fast test bake. `--unpack-tools` only unpacks the embedded tools and exits (0 on success).
+
+## Build the program yourself
+
+Run `build_baker.bat` in this folder (needs internet; installs the free MSYS2 compiler kit with `winget`; 10-15 minutes). It builds the single `Gothic3DS-Baker.exe` with the tools embedded. The automatic GitHub build is `.github/workflows/windows-baker.yml`.
 
 The reference-interpreter script check is skipped on Windows (it is a developer's check, not needed to play).

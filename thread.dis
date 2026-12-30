@@ -1,0 +1,267 @@
+
+thread.o:     file format elf32-littlearm
+
+
+Disassembly of section .text.threadCreate:
+
+00000000 <threadCreate>:
+   0:	e92d4ff0 	push	{r4, r5, r6, r7, r8, r9, sl, fp, lr}
+   4:	e1a08003 	mov	r8, r3
+   8:	e59f31c4 	ldr	r3, [pc, #452]	@ 1d4 <threadCreate+0x1d4>
+   c:	e1a0e002 	mov	lr, r2
+  10:	e5932000 	ldr	r2, [r3]
+  14:	e24dd014 	sub	sp, sp, #20
+  18:	e3520008 	cmp	r2, #8
+  1c:	33a02008 	movcc	r2, #8
+  20:	e282cf87 	add	ip, r2, #540	@ 0x21c
+  24:	e2623000 	rsb	r3, r2, #0
+  28:	e28cc003 	add	ip, ip, #3
+  2c:	e00cc003 	and	ip, ip, r3
+  30:	e2424001 	sub	r4, r2, #1
+  34:	e08c6004 	add	r6, ip, r4
+  38:	e086600e 	add	r6, r6, lr
+  3c:	e0066003 	and	r6, r6, r3
+  40:	e156000c 	cmp	r6, ip
+  44:	e5dd903c 	ldrb	r9, [sp, #60]	@ 0x3c
+  48:	3a000053 	bcc	19c <threadCreate+0x19c>
+  4c:	e59f5184 	ldr	r5, [pc, #388]	@ 1d8 <threadCreate+0x1d8>
+  50:	e59f7184 	ldr	r7, [pc, #388]	@ 1dc <threadCreate+0x1dc>
+  54:	e046c00c 	sub	ip, r6, ip
+  58:	e0475005 	sub	r5, r7, r5
+  5c:	e0854004 	add	r4, r5, r4
+  60:	e0844006 	add	r4, r4, r6
+  64:	e0044003 	and	r4, r4, r3
+  68:	e1540006 	cmp	r4, r6
+  6c:	215c000e 	cmpcs	ip, lr
+  70:	33a0c001 	movcc	ip, #1
+  74:	23a0c000 	movcs	ip, #0
+  78:	e1a0a00c 	mov	sl, ip
+  7c:	3a000046 	bcc	19c <threadCreate+0x19c>
+  80:	e1a0b008 	mov	fp, r8
+  84:	e1a07000 	mov	r7, r0
+  88:	e1a08001 	mov	r8, r1
+  8c:	e1a00002 	mov	r0, r2
+  90:	e1a01004 	mov	r1, r4
+  94:	e58d300c 	str	r3, [sp, #12]
+  98:	e58d2008 	str	r2, [sp, #8]
+  9c:	ebfffffe 	bl	0 <memalign>
+  a0:	e2504000 	subs	r4, r0, #0
+  a4:	0a00003d 	beq	1a0 <threadCreate+0x1a0>
+  a8:	e59d2008 	ldr	r2, [sp, #8]
+  ac:	e0846006 	add	r6, r4, r6
+  b0:	e2420009 	sub	r0, r2, #9
+  b4:	e59d300c 	ldr	r3, [sp, #12]
+  b8:	e0860000 	add	r0, r6, r0
+  bc:	e59f111c 	ldr	r1, [pc, #284]	@ 1e0 <threadCreate+0x1e0>
+  c0:	e5846218 	str	r6, [r4, #536]	@ 0x218
+  c4:	e59f6118 	ldr	r6, [pc, #280]	@ 1e4 <threadCreate+0x1e4>
+  c8:	e0000003 	and	r0, r0, r3
+  cc:	e0566001 	subs	r6, r6, r1
+  d0:	e9840180 	stmib	r4, {r7, r8}
+  d4:	e5c49010 	strb	r9, [r4, #16]
+  d8:	e5c4a011 	strb	sl, [r4, #17]
+  dc:	e2803008 	add	r3, r0, #8
+  e0:	e0455006 	sub	r5, r5, r6
+  e4:	1a000035 	bne	1c0 <threadCreate+0x1c0>
+  e8:	e3550000 	cmp	r5, #0
+  ec:	1a00002e 	bne	1ac <threadCreate+0x1ac>
+  f0:	e3a02c02 	mov	r2, #512	@ 0x200
+  f4:	e3a01000 	mov	r1, #0
+  f8:	e2840018 	add	r0, r4, #24
+  fc:	ebfffffe 	bl	0 <memset>
+ 100:	e3a0000b 	mov	r0, #11
+ 104:	e59f30dc 	ldr	r3, [pc, #220]	@ 1e8 <threadCreate+0x1e8>
+ 108:	e1c40cb4 	strh	r0, [r4, #196]	@ 0xc4
+ 10c:	e2831078 	add	r1, r3, #120	@ 0x78
+ 110:	e5841020 	str	r1, [r4, #32]
+ 114:	e3a00001 	mov	r0, #1
+ 118:	e3a01000 	mov	r1, #0
+ 11c:	e584301c 	str	r3, [r4, #28]
+ 120:	e28320f0 	add	r2, r3, #240	@ 0xf0
+ 124:	e59f30c0 	ldr	r3, [pc, #192]	@ 1ec <threadCreate+0x1ec>
+ 128:	e1c40bf0 	strd	r0, [r4, #176]	@ 0xb0
+ 12c:	e58430b8 	str	r3, [r4, #184]	@ 0xb8
+ 130:	e2433d83 	sub	r3, r3, #8384	@ 0x20c0
+ 134:	e243316b 	sub	r3, r3, #-1073741798	@ 0xc000001a
+ 138:	e2433656 	sub	r3, r3, #90177536	@ 0x5600000
+ 13c:	e58430bc 	str	r3, [r4, #188]	@ 0xbc
+ 140:	e59f30a8 	ldr	r3, [pc, #168]	@ 1f0 <threadCreate+0x1f0>
+ 144:	e5842024 	str	r2, [r4, #36]	@ 0x24
+ 148:	e58430c0 	str	r3, [r4, #192]	@ 0xc0
+ 14c:	ee1d2f70 	mrc	15, 0, r2, cr13, cr0, {3}
+ 150:	e5921008 	ldr	r1, [r2, #8]
+ 154:	e5943218 	ldr	r3, [r4, #536]	@ 0x218
+ 158:	e5910004 	ldr	r0, [r1, #4]
+ 15c:	e1a02004 	mov	r2, r4
+ 160:	e584001c 	str	r0, [r4, #28]
+ 164:	e5910008 	ldr	r0, [r1, #8]
+ 168:	e5840020 	str	r0, [r4, #32]
+ 16c:	e591100c 	ldr	r1, [r1, #12]
+ 170:	e1a00004 	mov	r0, r4
+ 174:	e5841024 	str	r1, [r4, #36]	@ 0x24
+ 178:	e59d1038 	ldr	r1, [sp, #56]	@ 0x38
+ 17c:	e58db000 	str	fp, [sp]
+ 180:	e58d1004 	str	r1, [sp, #4]
+ 184:	e59f1068 	ldr	r1, [pc, #104]	@ 1f4 <threadCreate+0x1f4>
+ 188:	ebfffffe 	bl	0 <svcCreateThread>
+ 18c:	e3500000 	cmp	r0, #0
+ 190:	aa000002 	bge	1a0 <threadCreate+0x1a0>
+ 194:	e1a00004 	mov	r0, r4
+ 198:	ebfffffe 	bl	0 <free>
+ 19c:	e3a04000 	mov	r4, #0
+ 1a0:	e1a00004 	mov	r0, r4
+ 1a4:	e28dd014 	add	sp, sp, #20
+ 1a8:	e8bd8ff0 	pop	{r4, r5, r6, r7, r8, r9, sl, fp, pc}
+ 1ac:	e1a02005 	mov	r2, r5
+ 1b0:	e3a01000 	mov	r1, #0
+ 1b4:	e0860003 	add	r0, r6, r3
+ 1b8:	ebfffffe 	bl	0 <memset>
+ 1bc:	eaffffcb 	b	f0 <threadCreate+0xf0>
+ 1c0:	e1a00003 	mov	r0, r3
+ 1c4:	e1a02006 	mov	r2, r6
+ 1c8:	ebfffffe 	bl	0 <memcpy>
+ 1cc:	e1a03000 	mov	r3, r0
+ 1d0:	eaffffc4 	b	e8 <threadCreate+0xe8>
+	...
+ 1ec:	abcd330e 	.word	0xabcd330e
+ 1f0:	0005deec 	.word	0x0005deec
+ 1f4:	00000000 	.word	0x00000000
+
+Disassembly of section .text.threadGetHandle:
+
+00000000 <threadGetHandle>:
+   0:	e3500000 	cmp	r0, #0
+   4:	0a000004 	beq	1c <threadGetHandle+0x1c>
+   8:	e5d03011 	ldrb	r3, [r0, #17]
+   c:	e3530000 	cmp	r3, #0
+  10:	1a000001 	bne	1c <threadGetHandle+0x1c>
+  14:	e5900000 	ldr	r0, [r0]
+  18:	e12fff1e 	bx	lr
+  1c:	e3e00000 	mvn	r0, #0
+  20:	e12fff1e 	bx	lr
+
+Disassembly of section .text.threadGetExitCode:
+
+00000000 <threadGetExitCode>:
+   0:	e3500000 	cmp	r0, #0
+   4:	0a000004 	beq	1c <threadGetExitCode+0x1c>
+   8:	e5d03011 	ldrb	r3, [r0, #17]
+   c:	e3530000 	cmp	r3, #0
+  10:	0a000001 	beq	1c <threadGetExitCode+0x1c>
+  14:	e590000c 	ldr	r0, [r0, #12]
+  18:	e12fff1e 	bx	lr
+  1c:	e3a00000 	mov	r0, #0
+  20:	e12fff1e 	bx	lr
+
+Disassembly of section .text.threadFree:
+
+00000000 <threadFree>:
+   0:	e2503000 	subs	r3, r0, #0
+   4:	012fff1e 	bxeq	lr
+   8:	e5d32011 	ldrb	r2, [r3, #17]
+   c:	e3520000 	cmp	r2, #0
+  10:	012fff1e 	bxeq	lr
+  14:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+  18:	e5930000 	ldr	r0, [r3]
+  1c:	e24dd00c 	sub	sp, sp, #12
+  20:	e58d3004 	str	r3, [sp, #4]
+  24:	ebfffffe 	bl	0 <svcCloseHandle>
+  28:	e59d0004 	ldr	r0, [sp, #4]
+  2c:	e28dd00c 	add	sp, sp, #12
+  30:	e49de004 	pop	{lr}		@ (ldr lr, [sp], #4)
+  34:	eafffffe 	b	0 <free>
+
+Disassembly of section .text.threadJoin:
+
+00000000 <threadJoin>:
+   0:	e3500000 	cmp	r0, #0
+   4:	0a000002 	beq	14 <threadJoin+0x14>
+   8:	e5d01011 	ldrb	r1, [r0, #17]
+   c:	e3510000 	cmp	r1, #0
+  10:	0a000001 	beq	1c <threadJoin+0x1c>
+  14:	e3a00000 	mov	r0, #0
+  18:	e12fff1e 	bx	lr
+  1c:	e5900000 	ldr	r0, [r0]
+  20:	eafffffe 	b	0 <svcWaitSynchronization>
+
+Disassembly of section .text.threadDetach:
+
+00000000 <threadDetach>:
+   0:	e2503000 	subs	r3, r0, #0
+   4:	012fff1e 	bxeq	lr
+   8:	e5d32010 	ldrb	r2, [r3, #16]
+   c:	e3520000 	cmp	r2, #0
+  10:	112fff1e 	bxne	lr
+  14:	e5d32011 	ldrb	r2, [r3, #17]
+  18:	e3520000 	cmp	r2, #0
+  1c:	1a000002 	bne	2c <threadDetach+0x2c>
+  20:	e3a02001 	mov	r2, #1
+  24:	e5c32010 	strb	r2, [r3, #16]
+  28:	e12fff1e 	bx	lr
+  2c:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+  30:	e5930000 	ldr	r0, [r3]
+  34:	e24dd00c 	sub	sp, sp, #12
+  38:	e58d3004 	str	r3, [sp, #4]
+  3c:	ebfffffe 	bl	0 <svcCloseHandle>
+  40:	e59d0004 	ldr	r0, [sp, #4]
+  44:	e28dd00c 	add	sp, sp, #12
+  48:	e49de004 	pop	{lr}		@ (ldr lr, [sp], #4)
+  4c:	eafffffe 	b	0 <free>
+
+Disassembly of section .text.threadGetCurrent:
+
+00000000 <threadGetCurrent>:
+   0:	e59f2024 	ldr	r2, [pc, #36]	@ 2c <threadGetCurrent+0x2c>
+   4:	ee1d3f70 	mrc	15, 0, r3, cr13, cr0, {3}
+   8:	e5931000 	ldr	r1, [r3]
+   c:	e1510002 	cmp	r1, r2
+  10:	1a000001 	bne	1c <threadGetCurrent+0x1c>
+  14:	e5930004 	ldr	r0, [r3, #4]
+  18:	e12fff1e 	bx	lr
+  1c:	e3a00000 	mov	r0, #0
+  20:	e92d4010 	push	{r4, lr}
+  24:	ebfffffe 	bl	0 <svcBreak>
+  28:	eafffffe 	b	28 <threadGetCurrent+0x28>
+  2c:	21545624 	.word	0x21545624
+
+Disassembly of section .text.threadExit:
+
+00000000 <threadExit>:
+   0:	e59f205c 	ldr	r2, [pc, #92]	@ 64 <threadExit+0x64>
+   4:	ee1d3f70 	mrc	15, 0, r3, cr13, cr0, {3}
+   8:	e5931000 	ldr	r1, [r3]
+   c:	e92d4010 	push	{r4, lr}
+  10:	e1510002 	cmp	r1, r2
+  14:	1a00000f 	bne	58 <threadExit+0x58>
+  18:	e5933004 	ldr	r3, [r3, #4]
+  1c:	e3530000 	cmp	r3, #0
+  20:	0a000009 	beq	4c <threadExit+0x4c>
+  24:	e3a02001 	mov	r2, #1
+  28:	e5d31010 	ldrb	r1, [r3, #16]
+  2c:	e5c32011 	strb	r2, [r3, #17]
+  30:	e3510000 	cmp	r1, #0
+  34:	0583000c 	streq	r0, [r3, #12]
+  38:	1a000000 	bne	40 <threadExit+0x40>
+  3c:	ebfffffe 	bl	0 <svcExitThread>
+  40:	e1a00003 	mov	r0, r3
+  44:	ebfffffe 	bl	0 <threadExit>
+  48:	eafffffb 	b	3c <threadExit+0x3c>
+  4c:	e1a00003 	mov	r0, r3
+  50:	ebfffffe 	bl	0 <svcBreak>
+  54:	eafffffe 	b	54 <threadExit+0x54>
+  58:	e3a00000 	mov	r0, #0
+  5c:	ebfffffe 	bl	0 <svcBreak>
+  60:	eafffffe 	b	60 <threadExit+0x60>
+  64:	21545624 	.word	0x21545624
+
+Disassembly of section .text._thread_begin:
+
+00000000 <_thread_begin>:
+   0:	e92d4010 	push	{r4, lr}
+   4:	e1a04000 	mov	r4, r0
+   8:	ebfffffe 	bl	0 <initThreadVars>
+   c:	e5940008 	ldr	r0, [r4, #8]
+  10:	e5943004 	ldr	r3, [r4, #4]
+  14:	e12fff33 	blx	r3
+  18:	e3a00000 	mov	r0, #0
+  1c:	ebfffffe 	bl	0 <_thread_begin>

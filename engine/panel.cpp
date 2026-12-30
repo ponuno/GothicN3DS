@@ -34,6 +34,52 @@ const char* const kPageTitles[] = {"", "Инвентарь", "Дневник", "
 // The signs of the tabs, in the order of ItemTab.
 const char* const kTabNames[ITEM_TABS] = {"Всё", "Оружие", "Снаряжение", "Магия", "Зелья", "Еда", "Прочее"};
 
+// The same names in the order of the script categories (CategoryOrder of the
+// Android port): all, weapons, armor, magic, jewelry, food, potions, docs, misc.
+const char* const kCategoryFallback[InventoryView::MAX_CATEGORIES] = {
+    "Всё", "Оружие", "Снаряжение", "Магия", "Украшения", "Еда", "Зелья", "Документы", "Прочее"};
+
+int panelTabCount(const InventoryView& v) {
+	return v.hasCategories && v.categoryCount >= 1 && v.categoryCount <= InventoryView::MAX_CATEGORIES
+	           ? int(v.categoryCount)
+	           : int(ITEM_TABS);
+}
+
+const char* panelCategoryName(const InventoryView& v, u32 tab) {
+	if (!v.hasCategories || tab >= InventoryView::MAX_CATEGORIES) return nullptr;
+	if (v.categoryNames[tab][0] == 0) return nullptr;
+	return v.categoryNames[tab];
+}
+
+// Does an item belong to the current inventory category? With the scripts'
+// categories the mask from INV_CAT_GROUPS decides; an empty mask keeps the
+// built-in rule of the Android port for each category.
+bool panelItemInTab(const InventoryView& v, const ItemEntry& e, u32 tab) {
+	if (!v.hasCategories) return tab == TAB_ALL || tabOf(e.kind) == tab;
+	if (tab == 0) return true;
+	if (tab >= u32(v.categoryCount)) return true;
+	const u32 mask = tab < InventoryView::MAX_CATEGORIES ? v.categoryMask[tab] : 0;
+	if (mask != 0) return (e.mainFlags & mask) != 0;
+	const bool weapons = e.kind == IK_MELEE || e.kind == IK_RANGED || e.kind == IK_AMMO;
+	const bool armor = e.kind == IK_ARMOR;
+	const bool jewelry = e.kind == IK_AMULET || e.kind == IK_RING;
+	const bool magic = e.kind == IK_RUNE || e.kind == IK_SCROLL;
+	const bool food = e.kind == IK_FOOD;
+	const bool potion = e.kind == IK_POTION;
+	const bool docs = e.kind == IK_DOC;
+	switch (tab) {
+	case 1: return weapons;
+	case 2: return armor;
+	case 3: return magic;
+	case 4: return jewelry;
+	case 5: return food;
+	case 6: return potion;
+	case 7: return docs;
+	case 8: return !weapons && !armor && !jewelry && !magic && !food && !potion && !docs;
+	default: return true;
+	}
+}
+
 // The diary's four pages: current, completed, failed, notes.
 int diaryTabOf(const InventoryView::Topic& t) {
 	if (t.section == 1) return 3;
@@ -42,13 +88,18 @@ int diaryTabOf(const InventoryView::Topic& t) {
 	return 0;
 }
 
-// Where the game's LOG_BACK puts its four tabs and their list, in the 512x512
-// picture (see the texture); the panel scales them to its 320x240 screen.
-constexpr int kLogTabs[5] = {32, 120, 184, 248, 312};
-constexpr int kLogListX0 = 184, kLogListX1 = 472, kLogListY0 = 40, kLogListY1 = 448;
+// Where the game's LOG_BACK puts its rows and columns, in the 512x512
+// picture (see the texture): horizontal rules at y=78,141,204,267,330,393,
+// the column divider at x=188. The panel scales the layout to its 320x240
+// screen. Four diary tabs sit in the first four rows; the chapter/day/time
+// use the two rows under them.
+constexpr int kLogTabs[5] = {10, 78, 141, 204, 267};
+constexpr int kLogInfo[3] = {267, 330, 393};
+constexpr int kLogListX0 = 200, kLogListX1 = 492, kLogListY0 = 40, kLogListY1 = 448;
 constexpr int kLogTextX0 = 40, kLogTextX1 = 472, kLogTextY0 = 40, kLogTextY1 = 440;
 int logX(int x) { return x * Canvas::W / 512; }
 int logY(int y) { return y * Canvas::H / 512; }
+int logRowTextY(int y0, int y1) { return (logY(y0) + logY(y1)) / 2 - 6; }
 
 constexpr int kDiaryRowH = 15;
 int diaryRows(const InventoryView& v, int tab, int* out) {
@@ -514,7 +565,35 @@ void InventoryPanel::setTab(ItemTab t) {
 	_dirty = true;
 }
 
+void InventoryPanel::setCategory(u32 index, const InventoryView& v) {
+	const u32 count = u32(panelTabCount(v));
+	if (count == 0) return;
+	if (index >= count) index = 0;
+	if (index == _tab) return;
+	_tab = u8(index);
+	_scroll = 0;
+	_dirty = true;
+	refilter(v);
+}
+
+const char* InventoryPanel::tabTitle(const InventoryView& v) const {
+	if (v.hasCategories) {
+		if (const char* n = panelCategoryName(v, _tab)) return n;
+		if (_tab < InventoryView::MAX_CATEGORIES) return kCategoryFallback[_tab];
+		return kCategoryFallback[0];
+	}
+	return kTabNames[_tab < ITEM_TABS ? _tab : 0];
+}
+
 void InventoryPanel::refilter(const InventoryView& v) {
+	if (v.hasCategories && _tab >= u32(v.categoryCount)) {
+		_tab = 0;
+		_scroll = 0;
+	}
+	if (!v.hasCategories && _tab >= ITEM_TABS) {
+		_tab = 0;
+		_scroll = 0;
+	}
 	if (_filteredVersion == v.version && _filteredTab == _tab && _filteredPage == _page && _filteredSide == _side) return;
 	_filteredVersion = v.version;
 	_filteredTab = _tab;
@@ -524,7 +603,7 @@ void InventoryPanel::refilter(const InventoryView& v) {
 	const ItemEntry* list = items(v);
 	const u32 total = itemCount(v);
 	for (u32 i = 0; i < total && _shownCount < INVENTORY_MAX; ++i)
-		if ((_page == PAGE_CHEST && !(v.chest.trade && (list[i].flags & ITEMF_NOSELL))) || (_page != PAGE_CHEST && (_tab == TAB_ALL || tabOf(list[i].kind) == _tab)))
+		if ((_page == PAGE_CHEST && !(v.chest.trade && (list[i].flags & ITEMF_NOSELL))) || (_page != PAGE_CHEST && panelItemInTab(v, list[i], _tab)))
 			_shown[_shownCount++] = i;
 	_scroll = clamp(_scroll, 0, maxScroll());
 	_dirty = true;
@@ -631,7 +710,7 @@ InventoryPanel::Hit InventoryPanel::hitTest(int x, int y) const {
 	}
 	if (_page == PAGE_DIARY) {
 		// The frame's corner holds the back arrow; the left column, the four tabs.
-		if (y < logY(kLogTabs[0])) {
+		if (y < logY(32)) {
 			h.region = x < logX(36) ? R_BACK : R_NONE;
 			return h;
 		}
@@ -891,8 +970,9 @@ PanelCommand InventoryPanel::update(const PanelInput& in, const InventoryView& v
 				}
 				if (in.confirm) use(entryOf(v, _selected));
 			} else {
-				if (in.prevTab && !wasAssigning) setTab(ItemTab((_tab + ITEM_TABS - 1) % ITEM_TABS));
-				if (in.nextTab && !wasAssigning) setTab(ItemTab((_tab + 1) % ITEM_TABS));
+				const u32 tabCount = u32(panelTabCount(v));
+				if (in.prevTab && !wasAssigning) setCategory((_tab + tabCount - 1) % tabCount, v);
+				if (in.nextTab && !wasAssigning) setCategory((_tab + 1) % tabCount, v);
 				if (in.confirm && !wasAssigning) use(sel);
 				if (in.assign && sel && (sel->flags & ITEMF_QUICK)) {
 					_assigning = !_assigning;
@@ -1033,10 +1113,10 @@ PanelCommand InventoryPanel::update(const PanelInput& in, const InventoryView& v
 			case R_BARS: close(); break;
 			case R_KIND:
 				// A tap on the kind's name goes on to the next kind (a long press was the report).
-				setTab(ItemTab((_tab + 1) % ITEM_TABS));
+				setCategory((_tab + 1) % u32(panelTabCount(v)), v);
 				break;
-			case R_PREV_TAB: setTab(ItemTab((_tab + ITEM_TABS - 1) % ITEM_TABS)); break;
-			case R_NEXT_TAB: setTab(ItemTab((_tab + 1) % ITEM_TABS)); break;
+			case R_PREV_TAB: setCategory((_tab + u32(panelTabCount(v)) - 1) % u32(panelTabCount(v)), v); break;
+			case R_NEXT_TAB: setCategory((_tab + 1) % u32(panelTabCount(v)), v); break;
 			case R_TILE: {
 				const ItemEntry& e = items(v)[_shown[end.index]];
 				if (e.symbol == _selected && _inspect > 0.0f) use(&e);
@@ -1280,7 +1360,7 @@ void InventoryPanel::drawPlay(const InventoryView& v) {
 		_canvas.text(Canvas::W / 2, BUTTON_Y - 17, v.message, GOLD, ui::TEXT, ui::CENTER, Canvas::W - 8, true);
 }
 
-void InventoryPanel::drawTabs(const InventoryView&) {
+void InventoryPanel::drawTabs(const InventoryView& v) {
 	// The strip above the cells: L | the kind's name on the game's title plate | R.
 	const int y0 = TABS_Y, y1 = TABS_Y + TABS_H;
 	const ItemPicture* plate = _skin ? _skin->bar(_skin->title) : nullptr;
@@ -1291,7 +1371,7 @@ void InventoryPanel::drawTabs(const InventoryView&) {
 		_canvas.fill(TITLE_X0, y0, TITLE_X1, y0 + 1, TAB_LIGHT);
 		_canvas.fill(TITLE_X0, y1 - 1, TITLE_X1, y1, TAB_DARK);
 	}
-	_canvas.text((TITLE_X0 + TITLE_X1) / 2, y0 + (TABS_H - Ui::lineHeight()) / 2, tr(kTabNames[_tab]), TITLE, ui::TEXT, ui::CENTER,
+	_canvas.text((TITLE_X0 + TITLE_X1) / 2, y0 + (TABS_H - Ui::lineHeight()) / 2, tr(tabTitle(v)), TITLE, ui::TEXT, ui::CENTER,
 	             TITLE_X1 - TITLE_X0 - 8, true);
 	for (int k = 0; k < 2; ++k) {
 		// L and R at the ends, in the game's frame as the shoulder buttons change the kind.
@@ -1357,7 +1437,7 @@ void InventoryPanel::drawGrid(const InventoryView& v) {
 	if (_shownCount == 0)
 		_canvas.text((x0 + x1) / 2, y0 + GRID_H / 2 - 7,
 		             _page == PAGE_CHEST ? (_side == 0 ? (v.chest.trade ? tr("Товара нет") : tr("Сундук пуст")) : tr("В рюкзаке пусто"))
-		                                 : v.present ? tr(kTabNames[_tab]) : tr("Инвентаря нет"),
+		                                 : v.present ? tr(tabTitle(v)) : tr("Инвентаря нет"),
 		             TEXT_DIM, ui::TEXT, ui::CENTER, 0, true);
 	_canvas.unclip();
 	if (_page == PAGE_CHEST && v.chest.trade && !(v.messageTime > 0.0f && v.message[0])) {
@@ -1597,28 +1677,30 @@ void InventoryPanel::drawDiary(const InventoryView& v) {
 	}
 	static const char* const kTabs[4] = {"Текущие", "Выполнено", "Провалено", "Заметки"};
 	for (int i = 0; i < 4; ++i) {
-		const int y0 = logY(kLogTabs[i]), y1 = logY(kLogTabs[i + 1]);
 		const bool on = i == _diaryTab;
-		const int tx = logX(44), ty = (y0 + y1) / 2 - 6;
+		const int tx = logX(44), ty = logRowTextY(kLogTabs[i], kLogTabs[i + 1]);
 		const int tw = _canvas.text(tx, ty, tr(kTabs[i]), on ? TITLE : TEXT_DIM, ui::TEXT, ui::LEFT,
 		                             logX(172) - logX(44) - 2, true);
 		// The chosen tab is marked by a white underline, not by a filled box.
 		if (on) _canvas.fill(tx, ty + 13, tx + tw, ty + 14, 0xFFFFFFFFu);
 	}
-	// The chapter's number, the day and the time, under the tabs.
-	char when[40];
-	int y = logY(326);
+	// The chapter's number, the day and the time in the two rows under the tabs.
+	char when[64];
+	const int minutes = int(max(v.timeOfDay, 0.0f) * 60.0f + 0.5f) % (24 * 60);
+	const int infoX = logX(40), infoW = logX(172) - logX(40);
+	const int rowA = logRowTextY(kLogInfo[0], kLogInfo[1]);
+	const int rowB = logRowTextY(kLogInfo[1], kLogInfo[2]);
 	if (v.chapterNumber > 0) {
 		snprintf(when, sizeof(when), "%s %d", tr("Глава"), int(v.chapterNumber));
-		_canvas.text(logX(40), y, when, GOLD, ui::TEXT, ui::LEFT, logX(172) - logX(40), true);
-		y += 14;
+		_canvas.text(infoX, rowA, when, GOLD, ui::TEXT, ui::LEFT, infoW, true);
+		snprintf(when, sizeof(when), "%s %d  %02d:%02d", tr("День"), int(v.day) + 1, minutes / 60, minutes % 60);
+		_canvas.text(infoX, rowB, when, TEXT_DIM, ui::TEXT, ui::LEFT, infoW, true);
+	} else {
+		snprintf(when, sizeof(when), "%s %d", tr("День"), int(v.day) + 1);
+		_canvas.text(infoX, rowA, when, TEXT_DIM, ui::TEXT, ui::LEFT, infoW, true);
+		snprintf(when, sizeof(when), "%02d:%02d", minutes / 60, minutes % 60);
+		_canvas.text(infoX, rowB, when, TEXT_DIM, ui::TEXT, ui::LEFT, infoW, true);
 	}
-	snprintf(when, sizeof(when), "%s %d", tr("День"), int(v.day) + 1);
-	_canvas.text(logX(40), y, when, TEXT_DIM, ui::TEXT, ui::LEFT, logX(172) - logX(40), true);
-	y += 14;
-	const int minutes = int(max(v.timeOfDay, 0.0f) * 60.0f + 0.5f) % (24 * 60);
-	snprintf(when, sizeof(when), "%02d:%02d", minutes / 60, minutes % 60);
-	_canvas.text(logX(40), y, when, TEXT_DIM, ui::TEXT, ui::LEFT, logX(172) - logX(40), true);
 
 	ensureDiarySelection(v);
 	int rows[InventoryView::DIARY_TOPICS];

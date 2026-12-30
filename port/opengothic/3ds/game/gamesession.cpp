@@ -5,18 +5,139 @@
 #include <Tempest/MemReader>
 #include <Tempest/MemWriter>
 #include <cctype>
+#include <cstdio>
+#include <cstring>
 
 #include "utils/string_frm.h"
 #include "worldstatestorage.h"
 #include "world/objects/npc.h"
 #include "world/world.h"
 #include "serialize.h"
+#include "game/questlog.h"
 #include "camera.h"
 #include "gothic.h"
+#include "og_archolos.h"
+#ifdef G3DS_RG52
+#include "game/compatibility/directmemory.h"
+#endif
 #include "og_diag.h"
 #include "sys.h"
 
 using namespace Tempest;
+
+namespace {
+bool hasNonSpace(std::string_view v) {
+  for(char c : v)
+    if(c!=' ' && c!='\t' && c!='\r' && c!='\n')
+      return true;
+  return false;
+  }
+
+void writeQuestLogLocalizationEntry(Serialize& fout, zenkit::DaedalusVm& vm, const QuestLog& log) {
+  const auto refs = g3::og::buildQuestLogLocalization(vm, log);
+  fout.write(g3::og::kQuestLogLocalizationMagic, g3::og::kQuestLogLocalizationVersion);
+  fout.write(uint32_t(refs.size()));
+  for(const auto& r : refs) {
+    fout.write(r.topicSymbol);
+    fout.write(uint32_t(r.entrySymbols.size()));
+    for(const auto& e : r.entrySymbols)
+      fout.write(e);
+    }
+  }
+
+bool readQuestLogLocalizationEntry(Serialize& fin, zenkit::DaedalusVm& vm, QuestLog& log) {
+  try {
+    uint32_t magic = 0;
+    uint16_t version = 0;
+    fin.read(magic, version);
+    if(magic != g3::og::kQuestLogLocalizationMagic || version != g3::og::kQuestLogLocalizationVersion)
+      return false;
+    uint32_t qc = 0;
+    fin.read(qc);
+    if(qc > 100000u)
+      return false;
+    std::vector<g3::og::QuestLogLocalizationRefs> refs(qc);
+    for(uint32_t i=0; i<qc; ++i) {
+      fin.read(refs[i].topicSymbol);
+      uint32_t ec = 0;
+      fin.read(ec);
+      if(ec > 1000000u)
+        return false;
+      refs[i].entrySymbols.resize(ec);
+      for(uint32_t j=0; j<ec; ++j)
+        fin.read(refs[i].entrySymbols[j]);
+      }
+    g3::og::applyQuestLogLocalizationRefs(vm, log, refs);
+    return true;
+    } catch(const std::exception&) {
+    } catch(...) {
+    }
+  return false;
+  }
+
+void applyArcholosHardcore(GameScript& script, bool newGame) {
+  auto& vm = script.getVm();
+  if(g3::og::detectContentProfile(vm, Gothic::inst().version().game) != g3::og::ContentProfile::Archolos2)
+    return;
+  const g3::og::HardcoreMode mode = g3::og::readHardcoreModeFromSettings();
+  if(newGame && g3::og::writeHardcoreModeToSettings(mode))
+    Gothic::flushSettings();
+  g3::og::applyHardcoreModeToVm(vm, mode, newGame);
+  std::fprintf(stderr, "[og] Archolos 2.0 Hardcore: %s (enabled=%d difficulty=%d)\n",
+               g3::og::hardcoreModeName(mode), int(g3::og::hardcoreModeEnabled(mode)),
+               g3::og::hardcoreModeDifficulty(mode));
+  }
+} // namespace
+
+namespace g3::og {
+HardcoreMode readHardcoreModeFromSettings() {
+  const std::string enabled(Gothic::settingsGetS("HARDCORE", "Hardcore_Enabled"));
+  const std::string difficulty(Gothic::settingsGetS("HARDCORE", "Hardcore_Difficulty"));
+  // An original PC Gothic.ini has only the option keys in [HARDCORE] (no
+  // Hardcore_Enabled); treat a present section with Hardcore_Difficulty as
+  // hardcore enabled for compatibility.
+  if(!hasNonSpace(enabled) && hasNonSpace(difficulty) && Gothic::settingsHasSection("HARDCORE"))
+    return parseHardcoreMode("1", difficulty);
+  return parseHardcoreMode(enabled, difficulty);
+  }
+
+bool writeHardcoreModeToSettings(HardcoreMode mode) {
+  auto get = [](std::string_view key) {
+    return std::string(Gothic::settingsGetS("HARDCORE", key));
+    };
+  bool changed = false;
+  auto setIfChanged = [&](const char* key, std::string_view value) {
+    if(get(key) != value) {
+      Gothic::settingsSetS("HARDCORE", key, value);
+      changed = true;
+      }
+    };
+
+  if(mode == HardcoreMode::Normal) {
+    // Do not create a [HARDCORE] section on a clean Normal start; only clear
+    // an explicit enable flag left by a previous Hardcore choice.
+    if(get("Hardcore_Enabled") == "1") {
+      Gothic::settingsSetS("HARDCORE", "Hardcore_Enabled", "0");
+      changed = true;
+      }
+    return changed;
+    }
+
+  setIfChanged("Hardcore_Enabled", "1");
+  char diff[2] = {char('0' + hardcoreModeDifficulty(mode)), '\0'};
+  setIfChanged("Hardcore_Difficulty", diff);
+  // Ensure the Custom option keys exist.  Existing user values are kept; only
+  // missing keys get the INIT_MOD defaults (INIT_MOD itself skips the whole
+  // block once the section exists).
+  for(const HardcoreIniDefault& d : hardcoreIniDefaults()) {
+    if(get(d.key).empty()) {
+      Gothic::settingsSetS("HARDCORE", d.key, d.value);
+      changed = true;
+      }
+    }
+  return changed;
+  }
+} // namespace g3::og
 
 // rate 14.5 to 1
 const uint64_t GameSession::multTime=14500;
@@ -77,6 +198,7 @@ GameSession::GameSession(std::string file) {
 
   PortEngine::ogDiagMem("session before vm");
   vm.reset(new GameScript(*this));
+  applyArcholosHardcore(*vm, true);
   PortEngine::ogDiagMem("session after vm");
   initPerceptions();
   PortEngine::ogDiagMem("session after perc");
@@ -153,6 +275,7 @@ GameSession::GameSession(Serialize &fin) {
 
   cam.reset(new Camera());
   vm.reset(new GameScript(*this));
+  applyArcholosHardcore(*vm, false);
 #ifndef __3DS__
   vm->initDialogs();
 #endif
@@ -176,6 +299,12 @@ GameSession::GameSession(Serialize &fin) {
 
   fin.setEntry("game/quests");
   vm->loadQuests(fin);
+  if(g3::og::detectContentProfile(vm->getVm(), Gothic::inst().version().game) == g3::og::ContentProfile::Archolos2) {
+    // Optional extra ZIP entry; old saves without it keep the raw text stored
+    // in "game/quests".
+    if(fin.setEntry("game/quests_meta"))
+      readQuestLogLocalizationEntry(fin, vm->getVm(), const_cast<QuestLog&>(vm->questLog()));
+    }
 
   fin.setEntry("game/daedalus");
   vm->loadVar(fin);
@@ -183,6 +312,15 @@ GameSession::GameSession(Serialize &fin) {
   if(auto hero = wrld->player())
     vm->setInstanceNPC("HERO",*hero);
 
+  if(vm->hasDma()) {
+    // Ikarus and LeGo restart in a new process: the original engine runs the
+    // script init functions after loading, and LeGo restores its handles from
+    // the file stored in the savegame.
+    initPerceptions();
+    fin.setStage("game/dma");
+    vm->dmaLoad(fin);
+    initScripts(false,true);
+    }
   fin.setEntry("game/camera");
   cam->load(fin,wrld->player());
   Gothic::inst().setLoadingProgress(96);
@@ -192,10 +330,14 @@ GameSession::~GameSession() {
   }
 
 void GameSession::save(Serialize &fout, std::string_view name, const Pixmap& screen) {
+  // LeGo's archive callback and CoM's torch check may update script globals.
+  // Run them before taking the world or Daedalus snapshot.
+  vm->dmaBeforeSave();
   SaveGameHeader hdr;
+  g3::og::ContentProfile contentProfile = g3::og::ContentProfile::Unknown;
   hdr.version   = Serialize::Version::Current;
   hdr.name      = name;
-  hdr.world     = wrld->name();
+  hdr.world     = vm->dmaSaveWorldName(wrld->name());
   {
   time_t now = std::time(nullptr);
   tm*    tp  = std::localtime(&now);
@@ -207,12 +349,49 @@ void GameSession::save(Serialize &fout, std::string_view name, const Pixmap& scr
 
   fout.setEntry("header");
   fout.write(hdr);
+#ifdef G3DS_RG52
+  // The reader consumes this list directly after SaveGameHeader. Switching
+  // to meta/content closes the header entry permanently.
+  fout.write(uint16_t(visitedWorlds.size()));
+  for(auto& i:visitedWorlds)
+    fout.write(i.name);
+#endif
+  {
+  // Content-profile metadata lives in its own ZIP entry and does not touch
+  // SaveGameHeader/Serialize::Version.  Old readers ignore it; old saves
+  // simply have no "meta/content" entry.
+  g3::og::SaveContentMeta meta;
+  auto& svm = vm->getVm();
+  const g3::og::ContentProfile profile = g3::og::detectContentProfile(svm, Gothic::inst().version().game);
+  contentProfile = profile;
+  meta.profile         = uint8_t(profile);
+  meta.gameVersion     = uint16_t(g3::og::vmSymbolInt(svm, "GAME_VERSION", 0));
+  meta.hardcore        = g3::og::vmSymbolInt(svm, "HARDCORE", 0) != 0 ? 1 : 0;
+  meta.initialHardcore = g3::og::vmSymbolInt(svm, "INITIALISHARDCORE", 0) != 0 ? 1 : 0;
+  meta.symbolCount     = uint32_t(svm.symbols().size());
+  const std::string vname = g3::og::vmSymbolString(svm, "GAME_VERSION_NAME");
+  uint32_t fp = 2166136261u;
+  auto mixByte = [&](uint8_t b) { fp ^= b; fp *= 16777619u; };
+  for (unsigned char c : vname) mixByte(c);
+  mixByte(meta.gameVersion & 0xFF);
+  mixByte((meta.gameVersion >> 8) & 0xFF);
+  mixByte(meta.profile);
+  for (int sh = 0; sh < 32; sh += 8) mixByte(uint8_t((meta.symbolCount >> sh) & 0xFF));
+  meta.scriptFingerprint = fp;
+  const std::string display = g3::og::archolosGetWorldName(vm.get(), wrld->name());
+  const size_t n = std::min(display.size(), sizeof(meta.displayWorld) - 1);
+  if (n != 0) std::memcpy(meta.displayWorld, display.data(), n);
+  meta.displayWorld[n] = '\0';
+  g3::og::writeSaveContentMeta(fout, meta);
+  }
+#ifndef G3DS_RG52
   {
   uint16_t wssSize = uint16_t(visitedWorlds.size());
   fout.write(wssSize);
   for(auto& i:visitedWorlds)
     fout.write(i.name);
   }
+#endif
 
   fout.setEntry("preview.jpg");
   fout.write(std::tie(screen,"jpg"));
@@ -250,12 +429,18 @@ void GameSession::save(Serialize &fout, std::string_view name, const Pixmap& scr
 
   fout.setEntry("game/quests");
   vm->saveQuests(fout);
+  if(contentProfile == g3::og::ContentProfile::Archolos2) {
+    // Separate entry so old OpenGothic readers/saves stay compatible.
+    fout.setEntry("game/quests_meta");
+    writeQuestLogLocalizationEntry(fout, vm->getVm(), vm->questLog());
+    }
 #ifdef __3DS__
   PortEngine::ogDiag("save: quests");
 #endif
 
   fout.setEntry("game/daedalus");
   vm->saveVar(fout);
+  vm->dmaSave(fout);
   Gothic::inst().setLoadingProgress(80);
 #ifdef __3DS__
   PortEngine::ogDiag("save: session stages done");
@@ -355,6 +540,11 @@ void GameSession::tick(uint64_t dt) {
   const double gsScale = g3::sys::timeMs();
 #endif
 
+  // Archolos 2.0 C_CANPROGRESSTIME: keep only the world clock frozen (the
+  // simulation dt below still advances AI/animations/physics). ISINCAMERA is
+  // driven from the port's cutscene/free-camera state before the callback.
+  const bool progressTime = vm->dmaCanProgressTime();
+
   // apply ztime multiplyer
   dt = dt*timeMul + timeMulFract;
   timeMulFract = dt%1000;
@@ -362,9 +552,11 @@ void GameSession::tick(uint64_t dt) {
 
   ticks+=dt;
 
-  uint64_t add = dt*multTime + wrldTimePart;
-  wrldTimePart = add%divTime;
-  wrldTime.addMilis(add/divTime);
+  if(progressTime) {
+    uint64_t add = dt*multTime + wrldTimePart;
+    wrldTimePart = add%divTime;
+    wrldTime.addMilis(add/divTime);
+  }
 #ifdef __3DS__
   const double gsVm0 = g3::sys::timeMs();
 #endif
@@ -396,6 +588,13 @@ void GameSession::tick(uint64_t dt) {
   const double gsW1 = g3::sys::timeMs();
   gGsTickPerf.add(gsScale-gs0, gsVm1-gsVm0, gsW1-gsVm1, gsVm0-gsScale, gsW1-gs0);
 #endif
+  // Archolos 2.0 KM_PERFRAME runs once per frame of an active session, after
+  // the script/world update and only outside pause/loading/menu states.
+  if(!exitSessionFlg && wrld &&
+     Gothic::inst().checkLoading()==Gothic::LoadState::Idle &&
+     !Gothic::inst().isPause())
+    g3::og::archolosKmPerFrame(vm.get());
+
   // std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
   if(exitSessionFlg) {
@@ -451,9 +650,19 @@ auto GameSession::implChangeWorld(std::unique_ptr<GameSession>&& game,
     return std::move(game);
     }
 
+  vm->dmaChangeLevel(true);
+
   HeroStorage hdata;
-  if(auto hero = wrld->player())
+  if(auto hero = wrld->player()) {
+    // Archolos 2.0 (patch 0x43BE81 / section 41): a level/world transition
+    // ends an active transformation form (47..60).  Do this before the hero
+    // storage snapshot so the new world receives the normal hero.  G1/G2/
+    // 1.2.11 keep the existing behaviour.
+    if(hero->isTransformed() &&
+       g3::og::detectContentProfile(vm->getVm(), Gothic::inst().version().game) == g3::og::ContentProfile::Archolos2)
+      hero->transformBack();
     hdata.save(*hero);
+    }
   clearWorld();
 
   vm->resetVarPointers();
@@ -495,6 +704,7 @@ auto GameSession::implChangeWorld(std::unique_ptr<GameSession>&& game,
       break;
       }
 
+  vm->dmaChangeLevel(false);
   cam->reset(wrld->player());
   Log::i("Done loading world[",world,"]");
   return std::move(game);
@@ -572,7 +782,7 @@ void GameSession::initPerceptions() {
     vm->getVm().call_function("initPerceptions");
   }
 
-void GameSession::initScripts(bool firstTime) {
+void GameSession::initScripts(bool firstTime, bool afterLoad) {
   auto wname = wrld->name();
   auto dot   = wname.rfind('.');
   auto name  = (dot==std::string::npos ? wname : wname.substr(0,dot));
@@ -601,5 +811,8 @@ void GameSession::initScripts(bool firstTime) {
     PortEngine::ogDiagMem("script init_world");
     }
 
-  wrld->resetPositionToTA();
+  if(!afterLoad)
+    wrld->resetPositionToTA(); else
+    vm->dmaGameLoaded();
+  g3::og::archolosLogHookSummary(vm.get());
   }

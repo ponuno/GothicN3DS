@@ -107,6 +107,8 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	const char* settingsPath = nullptr;
 	const char* bottomPath = nullptr;
 	bool openMenu = false;
+	bool showStartMenu = false;
+	bool startMenuConfirm = false;
 	bool uiSelect = false;
 	bool uiConfirm = false;
 	bool uiDialog = false;
@@ -207,6 +209,15 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 			openMenu = true;
 			continue;
 		}
+		if (std::strcmp(a, "--start-menu") == 0) {
+			showStartMenu = true;
+			continue;
+		}
+		if (std::strcmp(a, "--start-menu-confirm") == 0) {
+			showStartMenu = true;
+			startMenuConfirm = true;
+			continue;
+		}
 		args.push_back(a);
 	}
 
@@ -220,6 +231,7 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	PortEngine::OpenGothicConfig cfg;
 	cfg.world = world.empty() ? nullptr : world.c_str();
 	cfg.settingsPath = settingsPath;
+	cfg.startMenu = showStartMenu;
 	cfg.uiPakPath = vfsSource;
 	cfg.legacyPakPath = (vfsSource != nullptr && *vfsSource) ? vfsSource : nullptr;
 	if (const char* cdir = std::getenv("G3DS_OG_COLLISION_DIR"); cdir != nullptr && *cdir) cfg.collisionDir = cdir;
@@ -244,6 +256,12 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 	auto* pl = runtime.player();
 	std::printf("world=%s npcs=%u hero=%s\n", w ? std::string(w->name()).c_str() : "(null)",
 	            w ? w->npcCount() : 0u, pl ? "yes" : "no");
+	if (startMenuConfirm) {
+		PortEngine::OpenGothicMenuInput mi;
+		mi.confirm = true;
+		const auto sr = runtime.startMenuInput(mi);
+		std::printf("start-menu confirm result=%d active=%d\n", int(sr), int(runtime.startMenuActive()));
+	}
 
 	// Optional multi-frame host smoke test (the 3DS main drives the same
 	// tick/render loop continuously).
@@ -553,7 +571,8 @@ int runOpengothicHost(int argc, const char** argv, const char* defaultG, bool ha
 		            (unsigned long long)rs.visibleClusters, (unsigned long long)rs.visibilityClusters,
 		            unsigned(os.batches), (unsigned long long)rs.sceneTriangles, ss.trianglesSubmitted,
 		            ss.trianglesClipped, ss.trianglesBackface, ss.trianglesRasterised, ss.pixelsWritten);
-		if (rs.visibleClusters == 0 || rs.sceneTriangles == 0 || nonBlack == 0 || distinctBuckets < 8) {
+		if (!runtime.startMenuActive() &&
+		    (rs.visibleClusters == 0 || rs.sceneTriangles == 0 || nonBlack == 0 || distinctBuckets < 8)) {
 			std::fprintf(stderr, "error: port renderer produced no rasterized geometry\n");
 			runtime.stop();
 			g3::gfx::shutdown();

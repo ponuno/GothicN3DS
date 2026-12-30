@@ -19,9 +19,14 @@ struct SrcSound {
 	u32 channels = 1;         // 1, or 2 for music (interleaved)
 };
 
-// Reads a WAV file: PCM of 8, 16, 24 and 32 bits, 32-bit float, IMA and
-// Microsoft ADPCM, any number of channels (mixed down to one). Returns false,
-// with the reason in `why`, for anything else.
+// What the bytes are: told by the magic ("RIFF"/"WAVE" or "OggS"), not the file name.
+enum class AudioContainer : u8 { Unknown, Wav, Ogg };
+AudioContainer audioContainer(const std::vector<u8>& file);
+
+// Reads a WAV file (PCM of 8, 16, 24 and 32 bits, 32-bit float, IMA and
+// Microsoft ADPCM, any number of channels, mixed down to one) or an Ogg
+// Vorbis stream (.ogg/.oga, so a new Archolos voice *.WAV or music file is
+// read the same way). Returns false, with the reason in `why`, for anything else.
 bool decodeWav(const std::vector<u8>& file, SrcSound& out, std::string& why, bool keepStereo = false);
 // Brings the rate down to `maxRate` if it is higher (averaging, so that what
 // the lower rate cannot hold does not fold back as noise).
@@ -58,9 +63,11 @@ struct MusicBakeResult {
 	std::vector<std::string> missing; // tracks not in the folder
 	std::vector<std::string> unusable;
 };
-// Runs every instance of the scripts' class C_MUSICTHEME, looks for a WAV file
-// named like the one it names in `dir` and adds "music/<name>" (stereo kept, the
-// rate brought down to `maxRate`) to `pak`: the archive "music.pak".
+// Runs every instance of the scripts' class C_MUSICTHEME, looks for a WAV or
+// Ogg Vorbis file (.wav/.ogg/.oga) named like the one it names in `dir` and
+// adds "music/<name>" (stereo kept, the rate brought down to `maxRate`) to `pak`:
+// the archive "music.pak". If the scripts have no C_MUSICTHEME instances (the
+// Archolos music system), every WAV/Ogg track in `dir` is baked.
 MusicBakeResult bakeMusic(ScriptVm& vm, const std::string& dir, u32 maxRate, PakWriter& pak);
 // For the tests: a track of `seconds` seconds, with a loop.
 std::vector<u8> encodeMusic(const SrcSound& sound, u32 loopStart = 0, u32 loopEnd = 0);

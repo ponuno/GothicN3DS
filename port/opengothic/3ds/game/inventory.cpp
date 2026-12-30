@@ -10,6 +10,7 @@
 #include "serialize.h"
 #include "gothic.h"
 #include "og_legacy.h"
+#include "og_archolos.h"
 
 using namespace Tempest;
 
@@ -422,6 +423,7 @@ bool Inventory::setSlot(Item *&slot, Item* next, Npc& owner, bool force) {
     }
 
   if(slot!=nullptr) {
+    Item* old = slot;
     auto& itData   = slot->handle();
     auto  mainFlag = ItmFlags(itData.main_flag);
     auto  flag     = ItmFlags(itData.flags);
@@ -444,6 +446,7 @@ bool Inventory::setSlot(Item *&slot, Item* next, Npc& owner, bool force) {
       }
     else if(mainFlag & ITM_CAT_FF){
       owner.setRangedWeapon(MeshObjects::Mesh());
+      vm.dmaEquipItem(owner,*old,false);
       }
     vm.invokeItem(&owner,uint32_t(itData.on_unequip));
     }
@@ -466,6 +469,8 @@ bool Inventory::setSlot(Item *&slot, Item* next, Npc& owner, bool force) {
     applyWeaponStats(owner,*slot,1);
     }
   vm.invokeItem(&owner,uint32_t(itData.on_equip));
+  if(ItmFlags(itData.main_flag) & ITM_CAT_FF)
+    vm.dmaEquipItem(owner,*next,true);
   return true;
   }
 
@@ -909,8 +914,19 @@ bool Inventory::use(size_t cls, Npc &owner, uint8_t slotHint, bool force) {
 
   // owner.stopDlgAnim();
   setCurrentItem(it->clsId());
+  {
+    g3::og::EngineHookCall hookCall;
+    hookCall.item = std::shared_ptr<zenkit::IItem>(
+      std::shared_ptr<zenkit::DaedalusInstance>(), &itData);
+    hookCall.ecx = g3::og::archolosInstancePtr(&owner.world().script(), hookCall.item);
+    if(hookCall.ecx.value_or(0) != 0)
+      g3::og::archolosInvokeEngineHook(&owner.world().script(),
+        "OCITEM__GETSTATEEFFECTFUNC_HOOK", hookCall);
+  }
   if(itData.on_state[0]!=0){
     auto& vm = owner.world().script();
+    if(owner.isPlayer())
+      vm.dmaItemUse(*it);
     vm.invokeItem(&owner,uint32_t(itData.on_state[0]));
     }
 
@@ -950,6 +966,8 @@ void Inventory::invalidateCond(Item *&slot, Npc &owner) {
 
 void Inventory::autoEquipWeapons(Npc &owner) {
   if(owner.isMonster())
+    return;
+  if(owner.world().script().dmaEquipBestWeapons(owner))
     return;
   equipBestMeleeWeapon(owner);
   equipBestRangedWeapon(owner);

@@ -398,6 +398,13 @@ const Animation::Sequence* AnimationSolver::implSolveAnim(AnimationSolver::Anim 
     return solveFrm("S_IDROP");
   if(a==Anim::PointAt)
     return solveFrm("T_POINT");
+  if(a==Anim::No)
+    return solveFrm("T_NO");
+  if(a==Anim::WaterTakeItem) {
+    if(const Animation::Sequence* s = solveFrm("T_WATERTAKEITEM"))
+      return s;
+    return solveFrm("S_IGET");
+    }
 
   return nullptr;
   }

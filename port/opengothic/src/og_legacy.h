@@ -19,6 +19,7 @@ namespace g3 {
 struct Mat4;
 struct Vec3;
 struct Settings;
+class Pak;
 }
 
 class World;
@@ -117,8 +118,12 @@ public:
 	// `worldName` may be OpenGothic's "world.zen"; the extension and directory
 	// are stripped and the name is lower-cased. Returns false when the archive
 	// has no such Legacy world.
-	static bool probe(const char* pakPath, std::string_view worldName);
-	bool open(const char* pakPath, std::string_view worldName, const g3::Settings& settings, bool console);
+	static bool probe(const char* pakPath, std::string_view worldName, const g3::Pak* sharedPak = nullptr);
+	// `sharedPak`, when opened from the same `pakPath`, supplies the entry and
+	// name tables so this scene does not allocate a second copy of them (the
+	// 3DS UI keeps legacy.pak open for the whole session).
+	bool open(const char* pakPath, std::string_view worldName, const g3::Settings& settings, bool console,
+	          const g3::Pak* sharedPak = nullptr);
 	void close();
 	bool active() const;
 	bool indoor() const;

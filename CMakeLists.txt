@@ -18,6 +18,7 @@ endif ()
 option(G3DS_WITH_ZENKIT "Build the ZenGin importer (fetches ZenKit)" ON)
 option(G3DS_OPENGOTHIC "Build the OpenGothic-based logic core (host port)" ON)
 option(G3DS_BAKER_ONLY "Build only g3ds-bake (no runtime, no tests): for Windows, see windows/README.md" OFF)
+set(G3DS_OG_HOST_EXE "" CACHE FILEPATH "Windows g3ds-og-host.exe to embed in Gothic3DS-Baker.exe (bakes Archolos/Gothic II collision caches)")
 if (G3DS_BAKER_ONLY)
     set(G3DS_BUILD_TESTS OFF)
 else ()
@@ -37,6 +38,12 @@ target_include_directories(rg_etc1 PUBLIC third_party/rg_etc1)
 # Third-party code as it is: no warnings, and its unaligned table reads are
 # not ours to report in a sanitizer build.
 target_compile_options(rg_etc1 PRIVATE -w -fno-sanitize=alignment)
+
+# Ogg Vorbis decoding for the baker's voices and music (public domain / MIT, see third_party/stb/LICENSE).
+add_library(stb_vorbis STATIC third_party/stb/stb_vorbis.c)
+target_include_directories(stb_vorbis PUBLIC third_party/stb)
+target_compile_definitions(stb_vorbis PUBLIC STB_VORBIS_NO_STDIO)
+target_compile_options(stb_vorbis PRIVATE -w)
 
 # ---- runtime: the same sources the 3DS Makefile compiles ----
 add_library(g3core STATIC core/src/pak.cpp core/src/tex.cpp)
@@ -92,6 +99,7 @@ set(G3DS_BAKE_SOURCES
     tools/bake/fight_ai.cpp
     tools/bake/dialogue_bake.cpp
     tools/bake/font_bake.cpp
+    tools/bake/media_bake.cpp
     tools/bake/daedalus.cpp
     tools/bake/synth_script.cpp
     tools/bake/synth_actor.cpp
@@ -107,6 +115,7 @@ set(G3DS_BAKE_SOURCES
     tools/bake/grass_report.cpp
     tools/bake/grass_map.cpp
     tools/bake/grass_bake.cpp
+    tools/bake/vfs_pack.cpp
     tools/bake/weather_sfx_bake.cpp
     tools/bake/ground_fx.cpp
     tools/bake/lod.cpp
@@ -121,15 +130,53 @@ if (G3DS_WITH_ZENKIT)
     set(ZK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(ZK_ENABLE_ASAN OFF CACHE BOOL "" FORCE)
     set(ZK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    if(G3DS_RG52)
+        # ZenKit's Union ZippedStream reader and OpenGothic saves must
+        # share a single miniz implementation (and the same struct ABI).
+        set(ZK_ENABLE_ZIPPED_VDF ON CACHE BOOL "Read Union VDF archives" FORCE)
+        set(FETCHCONTENT_SOURCE_DIR_MINIZ "${CMAKE_CURRENT_SOURCE_DIR}/platform/rg52/miniz")
+    endif()
     # Pinned: the importer is written against this revision's API.
     # Offline: pass -DFETCHCONTENT_SOURCE_DIR_ZENKIT=/path/to/ZenKit (with submodules).
+    # The pinned revision's Win32 mmap probe uses CreateFile(L"test.txt") and
+    # fails under MinGW without UNICODE; its mmap implementation itself works
+    # (see cmake/PatchZenKit.cmake, which also fixes the binary archive header
+    # parser needed by Archolos 2.0's material chunk count 3338 = 0x0D0A).
+    if (WIN32)
+        set(_HAS_WIN32_MMAP ON CACHE INTERNAL "ZenKit Win32 mmap is available (patched probe)" FORCE)
+    endif ()
     FetchContent_Declare(zenkit
         GIT_REPOSITORY https://github.com/GothicKit/ZenKit.git
         GIT_TAG ddf27decd5eeb48ec715e6e66e5f5072c51d88ee)
     FetchContent_MakeAvailable(zenkit)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" "-DZENKIT_SOURCE_DIR=${zenkit_SOURCE_DIR}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchZenKit.cmake"
+        RESULT_VARIABLE G3DS_ZENKIT_PATCH_RESULT)
+    if (NOT G3DS_ZENKIT_PATCH_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to apply cmake/PatchZenKit.cmake to ${zenkit_SOURCE_DIR}")
+    endif ()
     # Third-party code as it is: reading nothing into no buffer (a file cut
     # short) is harmless there and not ours to report in a sanitizer build.
     target_compile_options(zenkit PRIVATE -fno-sanitize=nonnull-attribute)
+    if(G3DS_RG52)
+        # LeGo Locals() needs the caller's parameters as well as local variables.
+        # _PM_SaveStruct_DeleteArr recurses and then frees its original argument.
+        set(_script "${zenkit_SOURCE_DIR}/src/DaedalusScript.cc")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_script}")
+        file(READ "${_script}" _src)
+        string(REPLACE "first = parent->index() + 1 + parent->count();"
+                       "first = parent->index() + 1;" _fixed "${_src}")
+        if(_fixed STREQUAL _src)
+            message(FATAL_ERROR "Check ZenKit find_locals_for_function signature")
+        endif()
+        set(_copy "${CMAKE_CURRENT_BINARY_DIR}/rg52-DaedalusScript.cc")
+        file(CONFIGURE OUTPUT "${_copy}" CONTENT "@_fixed@" @ONLY)
+        get_target_property(_sources zenkit SOURCES)
+        list(FILTER _sources EXCLUDE REGEX "(^|/)src/DaedalusScript\\.cc$")
+        set_property(TARGET zenkit PROPERTY SOURCES ${_sources} "${_copy}")
+        target_include_directories(zenkit PRIVATE "${zenkit_SOURCE_DIR}/src")
+    endif()
     list(APPEND G3DS_BAKE_SOURCES tools/bake/import_zen.cpp tools/bake/script_check.cpp)
 else ()
     list(APPEND G3DS_BAKE_SOURCES tools/bake/import_zen_stub.cpp)
@@ -142,7 +189,7 @@ set_source_files_properties(tools/bake/weather_sfx_bake.cpp PROPERTIES
     COMPILE_DEFINITIONS "G3DS_WEATHER_SFX_DIR=\"${G3DS_WEATHER_SFX_DIR}\""
     OBJECT_DEPENDS "${G3DS_WEATHER_SFX_DIR}/G3_RAIN.wav;${G3DS_WEATHER_SFX_DIR}/G3_THUNDER_NEAR.wav;${G3DS_WEATHER_SFX_DIR}/G3_THUNDER_ROLL.wav;${G3DS_WEATHER_SFX_DIR}/G3_THUNDER_FAR.wav")
 target_include_directories(g3tools PUBLIC tools/common tools/bake)
-target_link_libraries(g3tools PUBLIC g3core g3script lz4hc rg_etc1 Threads::Threads)
+target_link_libraries(g3tools PUBLIC g3core g3script lz4hc rg_etc1 stb_vorbis Threads::Threads)
 target_compile_options(g3tools PRIVATE ${G3DS_WARNINGS})
 # The tools are C++20 because ZenKit's headers are; the runtime stays C++17.
 set_target_properties(g3tools PROPERTIES CXX_STANDARD 20)
@@ -168,6 +215,30 @@ if (WIN32 AND G3DS_BAKER_ONLY)
     target_link_libraries(Gothic3DS-Baker PRIVATE comctl32 ole32 shell32 uuid)
     add_subdirectory(tools/dmrender)
     target_link_options(dmrender PRIVATE -static)
+
+    # One-file baker: embed the command-line baker and the music renderer into
+    # Gothic3DS-Baker.exe; at start it unpacks them into %LOCALAPPDATA% and runs
+    # them. No companion executables are needed beside it.
+    file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}/g3ds-bake.exe" G3DS_BAKE_NATIVE)
+    file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}/tools/dmrender/dmrender.exe" G3DS_DMRENDER_NATIVE)
+    string(REPLACE "\\" "\\\\" G3DS_BAKE_RC "${G3DS_BAKE_NATIVE}")
+    string(REPLACE "\\" "\\\\" G3DS_DMRENDER_RC "${G3DS_DMRENDER_NATIVE}")
+    set(G3DS_OG_HOST_LINE "# no collision cache host embedded")
+    set(G3DS_EMBED_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/g3ds-bake.exe;${CMAKE_CURRENT_BINARY_DIR}/tools/dmrender/dmrender.exe")
+    if (G3DS_OG_HOST_EXE AND EXISTS "${G3DS_OG_HOST_EXE}")
+        file(TO_NATIVE_PATH "${G3DS_OG_HOST_EXE}" G3DS_OG_HOST_NATIVE)
+        string(REPLACE "\\" "\\\\" G3DS_OG_HOST_RC "${G3DS_OG_HOST_NATIVE}")
+        set(G3DS_OG_HOST_LINE "103 RCDATA \"${G3DS_OG_HOST_RC}\"")
+        list(APPEND G3DS_EMBED_DEPENDS "${G3DS_OG_HOST_EXE}")
+        message(STATUS "Gothic3DS-Baker: embedding collision host ${G3DS_OG_HOST_EXE}")
+    else ()
+        message(STATUS "Gothic3DS-Baker: G3DS_OG_HOST_EXE is not set; Archolos/Gothic II collision caches will not be embedded")
+    endif ()
+    configure_file(windows/baker_tools.rc.in "${CMAKE_CURRENT_BINARY_DIR}/baker_tools.rc" @ONLY)
+    set(G3DS_EMBEDDED_RC "${CMAKE_CURRENT_BINARY_DIR}/baker_tools.rc")
+    set_source_files_properties("${G3DS_EMBEDDED_RC}" PROPERTIES OBJECT_DEPENDS "${G3DS_EMBED_DEPENDS}")
+    target_sources(Gothic3DS-Baker PRIVATE "${G3DS_EMBEDDED_RC}")
+    add_dependencies(Gothic3DS-Baker g3ds-bake dmrender)
 endif ()
 
 if (G3DS_OPENGOTHIC AND G3DS_WITH_ZENKIT AND NOT G3DS_BAKER_ONLY)

@@ -422,11 +422,56 @@ std::string pictureName(std::string text) {
 	return text;
 }
 
+// The music: the renders (or Ogg tracks) in --music-dir, into music.pak. Kept
+// apart from the scripts' part so that --no-scripts does not lose it: with no
+// script machine (or one without C_MUSICTHEME) every track in the folder is baked.
+void bakeMusicInto(const BakeScripts& scripts, const BakeOptions& opt, PakWriter& pak, ScriptVm& fallbackVm,
+                   const std::function<void(const std::string&)>& line) {
+	if (opt.musicDir.empty() || !scripts.musicPak) return;
+	ScriptVm musicVm;
+	bool haveMusic = false;
+	if (scripts.music) {
+		try {
+			ScriptBakeResult sr;
+			const std::vector<u8> img = bakeScript(*scripts.music, sr);
+			pak.add("script/music", ASSET_SCRIPT, img);
+			u8* blob = static_cast<u8*>(std::malloc(img.size()));
+			if (!blob) throw std::bad_alloc();
+			std::memcpy(blob, img.data(), img.size());
+			if (!musicVm.adopt(blob, u32(img.size()))) throw std::runtime_error("the machine refuses the image");
+			line(format("script/music: %s, %zu bytes", scripts.music->source.c_str(), img.size()));
+			haveMusic = true;
+		} catch (const std::exception& ex) {
+			line(std::string("WARNING: script/music not baked (") + scripts.music->source + ": " + ex.what() + ")");
+		}
+	}
+	try {
+		const MusicBakeResult mb = bakeMusic(haveMusic ? musicVm : fallbackVm, opt.musicDir, opt.musicRate, *scripts.musicPak);
+		std::string text = format("music: %u C_MUSICTHEME instances name %u tracks; %u baked (%.1f MB at up to %u Hz)", mb.themes,
+		                          mb.files, mb.baked, double(mb.bytes) / 1048576.0, opt.musicRate);
+		if (!mb.missing.empty()) {
+			text += format("; %zu have no WAV/Ogg in the folder:", mb.missing.size());
+			for (size_t i = 0; i < mb.missing.size() && i < 6; ++i) text += " " + mb.missing[i];
+		}
+		if (!mb.unusable.empty()) {
+			text += format("; %zu could not be used:", mb.unusable.size());
+			for (size_t i = 0; i < mb.unusable.size() && i < 4; ++i) text += " [" + mb.unusable[i] + "]";
+		}
+		line(text);
+	} catch (const std::exception& ex) {
+		line(std::string("WARNING: music not baked: ") + ex.what());
+	}
+}
+
 } // namespace
 
 void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, const BakeOptions& opt, PakWriter& pak,
                     const std::function<void(const std::string&)>& line, BakeResult& result) {
-	if (!scripts.script) return;
+	if (!scripts.script) {
+		ScriptVm noScriptsVm;
+		bakeMusicInto(scripts, opt, pak, noScriptsVm, line);
+		return;
+	}
 	const SrcScript& script = *scripts.script;
 	line("== scripts ==");
 	const auto lines = [&](const std::string& text) {
@@ -616,26 +661,7 @@ void bakePopulation(std::vector<BakeWorld>& worlds, const BakeScripts& scripts, 
 	}
 
 	// ---- music: the renders in --music-dir, into music.pak ----
-	if (!opt.musicDir.empty() && scripts.musicPak) {
-		ScriptVm musicVm;
-		const bool haveMusic = sideScript(scripts.music, "script/music", musicVm);
-		try {
-			const MusicBakeResult mb = bakeMusic(haveMusic ? musicVm : game.vm(), opt.musicDir, opt.musicRate, *scripts.musicPak);
-			std::string text = format("music: %u C_MUSICTHEME instances name %u tracks; %u baked (%.1f MB at up to %u Hz)", mb.themes,
-			                          mb.files, mb.baked, double(mb.bytes) / 1048576.0, opt.musicRate);
-			if (!mb.missing.empty()) {
-				text += format("; %zu have no WAV in the folder:", mb.missing.size());
-				for (size_t i = 0; i < mb.missing.size() && i < 6; ++i) text += " " + mb.missing[i];
-			}
-			if (!mb.unusable.empty()) {
-				text += format("; %zu could not be used:", mb.unusable.size());
-				for (size_t i = 0; i < mb.unusable.size() && i < 4; ++i) text += " [" + mb.unusable[i] + "]";
-			}
-			line(text);
-		} catch (const std::exception& ex) {
-			line(std::string("WARNING: music not baked: ") + ex.what());
-		}
-	}
+	bakeMusicInto(scripts, opt, pak, game.vm(), line);
 
 	struct Faults {
 		const SrcScript* script;

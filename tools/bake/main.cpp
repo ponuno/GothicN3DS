@@ -7,14 +7,18 @@
 #include "font_bake.h"
 #include "grass_report.h"
 #include "importers.h"
+#include "media_bake.h"
 #include "model_bake.h"
 #include "video_bake.h"
+#include "vfs_pack.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -71,7 +75,8 @@ void usage() {
 	std::puts("g3ds-bake - asset baker for the Gothic 3DS runtime\n"
 	          "\n"
 	          "  g3ds-bake world --game DIR [--zen NAME.ZEN ...] [options]   bake the worlds of a Gothic install\n"
-	          "  g3ds-bake extract --game DIR [--mod ...] [--ext sgt,sty,dls] -o DIR   copy music files out of the archives\n"
+	          "  g3ds-bake extract --game DIR [--mod ...] [--ext sgt,sty,dls,ogg,oga] -o DIR   copy music files out of the archives\n"
+	          "  g3ds-bake vfs --game DIR -o data.pak                          pack the original archives for the runtime VFS\n"
 	          "  g3ds-bake mesh --msh FILE [--textures DIR] [options]        bake a loose .MSH (development)\n"
 	          "  g3ds-bake synth [--cells N] [--clutter N] [options]         bake the built-in test scene\n"
 	          "                                                              (--clutter: N crates and barrels strewn over it)\n"
@@ -115,12 +120,12 @@ void usage() {
 	          "  --debug            write bake_debug.txt beside the output: what the scripts did while the worlds were\n"
 	          "                     populated, in order, with the engine functions and Ikarus/LeGo/Union code involved\n"
 	          "  --debug-report F   the same into the file F\n"
-	          "  --music-dir DIR    folder of WAV renders of the music themes; makes music.pak beside the output\n"
+	          "  --music-dir DIR    folder of WAV renders (or .ogg/.oga tracks) of the music themes; makes music.pak beside the output\n"
 	          "  --music-rate HZ    highest sample rate of the music (default: 44100)\n"
 	          "  --ffmpeg PATH      the ffmpeg program for the videos (default: ffmpeg.exe beside this one, else the PATH;\n"
 	          "                     none: on Windows it is downloaded once beside this one)\n"
 	          "  --no-ffmpeg-download  never download ffmpeg\n"
-	          "  --no-video         bake no videos (else the game's _work/Data/Video/*.bik go into video.pak)\n"
+	          "  --no-video         bake no videos (else the game's .bik videos, loose or in its archives, go into video.pak)\n"
 	          "  --video-fps N      frames a second of the videos (default: 15; more is smoother and bigger)\n"
 	          "  --video-size WxH   the videos fit into this (default: 400x240, the top screen)\n"
 	          "  --hero-script NAME world: the character's model script (default: HUMANS.MDS)\n"
@@ -128,6 +133,7 @@ void usage() {
 	          "  --hero-head NAME   world: its head mesh (default: HUM_HEAD_PONY; \"\" for none)\n"
 	          "  --hero-skin B,C,H  world: texture variants of body, skin colour and head (default: 4,1,9)\n"
 	          "  --font-cp N        world: the code page of the game's fonts (1250, 1251, 1252; default: told from the texts)\n"
+	          "  --media-tex N      world: longest edge of credits/subtitle textures (default 512; power of two 8..1024)\n"
 	          "  --no-font          world: keep the overlay's own font, do not take the game's\n"
 	          "  --no-objects       world mesh only, skip trees, bridges and other world objects\n"
 	          "  --no-lightmaps     keep the vertex light on lightmapped (indoor) polygons\n"
@@ -245,6 +251,16 @@ int main(int argc, char** argv) {
 			}
 			return info(argv[2]);
 		}
+		if (cmd == "vfs") {
+			std::string gameDir, out = "data.pak";
+			for (int i = 2; i < argc; ++i) {
+				const std::string a = argv[i];
+				if (a == "--game" && i + 1 < argc) gameDir = argv[++i];
+				else if (a == "-o" && i + 1 < argc) out = argv[++i];
+				else throw std::runtime_error("vfs: unknown option " + a);
+			}
+			return bakeGameVfs(gameDir, out);
+		}
 		if (cmd != "world" && cmd != "mesh" && cmd != "synth" && cmd != "extract") {
 			usage();
 			return 2;
@@ -262,12 +278,13 @@ int main(int argc, char** argv) {
 		bool withVideo = true;
 		std::vector<std::string> levels;
 		ZenModOptions modOpt;
-		std::string extList = "sgt,sty,dls";
+		std::string extList = "sgt,sty,dls,ogg,oga";
 		GrassReportOptions grass;
 		bool grassReport = false;
 		bool waterClear = false, waterAlphaGiven = false, waterColorGiven = false; // --water-clear: a preset under the two explicit options
 		bool scriptCheck = true, follow = true, hero = true, withScripts = true, withFont = true;
 		int fontCodePage = 0;
+		int mediaTexSize = 512;
 		for (int i = 2; i < argc; ++i) {
 			const std::string a = argv[i];
 			auto value = [&]() -> std::string {
@@ -299,6 +316,7 @@ int main(int argc, char** argv) {
 			else if (a == "--no-script-check") scriptCheck = false;
 			else if (a == "--no-font") withFont = false;
 			else if (a == "--font-cp") fontCodePage = std::stoi(value());
+			else if (a == "--media-tex") mediaTexSize = std::stoi(value());
 			else if (a == "--sound-rate") opt.soundRate = u32(std::stoul(value()));
 			else if (a == "--no-sound") opt.soundRate = 0;
 			else if (a == "--music-dir") opt.musicDir = value();
@@ -494,6 +512,8 @@ int main(int argc, char** argv) {
 		const int mt = opt.tex.maxSize;
 		if (mt < int(TEX_MIN_SIZE) || mt > int(TEX_MAX_SIZE) || (mt & (mt - 1)))
 			throw std::runtime_error("--max-tex must be a power of two between 8 and 1024");
+		if (mediaTexSize < int(TEX_MIN_SIZE) || mediaTexSize > int(TEX_MAX_SIZE) || (mediaTexSize & (mediaTexSize - 1)))
+			throw std::runtime_error("--media-tex must be a power of two between 8 and 1024");
 		if (opt.chunker.chunkSize < 500.0f) throw std::runtime_error("--chunk must be at least 500");
 		if (opt.chunker.clusterSize != 0.0f && !(opt.chunker.clusterSize >= 200.0f && opt.chunker.clusterSize <= 100000.0f))
 			throw std::runtime_error("--cluster must be 0 (off) or at least 200");
@@ -521,6 +541,7 @@ int main(int argc, char** argv) {
 		}
 
 		const auto t0 = std::chrono::steady_clock::now();
+		std::shared_ptr<ZenGame> game; // the installation mounted by a world bake (for its archived videos too)
 		std::vector<BakeWorld> worlds;
 		std::vector<SrcModel> models;
 		CameraSet camera = defaultCameraSet();
@@ -568,7 +589,7 @@ int main(int argc, char** argv) {
 		} else {
 			if (gameDir.empty()) throw std::runtime_error("world: --game DIR is required");
 			std::vector<std::string> notes;
-			const std::shared_ptr<ZenGame> game = openZenGame(gameDir, notes, modOpt);
+			game = openZenGame(gameDir, notes, modOpt);
 			const ZenModInfo& mod = zenGameMod(*game);
 			if (levels.empty() && mod.active) {
 				// The world the mod starts in: its .ini says; else the one world its archives bring.
@@ -740,6 +761,21 @@ int main(int argc, char** argv) {
 			const u8* bytes = reinterpret_cast<const u8*>(&camera);
 			pak.add("meta/camera", ASSET_META, std::vector<u8>(bytes, bytes + sizeof(camera)));
 		}
+		// Credits (STXT) and video subtitles (SRT) of a modification, with the
+		// fonts and textures they use. Absent in Gothic 1/2 and Archolos 1.2.11:
+		// importZenMedia then returns false without a word.
+		if (game) {
+			SrcMedia media;
+			std::vector<std::string> mediaNotes;
+			if (importZenMedia(game, media, mediaNotes)) {
+				TexBakeOptions mediaTex = opt.tex;
+				mediaTex.maxSize = mediaTexSize;
+				mediaTex.keepCoverage = false;
+				const MediaBakeResult mr = bakeMedia(media, mediaTex, zenTextureLoader(game), pak);
+				for (const std::string& note : mediaNotes) std::printf("%s\n", note.c_str());
+				for (const std::string& line : mr.report) std::printf("%s\n", line.c_str());
+			}
+		}
 		pak.write(out);
 		std::printf("%s written (%zu entries); the rest (voices, music) follows\n", out.c_str(), pak.items().size());
 		// (The fight clips again, here at the end of the report, where the tail of it shows them.)
@@ -787,36 +823,89 @@ int main(int argc, char** argv) {
 			musicPak.write(musicPath);
 			std::printf("wrote %s: %zu tracks\n", musicPath.c_str(), musicPak.items().size());
 		} else if (!opt.musicDir.empty()) {
-			std::printf("WARNING: no music.pak written: no WAV in '%s' has the name of a theme file in the game's scripts "
-			            "(OC_DAY_STD.sgt wants OC_DAY_STD.wav). See the 'music:' line above.\n",
+			std::printf("WARNING: no music.pak written: no WAV/Ogg in '%s' has the name of a theme file in the game's scripts "
+			            "(OC_DAY_STD.sgt wants OC_DAY_STD.wav/.ogg/.oga). See the 'music:' line above.\n",
 			            opt.musicDir.c_str());
 		}
 		// fix201: the videos, into video.pak beside it (ffmpeg decodes the Bink).
 		if (withVideo && !gameDir.empty()) {
-			const std::vector<std::string> files = findGameVideos(gameDir);
+			struct VideoJob {
+				std::string file;  // loose path, or the VFS path when `archive`
+				std::string entry; // "video/introkm"
+				bool archive = false;
+			};
+			std::vector<VideoJob> jobs;
+			std::set<std::string> haveEntries;
+			for (const std::string& f : findGameVideos(gameDir)) {
+				const std::string entry = videoEntryName(f);
+				if (haveEntries.insert(entry).second) jobs.push_back({f, entry, false});
+			}
+			if (game) {
+				for (const std::string& name : zenGameVideos(*game)) {
+					const std::string entry = videoEntryName(name);
+					if (haveEntries.insert(entry).second) jobs.push_back({name, entry, true});
+				}
+			}
+			std::sort(jobs.begin(), jobs.end(), [](const VideoJob& a, const VideoJob& b) { return a.entry < b.entry; });
 			const std::string self = argv[0];
 			const size_t cut = self.find_last_of("/\\");
 			const std::string selfDir = cut == std::string::npos ? std::string() : self.substr(0, cut);
-			videoOpt.ffmpeg = files.empty() ? std::string() : findFfmpeg(ffmpegGiven, selfDir);
+			videoOpt.ffmpeg = jobs.empty() ? std::string() : findFfmpeg(ffmpegGiven, selfDir);
 			// fix223: none found - fetched once (Windows), unless asked not to or given a path that does not work.
-			if (!files.empty() && videoOpt.ffmpeg.empty() && ffmpegGiven.empty() && ffmpegDownload) videoOpt.ffmpeg = fetchFfmpeg(selfDir);
+			if (!jobs.empty() && videoOpt.ffmpeg.empty() && ffmpegGiven.empty() && ffmpegDownload) videoOpt.ffmpeg = fetchFfmpeg(selfDir);
 			videoOpt.threads = opt.threads;
-			if (files.empty()) {
-				std::printf("videos: none in the game's _work/Data/Video\n");
+			if (jobs.empty()) {
+				std::printf("videos: none in the game's _work/Data/Video or its archives\n");
 			} else if (videoOpt.ffmpeg.empty()) {
 				std::printf("WARNING: videos: %zu in the game, but no ffmpeg to read them (put ffmpeg.exe beside g3ds-bake.exe, or "
 				            "--ffmpeg PATH); no video.pak written\n",
-				            files.size());
+				            jobs.size());
 			} else {
-				std::printf("videos: %zu to bake with %s at %u frames a second (a few minutes; --no-video skips) ...\n", files.size(),
+				std::printf("videos: %zu to bake with %s at %u frames a second (a few minutes; --no-video skips) ...\n", jobs.size(),
 				            videoOpt.ffmpeg.c_str(), videoOpt.fps);
 				std::fflush(stdout);
 				PakWriter videoPak;
 				u64 bytes = 0;
-				for (const std::string& f : files) {
+				struct TempDir {
+					std::filesystem::path dir;
+					~TempDir() {
+						if (!dir.empty()) {
+							std::error_code ec;
+							std::filesystem::remove_all(dir, ec);
+						}
+					}
+				} temp;
+				for (const VideoJob& job : jobs) {
+					std::string file = job.file;
+					if (job.archive && game) {
+						if (temp.dir.empty()) {
+							std::error_code ec;
+							std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+							if (ec) base = std::filesystem::current_path(ec);
+							const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+							temp.dir = base / ("g3ds-bake-video-" + std::to_string(stamp));
+							std::filesystem::create_directories(temp.dir, ec);
+							if (ec) {
+								temp.dir.clear();
+								std::printf("videos: %s not baked: cannot make a temporary folder\n", job.entry.c_str());
+								continue;
+							}
+						}
+						const std::filesystem::path dest = temp.dir / std::filesystem::path(job.file).filename();
+						std::string why;
+						if (!zenGameExtractFile(*game, job.file, dest.string(), why)) {
+							std::printf("videos: %s not baked: %s\n", job.entry.c_str(), why.c_str());
+							continue;
+						}
+						file = dest.string();
+					}
 					std::vector<u8> blob;
-					const VideoBakeResult vr = bakeVideo(f, videoOpt, blob);
-					const std::string entry = videoEntryName(f);
+					const VideoBakeResult vr = bakeVideo(file, videoOpt, blob);
+					if (job.archive) {
+						std::error_code ec;
+						std::filesystem::remove(file, ec);
+					}
+					const std::string& entry = job.entry;
 					if (!vr.ok) {
 						std::printf("videos: %s not baked: %s\n", entry.c_str(), vr.why.c_str());
 						continue;

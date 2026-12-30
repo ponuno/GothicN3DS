@@ -43,7 +43,8 @@ Thread* threadStart(void (*entry)(void*), void* arg) {
 	priority = priority < 0x3E ? priority + 1 : 0x3F;
 	// New 3DS: the second application core (2) is free for the game; the workers (loader, read-ahead, sound, music)
 	// run there for real instead of in the main thread's gaps. If it cannot be had (an old 3DS, or the system says
-	// no) they stay on the main thread's core as before. (fix89; not tried on the console yet.)
+	// no) they stay on the main thread's core as before. threadCreate allocates stacks with memalign, which the
+	// OpenGothic runtime routes through its heap/linear fallback; otherwise a full 96 MiB heap makes this fail too.
 	t->handle = nullptr;
 	bool isNew = false;
 	if (R_SUCCEEDED(APT_CheckNew3DS(&isNew)) && isNew) {

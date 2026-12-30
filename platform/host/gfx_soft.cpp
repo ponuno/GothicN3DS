@@ -8,16 +8,28 @@
 // edge never leave a pixel between them - and a pixel of background showing
 // through is a real gap in the geometry, not a rounding accident.
 #include "gfx_soft.h"
+#ifdef G3DS_RG52
+#include "ui.h"
+#include <cmath>
+#endif
 #include "saves.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#ifdef G3DS_GLES
+#include "../rg52/gles.h"
+#include <cstdio>
+#endif
 
 namespace g3 {
 namespace gfx {
 
 struct Texture {
+#ifdef G3DS_GLES
+	GLuint gpu;
+	bool dirty;
+#endif
 	u16 width, height;
 	u8 mipCount;
 	u8* level[12];
@@ -25,6 +37,10 @@ struct Texture {
 };
 
 struct Mesh {
+#ifdef G3DS_GLES
+	GLuint vao, vbo, ibo;
+	bool dirty;
+#endif
 	WorldVertex* vertices;
 	u16* indices;
 	u32 vertexCount, indexCount;
@@ -327,13 +343,24 @@ void drawTriangle(const ClipVert in[3]) {
 
 } // namespace
 
+#ifdef G3DS_GLES
+#include "../rg52/gles.inc"
+#endif
+
 bool init() {
 	gMem = {};
 	gStats = {};
+#ifdef G3DS_GLES
+	return gpu::init();
+#endif
 	return true;
 }
 
-void shutdown() {}
+void shutdown() {
+#ifdef G3DS_GLES
+	gpu::shutdown();
+#endif
+}
 
 Texture* textureCreate(const TexHeader& h, const u8* data) {
 	if (!fits(h.dataSize)) return nullptr;
@@ -367,10 +394,16 @@ void textureUpdateEtc1(Texture* t, const u8* data) {
 	h.mipCount = 1;
 	h.dataSize = u32(t->width) * t->height / 2u;
 	texDecodeLevel(h, data, 0, t->level[0]);
+#ifdef G3DS_GLES
+	t->dirty = true;
+#endif
 }
 
 void textureUpdateMask(Texture* t, const u8* texels) {
 	if (!t || !texels || !t->level[0]) return;
+#ifdef G3DS_GLES
+	t->dirty = true;
+#endif
 	for (u32 y = 0; y < t->height; ++y)
 		for (u32 x = 0; x < t->width; ++x) {
 			u8* p = t->level[0] + (size_t(y) * t->width + x) * 4;
@@ -380,6 +413,9 @@ void textureUpdateMask(Texture* t, const u8* texels) {
 
 void textureDestroy(Texture* t) {
 	if (!t) return;
+#ifdef G3DS_GLES
+	if (t->gpu) glDeleteTextures(1,&t->gpu);
+#endif
 	if (t->bytes) {
 		gMem.textureBytes -= t->bytes;
 		--gMem.textureCount;
@@ -414,11 +450,21 @@ Mesh* meshCreateLod(const Mesh*, const ModelPart*, u32, float, float, u32*, u32*
 void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount) {
 	if (!m || !vertices) return;
 	if (vertexCount > m->vertexCount) vertexCount = m->vertexCount;
+#ifdef G3DS_GLES
+	m->dirty = true;
+#endif
 	memcpy(m->vertices, vertices, size_t(vertexCount) * sizeof(WorldVertex));
 }
 
 void meshDestroy(Mesh* m) {
 	if (!m) return;
+#ifdef G3DS_GLES
+	if (m->vao) {
+		glDeleteVertexArrays(1,&m->vao);
+		glDeleteBuffers(1,&m->vbo);
+		glDeleteBuffers(1,&m->ibo);
+	}
+#endif
 	gMem.meshBytes -= m->vertexCount * u32(sizeof(WorldVertex)) + m->indexCount * u32(sizeof(u16));
 	--gMem.meshCount;
 	free(m->vertices);
@@ -440,6 +486,9 @@ void frameBegin(const FrameDesc& f) {
 	gChunk[3] = 1.0f;
 	gPass = PASS_SKY; // force setPass to set the fog terms up
 	setPass(PASS_WORLD);
+#ifdef G3DS_GLES
+	gpu::begin();
+#else
 	for (int i = 0; i < SCREEN_W * SCREEN_H; ++i) {
 		gColor[i * 4 + 0] = f.clearColor[0];
 		gColor[i * 4 + 1] = f.clearColor[1];
@@ -448,6 +497,7 @@ void frameBegin(const FrameDesc& f) {
 		gDepth[i] = 1.0f;
 	}
 	memset(gOnce, 0, sizeof(gOnce));
+#endif
 	gOnceRef = 0;
 	gOnceOn = false;
 	gStats = {};
@@ -472,6 +522,9 @@ void setDrawOnce(bool on) {
 void setTwoSided(bool both) { gTwoSided = both && gPass == PASS_WORLD; }
 
 void setPass(Pass pass) {
+#ifdef G3DS_GLES
+	gpu::flush();
+#endif
 	gTwoSided = false;
 	gOnceOn = false;
 	if (pass == gPass) return;
@@ -505,6 +558,9 @@ void setMaterial(Texture* t, u32 materialFlags, float opacity, float uvOffsetU, 
 
 void draw(Mesh* m, u32 firstIndex, u32 indexCount) {
 	if (!m || indexCount == 0 || firstIndex + indexCount > m->indexCount) return;
+#ifdef G3DS_GLES
+	return gpu::mesh(m,firstIndex,indexCount,nullptr);
+#endif
 	const bool windy = (gMaterialFlags & MATF_WIND) != 0 && (gFx.windX != 0.0f || gFx.windZ != 0.0f);
 	const bool water = (gMaterialFlags & MATF_WATER) != 0;
 	const bool wavy = water && gFx.waveHeight != 0.0f;
@@ -645,6 +701,10 @@ void reflectionSkip() {}
 
 void drawSkinned(Mesh* m, u32 firstIndex, u32 indexCount, const SkinDraw& skin) {
 	if (!m || indexCount == 0 || firstIndex + indexCount > m->indexCount || !skin.bones) return;
+#ifdef G3DS_GLES
+	if (skin.boneCount) gpu::mesh(m,firstIndex,indexCount,&skin);
+	return;
+#endif
 	const float rel[3] = {skin.origin[0] - gAnchor[0], skin.origin[1] - gAnchor[1], skin.origin[2] - gAnchor[2]};
 	const u32 writtenBefore = gStats.pixelsWritten, backBefore = gStats.trianglesBackface;
 	for (u32 i = 0; i + 2 < indexCount; i += 3) {
@@ -747,8 +807,54 @@ Texture* uiTextureCreateRGBA4(u16 w, u16 h, const u16* rgba4) {
 	return t;
 }
 
+#ifdef G3DS_RG52
+void uiTriangle(Texture* t, const UiTriangle& tri) {
+	if (t && (!t->level[0] || !t->width || !t->height)) return;
+	for (const auto& v : tri.vertices)
+		if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.u) || !std::isfinite(v.v)) return;
+#ifdef G3DS_GLES
+	gpu::triangleUi(t, tri);
+#else
+	auto a=tri.vertices[0], b=tri.vertices[1], c=tri.vertices[2];
+	auto edge=[](auto p,auto q,float x,float y) { return (q.x-p.x)*(y-p.y)-(q.y-p.y)*(x-p.x); };
+	float area=edge(a,b,c.x,c.y);
+	if (!std::isfinite(area) || std::abs(area)<1e-6f) return;
+	if (area<0) { auto tmp=b; b=c; c=tmp; area=-area; }
+	auto inside=[](float d,auto p,auto q) {
+		return d>0 || (d==0 && (p.y>q.y || (p.y==q.y && p.x<q.x)));
+	};
+	const int x0=int(clamp(min(a.x,min(b.x,c.x)),0.f,float(SCREEN_W)));
+	const int y0=int(clamp(min(a.y,min(b.y,c.y)),0.f,float(SCREEN_H)));
+	const int x1=int(std::ceil(clamp(max(a.x,max(b.x,c.x)),0.f,float(SCREEN_W))));
+	const int y1=int(std::ceil(clamp(max(a.y,max(b.y,c.y)),0.f,float(SCREEN_H))));
+	for(int y=y0;y<y1;++y) for(int x=x0;x<x1;++x) {
+		float l=edge(b,c,x+.5f,y+.5f), m=edge(c,a,x+.5f,y+.5f), n=edge(a,b,x+.5f,y+.5f);
+		if (!inside(l,b,c) || !inside(m,c,a) || !inside(n,a,b)) continue;
+		const u8 white[]={255,255,255,255};
+		const u8* tex=white;
+		if (t) {
+			auto coord=[&](float i,float j,float k,int extent) {
+				double v=(double(l)*i+double(m)*j+double(n)*k)/area;
+				return int(clamp(v*extent,0.,double(extent-1)));
+			};
+			tex=t->level[0]+4*(coord(a.v,b.v,c.v,t->height)*t->width+coord(a.u,b.u,c.u,t->width));
+		}
+		const float alpha=tri.blend==1 ? 1.f : float(tex[3])*(tri.rgba&255)/65025.f;
+		u8* out=gColor+4*(y*SCREEN_W+x);
+		for(int k=0;k<3;++k) {
+			float src=tex[k]*((tri.rgba>>(24-8*k))&255)/255.f;
+			out[k]=u8(min(255.f,src*alpha+out[k]*(tri.blend==3 ? 1.f : 1.f-alpha)));
+		}
+	}
+#endif
+}
+#endif
+
 void uiDraw(Texture* t, const UiQuad* quads, u32 count) {
 	if (!t || !quads || !t->level[0]) return;
+#ifdef G3DS_GLES
+	return gpu::ui(t,quads,min(count,UI_MAX_QUADS));
+#endif
 	for (u32 q = 0; q < count && q < UI_MAX_QUADS; ++q) {
 		const UiQuad& in = quads[q];
 		const int x0 = max<int>(in.x0, 0), y0 = max<int>(in.y0, 0), x1 = min<int>(in.x1, SCREEN_W), y1 = min<int>(in.y1, SCREEN_H);
@@ -776,6 +882,9 @@ void frameEnd() { gFrameDone = true; }
 
 bool captureFrame(u16* rgb565, int w, int h) {
 	if (!gFrameDone || !rgb565 || w <= 0 || h <= 0) return false;
+#ifdef G3DS_GLES
+	gpu::readFrame();
+#endif
 	shrinkPicture(SCREEN_W, SCREEN_H, [](int x, int y, u8* c) { memcpy(c, gColor + (y * SCREEN_W + x) * 4, 3); }, rgb565, w, h);
 	return true;
 }
@@ -899,7 +1008,11 @@ Texture* ogTextureCreateETC1(u16, u16, const u8*, bool) {
 }
 
 bool ogBegin(const float viewProject[16]) {
+#ifdef G3DS_GLES
+	gpu::ogBegin(viewProject);
+#else
 	softOgBegin();
+#endif
 	if (viewProject) memcpy(gOgViewProj, viewProject, sizeof(gOgViewProj));
 	else memset(gOgViewProj, 0, sizeof(gOgViewProj));
 	gOgStats = {};
@@ -909,18 +1022,31 @@ bool ogBegin(const float viewProject[16]) {
 
 void ogSetTexture(Texture* t, bool alphaTest) {
 	if (!gOgActive) return;
+#ifdef G3DS_GLES
+	gpu::flush();
+#endif
 	softOgSetTexture(t, alphaTest);
 }
 
 void ogSetMaterial(u32 materialFlags, float opacity) {
 	if (!gOgActive) return;
+#ifdef G3DS_GLES
+	gpu::flush();
+#endif
 	gMaterialFlags = (gMaterialFlags & MATF_ALPHA_TEST) | materialFlags;
 	gOpacity = opacity;
 }
 
-void ogFlushBatch() {}
+void ogFlushBatch() {
+#ifdef G3DS_GLES
+	gpu::flush();
+#endif
+}
 
 static void softOgEmit(const OgVertex& a, const OgVertex& b, const OgVertex& c) {
+#ifdef G3DS_GLES
+	return gpu::triangle(a,b,c);
+#endif
 	const float* m = gOgViewProj;
 	const OgVertex* in[3] = {&a, &b, &c};
 	SoftOgVertex sv[3];
@@ -982,6 +1108,9 @@ void ogMeshCommit(u32 vertexCount, u32 indexCount) {
 
 void ogCachedMaterial(Texture* t, u32 materialFlags, float opacity) {
 	if (!gOgActive) return;
+#ifdef G3DS_GLES
+	gpu::flush();
+#endif
 	gTexture = t;
 	gMaterialFlags = materialFlags;
 	gOpacity = opacity;
@@ -1118,6 +1247,7 @@ void ogCachedDrawRange(Mesh* m, u32 firstIndex, u32 indexCount, const float orig
 }
 
 void ogEnd() {
+	ogFlushBatch();
 	if (gMergedActive) ogMergedEnd();
 	gOgActive = false;
 }

@@ -1229,6 +1229,11 @@ bool Npcs::begin(NpcActor& a, const World& world) {
 		a.wait = a.faiWait > 0.0f ? a.faiWait : 0.6f;
 		return false;
 	}
+	case NPC_ACT_SOUND: {
+		const int origin = act.i >= 0 ? act.i : int(a.npc);
+		if (act.text[0] && u32(origin) < _game.npcCount()) emitSound(u32(origin), act.text);
+		return true;
+	}
 	case NPC_ACT_PROCESS_INFOS:
 		openTalk(a);
 		return true;
@@ -1719,6 +1724,36 @@ void Npcs::xWaitTillEnd(ScriptVm& vm, void* user) {
 	self.push(a, act);
 }
 
+// AI_Snd_Play(npc, sndName): queued C_SFX sound at the NPC. (The original plays it as a global 2D sound;
+// the legacy engine's named-sound hook places it at the character, which is the same when he is nearby.)
+void Npcs::xSndPlay(ScriptVm& vm, void* user) {
+	Npcs& self = *static_cast<Npcs*>(user);
+	char name[32];
+	copyText(name, sizeof(name), vm.popString());
+	NpcActor* a = self.actorFor(vm.popInstance());
+	if (!a) return;
+	NpcAction act;
+	act.kind = NPC_ACT_SOUND;
+	act.i = int(a->npc);
+	copyText(act.text, sizeof(act.text), name);
+	self.push(a, act);
+}
+
+// AI_Snd_Play3D(npc, origin, sndName): queued C_SFX sound at origin's position.
+void Npcs::xSndPlay3D(ScriptVm& vm, void* user) {
+	Npcs& self = *static_cast<Npcs*>(user);
+	char name[32];
+	copyText(name, sizeof(name), vm.popString());
+	const int origin = self.npcFor(vm.popInstance());
+	NpcActor* a = self.actorFor(vm.popInstance());
+	if (!a) return;
+	NpcAction act;
+	act.kind = NPC_ACT_SOUND;
+	act.i = origin >= 0 ? origin : int(a->npc);
+	copyText(act.text, sizeof(act.text), name);
+	self.push(a, act);
+}
+
 // AI_WaitMS(self, ms): AI_Wait in milliseconds.
 void Npcs::xWaitMs(ScriptVm& vm, void* user) {
 	Npcs& self = *static_cast<Npcs*>(user);
@@ -2146,6 +2181,8 @@ void Npcs::bindAi() {
 	vm.bind("AI_WAITTILLEND", xWaitTillEnd, this);
 	vm.bind("AI_AIMAT", xAimAt, this);
 	vm.bind("AI_SHOOTAT", xShootAt, this);
+	vm.bind("AI_SND_PLAY", xSndPlay, this);
+	vm.bind("AI_SND_PLAY3D", xSndPlay3D, this);
 	vm.bind("NPC_SETREFUSETALK", xSetRefuseTalk, this);
 	vm.bind("NPC_REFUSETALK", xRefuseTalk, this);
 	bindPerception();

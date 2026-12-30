@@ -397,7 +397,8 @@ ScriptCheckResult compare(const std::vector<u8>& dat, const SrcScript& script, c
 		auto rd = zenkit::Read::from(reinterpret_cast<const std::byte*>(dat.data()), dat.size());
 		loaded.load(rd.get());
 		if (loaded.symbols().size() != script.symbols.size()) throw std::runtime_error("it reads a different number of symbols");
-		refVm = std::make_unique<zenkit::DaedalusVm>(std::move(loaded), zenkit::DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS);
+		refVm = std::make_unique<zenkit::DaedalusVm>(std::move(loaded), zenkit::DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS |
+		                                                                       zenkit::DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER);
 		for (size_t i = 0; i < script.symbols.size(); ++i)
 			if (script.symbols[i].type == SCRIPT_CLASS && !script.symbols[i].member)
 				refVm->register_as_opaque(refVm->find_symbol_by_index(u32(i)));
@@ -556,6 +557,18 @@ ScriptCheckResult compare(const std::vector<u8>& dat, const SrcScript& script, c
 
 ScriptCheckResult checkScript(const std::vector<u8>& dat, const SrcScript& script, const std::vector<u8>& image,
                               const ScriptCheckOptions& opt) {
+	// Ikarus/LeGo scripts (Archolos and other big mods) carry their own assembler and
+	// memory helpers that write to the engine's memory through externals; the stand-in
+	// reference interpreter above has no such memory (its writes go to address 0), so
+	// INIT_GLOBAL of such a script loops on MEM_WriteInt(NULL) / stack traces, and on
+	// Windows (no fork isolation) it corrupts the heap. There is nothing meaningful to
+	// compare without that memory; report it and let the bake go on.
+	if (script.find("MEM_INITALL") >= 0 || script.find("MEM_WRITEINT") >= 0) {
+		ScriptCheckResult r;
+		r.report = "scripts: not checked against the reference interpreter: the scripts carry Ikarus/LeGo memory functions "
+		           "(MEM_INITALL/MEM_WRITEINT), which need the engine's memory; --no-script-check skips this\n";
+		return r;
+	}
 #ifdef G3_CAN_FORK
 	if (opt.isolate) {
 		// The reference interpreter recurses on the machine stack and has no

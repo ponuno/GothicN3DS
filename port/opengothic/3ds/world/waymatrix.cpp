@@ -127,6 +127,11 @@ WayMatrix::WayMatrix(World &world, const zenkit::WayNet& dat)
 
 void WayMatrix::buildIndex() {
   indexPoints.clear();
+  // Trim the vectors of waypoints before any pointers into their storage are
+  // recorded in indexPoints/fpInd/gWayGrid.
+  wayPoints.shrink_to_fit();
+  freePoints.shrink_to_fit();
+  startPoints.shrink_to_fit();
   bool preWay=false, preFree=false;
 #ifdef __3DS__
   // The host bakes terrain heights next to the collision cache; loading them here
@@ -227,6 +232,9 @@ void WayMatrix::buildIndex() {
   calculateLadderPoints();
   std::vector<WayEdge>().swap(edges);
   gWayGrid.build(wayPoints);
+  indexPoints.shrink_to_fit();
+  fpInd.shrink_to_fit();
+  fpIndex.shrink_to_fit();
   }
 
 const WayPoint *WayMatrix::findWayPoint(const Vec3& at, const std::function<bool(const WayPoint&)>& filter, float maxDist) const {

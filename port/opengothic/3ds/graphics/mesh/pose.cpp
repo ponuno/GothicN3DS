@@ -311,7 +311,10 @@ bool Pose::startAnim(const AnimationSolver& solver, const Animation::Sequence *s
         const bool finished = (i.seq->animCls!=Animation::Loop) && !hasNext &&
                               i.seq->isFinished(tickCount,i.sAnim,combo.len());
         if(!finished) {
-          i.bs = bs;
+          // BS_NONE means "do not specify body state" (NPC_PlayAni/AI_PlayAnim);
+          // re-requesting the running clip must not clear the current state.
+          if(bs!=BS_NONE)
+            i.bs = bs;
           return true;
           }
         }
@@ -561,12 +564,11 @@ bool Pose::updateFrame(const Animation::Sequence &s, BodyState bs, uint64_t sBle
     size_t idx = d.nodeIndex[i];
     if(idx>=numBones)
       continue;
-    zenkit::AnimationSample smp;
-#ifdef __3DS__
-    d.mixSamples(sampleA+i,sampleB+i,a,smp);
-#else
-    smp = fastMix(d.sample(sampleA+i),d.sample(sampleB+i),a);
-#endif
+    // Packed MAN rotations omit w. Decode both endpoints before choosing
+    // the short arc; interpolating packed xyz can flip a joint at 180°.
+    auto smp = d.sample(sampleA+i);
+    if(sampleA!=sampleB && a>0.f)
+      smp = fastMix(smp,d.sample(sampleB+i),a);
     if(i==0 && clampRootY)
       smp.position.y = trY;
 

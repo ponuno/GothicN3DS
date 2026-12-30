@@ -55,6 +55,16 @@ void setupGothicScriptClasses(zenkit::DaedalusScript& sc) {
 
 } // namespace
 
+bool hlpStrCmpEquals(std::string_view a, std::string_view b) {
+	if (a.size() != b.size()) return false;
+	const auto fold = [](unsigned char c) -> unsigned char {
+		return (c >= 'a' && c <= 'z') ? static_cast<unsigned char>(c - 32) : c;
+	};
+	for (std::size_t i = 0; i < a.size(); ++i)
+		if (fold(static_cast<unsigned char>(a[i])) != fold(static_cast<unsigned char>(b[i]))) return false;
+	return true;
+}
+
 Script::Script() = default;
 Script::~Script() = default;
 
@@ -64,7 +74,7 @@ void Script::onMissingExternal(std::string_view name) {
 		_missing.push_back(_lastMissing);
 }
 
-bool Script::loadMemory(const void* data, std::size_t size, bool gothic1) {
+bool Script::loadMemory(const void* data, std::size_t size, bool gothic1, bool ignoreConst) {
 	(void)gothic1;
 	_vm.reset();
 	_svm.reset();
@@ -82,6 +92,7 @@ bool Script::loadMemory(const void* data, std::size_t size, bool gothic1) {
 		script.load(rd.get());
 
 		auto flags = zenkit::DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS;
+		if (ignoreConst) flags |= zenkit::DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER;
 		_vm = std::make_unique<zenkit::DaedalusVm>(std::move(script), flags);
 		_vm->register_exception_handler(zenkit::lenient_vm_exception_handler);
 		setupClasses();
@@ -96,7 +107,7 @@ bool Script::loadMemory(const void* data, std::size_t size, bool gothic1) {
 	}
 }
 
-bool Script::loadFile(const char* path, bool gothic1) {
+bool Script::loadFile(const char* path, bool gothic1, bool ignoreConst) {
 	try {
 		std::unique_ptr<zenkit::Read> rd(zenkit::Read::from(path));
 		if (!rd) return false;
@@ -110,6 +121,7 @@ bool Script::loadFile(const char* path, bool gothic1) {
 		zenkit::DaedalusScript script;
 		script.load(rd.get());
 		auto flags = zenkit::DaedalusVmExecutionFlag::ALLOW_NULL_INSTANCE_ACCESS;
+		if (ignoreConst) flags |= zenkit::DaedalusVmExecutionFlag::IGNORE_CONST_SPECIFIER;
 		_vm = std::make_unique<zenkit::DaedalusVm>(std::move(script), flags);
 		_vm->register_exception_handler(zenkit::lenient_vm_exception_handler);
 		setupClasses();
@@ -146,7 +158,7 @@ void Script::setupCommonApi() {
 	vmRef.register_external("inttofloat", [](int i) { return static_cast<float>(i); });
 	vmRef.register_external("floattoint", [](float f) { return static_cast<int>(f); });
 	vmRef.register_external("hlp_strcmp", [](std::string_view a, std::string_view b) {
-		return a == b ? 1 : 0;
+		return hlpStrCmpEquals(a, b) ? 1 : 0;
 	});
 
 	// The port's deterministic random source; replaced by the game's RNG when

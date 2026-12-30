@@ -88,6 +88,7 @@ class WorldObjects final {
     CsCamera*      currentCs() const;
 
     void           addTrigger(AbstractTrigger* trigger);
+    void           forEachTrigger(const std::function<void(AbstractTrigger&)>& f) { for(auto* t:triggers) if(t!=nullptr) f(*t); }
     void           enableDefTrigger(AbstractTrigger& trigger);
     void           triggerEvent(const TriggerEvent& e);
     bool           triggerOnStart(bool firstTime);
@@ -125,6 +126,7 @@ class WorldObjects final {
     bool           testFocusNpc       (const Npc &pl, Npc *def, const SearchOpt& opt);
 
     Interactive*   findInteractive(const Npc& pl, Interactive *def, const SearchOpt& opt);
+    Interactive*   findInteractiveLocked(const Npc& pl, Interactive *def, const SearchOpt& opt);
     Npc*           findNpcNear    (const Npc& pl, Npc* def, const SearchOpt& opt);
     Item*          findItem       (const Npc& pl, Item* def, const SearchOpt& opt);
 
@@ -207,4 +209,5 @@ class WorldObjects final {
     void             tickTriggers(uint64_t dt);
     static bool      isTargetedBy(Npc& npc,Npc& by);
     PortEngine::NpcSchedule::Bubble bubble;
+    size_t farCursor = 0;
   };

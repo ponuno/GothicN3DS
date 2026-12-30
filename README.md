@@ -63,8 +63,8 @@ A port of **Gothic 1** to the **New Nintendo 3DS** on its own engine: C++17, a r
 
 ## Option A: Windows, no compiling (recommended)
 
-1. From the Releases page download `Gothic3DS-Baker.exe`, `g3ds-bake.exe` and `dmrender.exe` into one folder, plus the ready `gothic3ds.3dsx` or `gothic3ds.cia`.
-2. Run `Gothic3DS-Baker.exe`, pick your Gothic folder, press **Bake**. ffmpeg (for the videos) is used if you have it, otherwise downloaded once by the baker. The `.pak` files appear next to it. Details: [`windows/README.md`](windows/README.md).
+1. From the Releases page download the single `Gothic3DS-Baker.exe` (it contains `g3ds-bake` and `dmrender`; at the first start it unpacks them into `%LOCALAPPDATA%\Gothic3DS\Baker\bin`), plus the ready `gothic3ds.3dsx` or `gothic3ds.cia`.
+2. Run `Gothic3DS-Baker.exe`, choose the game (Gothic, Gothic II or Archolos), pick its folder, press **Bake everything**. It unpacks the original archives into `data.pak`, bakes worlds, models, sounds, voices, music and videos into `legacy.pak` / `music.pak` / `speech*.pak` / `video.pak`, and can copy the finished files to the SD card. ffmpeg (for the videos) is used if you have it, otherwise downloaded once by the baker. Details: [`windows/README.md`](windows/README.md).
 3. Copy everything to the SD card (step 6 below).
 
 ## Option B: build everything yourself (Linux or WSL)

@@ -21,6 +21,8 @@ class ObjVisual {
     void setVisual(const zenkit::IItem& visual, World& world, bool staticDraw);
     void setVisual(const zenkit::VirtualObject& visual, World& world, bool staticDraw);
     void setObjMatrix(const Tempest::Matrix4x4& obj);
+    void setShown(bool show, int collide, World& world, const Tempest::Matrix4x4& obj);
+    void startMorphAnim(std::string_view name);
 
     void setSlotItem(MeshObjects::Mesh&& itm, std::string_view slot);
 
@@ -35,7 +37,8 @@ class ObjVisual {
     void syncPhysics();
 
     const ProtoMesh* protoMesh() const;
-    const Tempest::Matrix4x4& bone(size_t i) const;
+    Tempest::Matrix4x4 bone(size_t i) const;
+    bool isLegacy() const { return type==M_Legacy; }
 
   private:
     enum Type : uint8_t {
@@ -44,6 +47,7 @@ class ObjVisual {
       M_Mesh,
       M_Pfx,
       M_Bundle,
+      M_Legacy,
       };
 
     struct Mdl {

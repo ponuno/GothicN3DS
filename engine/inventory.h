@@ -128,6 +128,8 @@ struct ItemEntry {
 	char noteHead[96];         // fix213: a spell's damage line ("Огонь · урон 25 за уровень"), "" for none
 	char note[184];            // what the spell does, in words (the info box wraps it above the rows)
 	char action[32];           // "Выпить", "Надеть" ... ("" if nothing; fix192: room for "Использовать")
+	u32 mainFlags;             // ITM_CAT_* of the item's main flag, for script-defined inventory categories
+	u32 itemFlags;             // ITM_* of the item's item flag
 };
 
 // The equipment, as the left of the panel shows it.
@@ -136,6 +138,14 @@ enum EquipSlot : u8 { EQUIP_ARMOR, EQUIP_AMULET, EQUIP_RING1, EQUIP_RING2, EQUIP
 // Everything the bottom screen shows, made by App::inventory().
 struct InventoryView {
 	bool present = false; // a character with scripts: there is an inventory
+	// Archolos 2.0/Com mods define their own inventory categories (TXT_INV_CAT,
+	// INV_CAT_GROUPS, CATINV_ACTIVECATEGORY). Their order is the Android port's
+	// CategoryOrder: all, weapons, armor, magic, jewelry, food, potions, docs, misc.
+	static constexpr int MAX_CATEGORIES = 9;
+	bool hasCategories = false;
+	u8 categoryCount = 0;
+	char categoryNames[MAX_CATEGORIES][48] = {};
+	u32 categoryMask[MAX_CATEGORIES] = {};
 	i32 hp = 0, hpMax = 0, mana = 0, manaMax = 0;
 	i32 ore = 0;          // the ore nuggets carried (the money of the colony)
 	bool combat = false;  // the character is in a fight (for the reports)

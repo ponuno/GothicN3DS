@@ -23,7 +23,9 @@
 #include "world/world.h"
 #include "physics/dynamicworld.h"
 #include "game/serialize.h"
+#ifdef __3DS__
 #include "og_legacy.h"
+#endif
 
 using namespace Tempest;
 
@@ -51,6 +53,11 @@ Vob::Vob(Vob* parent, World& owner, const zenkit::VirtualObject& vob, Flags flag
     world.physic()->setDynamicVobTransform(vobObjectID,pos);
 #endif
 
+  if(!vob.vob_name.empty()) {
+    registeredName = vob.vob_name;
+    owner.registerVob(registeredName,this);
+    }
+
   for(auto& i:vob.children) {
     auto p = Vob::load(this,owner,*i,flags);
     if(p!=nullptr)
@@ -59,6 +66,8 @@ Vob::Vob(Vob* parent, World& owner, const zenkit::VirtualObject& vob, Flags flag
   }
 
 Vob::~Vob() {
+  if(!registeredName.empty())
+    world.unregisterVob(registeredName,this);
 #ifdef __3DS__
   if(vobType==zenkit::VirtualObjectType::zCMover)
     std::erase_if(world.movers,[this](const auto& m){ return m.object==this; });
@@ -96,6 +105,12 @@ bool Vob::setMobState(std::string_view scheme, int32_t st) {
 void Vob::moveEvent() {
   }
 
+void Vob::setVobVisual(bool, bool) {
+  }
+
+void Vob::startMorphAnim(std::string_view) {
+  }
+
 bool Vob::isDynamic() const {
   return false;
   }
@@ -112,7 +127,11 @@ void Vob::recalculateTransform() {
     } else {
     pos = local;
     }
-  if(old!=position() && !isDynamic()) {
+  const bool moved = old!=position();
+  if(moved && (vobType==zenkit::VirtualObjectType::zCVobSound ||
+               vobType==zenkit::VirtualObjectType::zCVobSoundDaytime))
+    world.updateVobSoundById(vobObjectID,position());
+  if(moved && !isDynamic()) {
     switch(vobType) {
       case zenkit::VirtualObjectType::oCMOB:
       case zenkit::VirtualObjectType::oCMobBed:
@@ -177,6 +196,10 @@ std::unique_ptr<Vob> Vob::load(Vob* parent, World& world, const zenkit::VirtualO
       // NOTE: engine animates all objects anyway
       return std::unique_ptr<Vob>(new StaticObj(parent,world,vob,flags));
     case zenkit::VirtualObjectType::zCVobLevelCompo:
+#ifdef __3DS__
+      if (PortEngine::legacyWorldEnabled() && vob.children.empty())
+        return nullptr;
+#endif
       return std::unique_ptr<Vob>(new Vob(parent,world,vob,flags));
     case zenkit::VirtualObjectType::oCMobFire:
       return std::unique_ptr<Vob>(new FirePlace(parent,world,reinterpret_cast<const zenkit::VFire&>(vob),flags));
@@ -285,6 +308,11 @@ std::unique_ptr<Vob> Vob::load(Vob* parent, World& world, const zenkit::VirtualO
       world.addSound(vob);
 #ifdef __3DS__
       if (PortEngine::legacyWorldEnabled()) {
+        // Keep nested sound VOBs so a moving parent (mover/door) can
+        // propagate its transform to WorldSound.
+        if (parent!=nullptr && (vob.type==zenkit::VirtualObjectType::zCVobSound ||
+                                vob.type==zenkit::VirtualObjectType::zCVobSoundDaytime))
+          return std::unique_ptr<Vob>(new Vob(parent,world,vob,flags));
         if (vob.children.empty())
           return nullptr;
         return pruneEmpty(std::unique_ptr<Vob>(new Vob(parent,world,vob,flags)));
@@ -307,6 +335,12 @@ std::unique_ptr<Vob> Vob::load(Vob* parent, World& world, const zenkit::VirtualO
     case zenkit::VirtualObjectType::zCCSCamera:
       return std::unique_ptr<Vob>(new CsCamera(parent,world,reinterpret_cast<const zenkit::VCutsceneCamera&>(vob),flags));
     case zenkit::VirtualObjectType::zCCamTrj_KeyFrame:
+#ifdef __3DS__
+      // CsCamera reads its trajectory frames from the zenkit object directly;
+      // the child keyframe Vob is not needed by the Legacy renderer.
+      if (PortEngine::legacyWorldEnabled())
+        return nullptr;
+#endif
       break;
     case zenkit::VirtualObjectType::zCZoneZFog:
     case zenkit::VirtualObjectType::zCZoneZFogDefault:

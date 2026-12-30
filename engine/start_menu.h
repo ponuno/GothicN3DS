@@ -6,8 +6,8 @@
 //
 // What an item does is what its script says it does (onSelAction / onSelAction_S): NEW_GAME, LEAVE_GAME, the menus
 // of loading, saving and the options (the port's own pages stand in for those), BACK (the original's "continue" -
-// here the quick save, there being no game running yet). What the port has no counterpart for (the intro video,
-// the credits) is shown dimmed, as an item that cannot be chosen.
+// here the quick save, there being no game running yet), INTRO and CREDITS (enabled by the OpenGothic runtime with
+// load(..., true); the older engine keeps them dimmed, as items it cannot play).
 #pragma once
 #include "g3ds/pak.h"
 #include "gfx.h"
@@ -16,7 +16,7 @@
 
 namespace g3 {
 
-enum StartAction : u8 { START_NONE, START_NEW_GAME, START_CONTINUE, START_LOAD, START_SAVE, START_OPTIONS, START_EXIT };
+enum StartAction : u8 { START_NONE, START_NEW_GAME, START_CONTINUE, START_LOAD, START_SAVE, START_OPTIONS, START_INTRO, START_CREDITS, START_EXIT };
 
 // A picture of the archive's "pic/<name>" (g3ds/pic.h) as a texture of the overlay.
 struct UiPicture {
@@ -49,7 +49,8 @@ public:
 
 	~StartMenu() { release(); }
 	// From the archive's menu script; the engine's own items if it has none. The pictures are read here too.
-	void load(Pak& pak);
+	// `withIntroCredits`: enable the Intro and Credits items (the OpenGothic runtime plays both).
+	void load(Pak& pak, bool withIntroCredits = false);
 	void release();
 	bool loaded() const { return _loaded; }
 	bool fromScript() const { return _fromScript; }

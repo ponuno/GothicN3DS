@@ -31,6 +31,7 @@
 #include "world/focus.h"
 #include "resources.h"
 #include "og_diag.h"
+#include "og_archolos.h"
 #include "og_collision.h"
 #include "og_vob_collision.h"
 #include "og_loadstats.h"
@@ -158,7 +159,10 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
       if (!cdir.empty()) {
         const std::string cpath = PortEngine::collisionCachePathForWorld(cdir.c_str(), wname);
         auto c = std::make_unique<PortEngine::WorldCollisionCache>();
-        c->setMemoryBudget(7u << 20);
+        // Mainland 2.0 has ~10k collision chunks and its baseline already
+        // fills the 3DS heap; keep the streamable cache small so Legacy
+        // world chunks and render buffers still fit (chunks reload on demand).
+        c->setMemoryBudget(2u << 20);
         std::string cerr;
         if (c->open(cpath.c_str(), &cerr)) {
           collisionCache = std::move(c);
@@ -173,7 +177,7 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
           if (ext != std::string::npos) vpath.resize(ext);
           vpath += ".vbs";
           auto vc = std::make_unique<PortEngine::StaticVobCollision>();
-          vc->setKindCacheBudget(4u << 20);
+          vc->setKindCacheBudget(1u << 20);
           std::string verr;
           if (vc->open(vpath.c_str(), &verr)) {
             vobCollision = std::move(vc);
@@ -393,7 +397,7 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     loadProgress(20);
     auto& worldMesh = world.world_mesh;
 
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
     const double tMesh = g3::sys::timeMs();
     // The console cannot hold OpenGothic's padded 64-vertex meshlets for the
     // full world. Keep a compact local-mesh landscape for rendering and give
@@ -504,7 +508,7 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     }
     loadProgress(50);
 
-#ifndef __3DS__
+#if !defined(__3DS__) && !defined(G3DS_RG52)
     wview = wviewFut.get();
     loadProgress(60);
 
@@ -568,6 +572,10 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
     std::vector<std::shared_ptr<zenkit::VirtualObject>>().swap(world.world_vobs);
     if (!streamVobs)
       buf.reset();
+    wsound.shrinkToFit();
+#ifdef __3DS__
+    movers.shrink_to_fit();
+#endif
     PortEngine::ogDiagMem("world after vobs");
     PortEngine::ogLoadStatsDump("world after vobs");
 
@@ -591,7 +599,7 @@ World::World(GameSession& game, std::string_view file, bool startup, std::functi
   }
 
 World::~World() {
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
   PortEngine::terrain().clear();
 #endif
   }
@@ -730,26 +738,50 @@ MeshObjects::Mesh World::addView(std::string_view visual) const {
   }
 
 MeshObjects::Mesh World::addView(std::string_view visual, int32_t headTex, int32_t teetTex, int32_t bodyColor) const {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return MeshObjects::Mesh();
+#endif
   return view()->addView(visual,headTex,teetTex,bodyColor);
   }
 
 MeshObjects::Mesh World::addView(const zenkit::IItem& itm) {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return MeshObjects::Mesh();
+#endif
   return view()->addView(itm.visual,itm.material,0,itm.material);
   }
 
 MeshObjects::Mesh World::addView(const ProtoMesh* visual) {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return MeshObjects::Mesh();
+#endif
   return view()->addView(visual);
   }
 
 MeshObjects::Mesh World::addAtachView(const ProtoMesh::Attach& visual, const int32_t version) {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return MeshObjects::Mesh();
+#endif
   return view()->addAtachView(visual,version);
   }
 
 MeshObjects::Mesh World::addStaticView(const ProtoMesh* visual, bool staticDraw) {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return MeshObjects::Mesh();
+#endif
   return view()->addStaticView(visual,staticDraw);
   }
 
 MeshObjects::Mesh World::addStaticView(std::string_view visual) {
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled())
+    return MeshObjects::Mesh();
+#endif
   return view()->addStaticView(visual);
   }
 
@@ -879,6 +911,9 @@ WtickPerf gWtickPerf;
 }
 #endif
 
+#ifdef G3DS_RG52
+#include "../../../platform/rg52/timing.h"
+#endif
 void World::tick(uint64_t dt) {
   static bool doTicks=true;
   if(!doTicks)
@@ -936,6 +971,11 @@ void World::tick(uint64_t dt) {
                        (unsigned long long)gOgColHits, (unsigned long long)gOgColMisses,
                        (unsigned long long)gOgColCapsuleCalls);
   ++dbgTick;
+#elif defined(G3DS_RG52)
+  { rgtime::Timer timer(rgtime::Objects); wobj.tick(dt,dt); }
+  { rgtime::Timer timer(rgtime::Physics); wdynamic->tick(dt); }
+  { rgtime::Timer timer(rgtime::Sound); if(auto pl=player()) wsound.tick(*pl); }
+  globFx->tick(dt);
 #else
   wobj.tick(dt,dt);
   wdynamic->tick(dt);
@@ -972,15 +1012,209 @@ Focus World::validateFocus(const Focus &def) {
   ret.npc         = wobj.validateNpc(ret.npc);
   ret.interactive = wobj.validateInteractive(ret.interactive);
   ret.item        = wobj.validateItem(ret.item);
+  if(npcPlayer!=nullptr) {
+    if(ret.npc!=nullptr && !g3::og::isValidSpellTargetForPlayer(*npcPlayer,*ret.npc))
+      ret.npc = nullptr;
+    if(ret.item!=nullptr && !g3::og::isValidSpellTargetForPlayer(*npcPlayer,*ret.item))
+      ret.item = nullptr;
+    if(ret.interactive!=nullptr && !g3::og::isValidSpellTargetForPlayer(*npcPlayer,*ret.interactive))
+      ret.interactive = nullptr;
+    }
+  if(ret.npc!=nullptr && npcPlayer!=nullptr && !script().dmaCanFocusNpc(*ret.npc, npcPlayer->weaponState()!=WeaponState::NoWeapon))
+    ret.npc = nullptr;
 
   return ret;
   }
+
+// Archolos 2.0 GAME:StepBackTurnToEnemy (default = 1 when the key is absent).
+namespace g3::og {
+bool stepBackTurnToEnemyEnabled() {
+  return parseStepBackTurnToEnemy(Gothic::settingsGetS("GAME", "StepBackTurnToEnemy"));
+  }
+
+void writeSaveContentMeta(Serialize& fout, const SaveContentMeta& meta) {
+  fout.setEntry("meta/content");
+  uint32_t magic = kSaveContentMetaMagic;
+  uint16_t version = kSaveContentMetaVersion;
+  fout.write(magic, version);
+  fout.write(meta.profile, meta.hardcore, meta.initialHardcore, meta.reserved);
+  uint16_t gameVersion = meta.gameVersion;
+  uint16_t reserved2   = meta.reserved2;
+  fout.write(gameVersion, reserved2);
+  fout.write(meta.symbolCount, meta.scriptFingerprint);
+  char display[48] = {};
+  std::memcpy(display, meta.displayWorld, sizeof(display));
+  display[sizeof(display) - 1] = '\0';
+  fout.writeBytes(display, sizeof(display));
+  }
+
+bool readSaveContentMeta(Serialize& fin, SaveContentMeta& meta) {
+  SaveContentMeta out;
+  try {
+    if(!fin.setEntry("meta/content"))
+      return false;
+    uint32_t magic = 0;
+    uint16_t version = 0;
+    fin.read(magic, version);
+    if(magic!=kSaveContentMetaMagic || version!=kSaveContentMetaVersion)
+      return false;
+    out.magic   = magic;
+    out.version = version;
+    fin.read(out.profile, out.hardcore, out.initialHardcore, out.reserved);
+    fin.read(out.gameVersion, out.reserved2);
+    fin.read(out.symbolCount, out.scriptFingerprint);
+    char display[48] = {};
+    fin.readBytes(display, sizeof(display));
+    display[sizeof(display) - 1] = '\0';
+    std::memcpy(out.displayWorld, display, sizeof(out.displayWorld));
+    if(out.profile > uint8_t(ContentProfile::Archolos2))
+      return false;
+    meta = out;
+    return true;
+    } catch(const std::exception&) {
+    } catch(...) {
+    }
+  return false;
+  }
+}
+
+namespace {
+bool scriptIsArcholos2(GameScript& script) {
+  bool bound = false;
+  if(g3::og::archolosIsArcholos2(&script,&bound))
+    return true;
+  if(bound)
+    return false;
+  return script.hasSymbolName("ARCHOLOSPATCHESAPPLIED") &&
+         script.hasSymbolName("SPL_TRFVOLKERDOG") &&
+         script.hasSymbolName("SPELL_LOGIC_TRFDOGGO");
+  }
+
+int picklockSpellId(GameScript& script) {
+  auto& vm = script.getVm();
+  auto* s = vm.find_symbol_by_name("SPL_PICKLOCK");
+  if(s==nullptr || s->type()!=zenkit::DaedalusDataType::INT || s->count()==0)
+    return -1;
+  try {
+    return s->get_int();
+    } catch(...) {
+    return -1;
+    }
+  }
+
+struct SpellCollideCacheEntry {
+  const World* world = nullptr;
+  uint64_t     tick  = ~uint64_t(0);
+  const Npc*   player = nullptr;
+  const Npc*   candidate = nullptr;
+  int32_t      spellId = 0;
+  bool         allow = true;
+  };
+
+bool npcCollideAllowedBySpell(const Npc& player, const Npc& candidate, int32_t spellId) {
+  constexpr unsigned kCacheSize = 16;
+  static thread_local SpellCollideCacheEntry cache[kCacheSize] = {};
+  static thread_local unsigned next = 0;
+  World& world = const_cast<Npc&>(player).world();
+  GameScript& script = world.script();
+  const uint64_t tick = world.tickCount();
+  for(auto& e:cache) {
+    if(e.world==&world && e.tick==tick && e.player==&player &&
+       e.candidate==&candidate && e.spellId==spellId)
+      return e.allow;
+    }
+  bool allow = true;
+  try {
+    const CollideMask mask = script.canNpcCollideWithSpell(
+        const_cast<Npc&>(candidate), const_cast<Npc*>(&player), spellId);
+    allow = (mask != COLL_DONOTHING);
+    } catch(const std::exception&) {
+    allow = true;
+    } catch(...) {
+    allow = true;
+    }
+  SpellCollideCacheEntry& e = cache[next % kCacheSize];
+  ++next;
+  e.world = &world;
+  e.tick = tick;
+  e.player = &player;
+  e.candidate = &candidate;
+  e.spellId = spellId;
+  e.allow = allow;
+  return allow;
+  }
+
+bool spellInfoForPlayer(const Npc& player, GameScript*& script, int32_t& spellId, TargetType& type) {
+  script = nullptr;
+  spellId = 0;
+  type = TARGET_TYPE_ALL;
+  if(player.weaponState()!=WeaponState::Mage)
+    return false;
+  const Item* weapon = player.inventory().activeWeapon();
+  if(weapon==nullptr || !weapon->isSpellOrRune())
+    return false;
+  script = &const_cast<Npc&>(player).world().script();
+  spellId = weapon->spellId();
+  const auto& spl = script->spellDesc(spellId);
+  type = TargetType(spl.target_collect_type);
+  return true;
+  }
+}
+
+namespace g3::og {
+bool isValidSpellTargetForPlayer(const Npc& player, const Npc& candidate) {
+  GameScript* script = nullptr;
+  int32_t spellId = 0;
+  TargetType type = TARGET_TYPE_ALL;
+  if(!spellInfoForPlayer(player,script,spellId,type))
+    return true;
+  if(!candidate.isTargetableBySpell(type))
+    return false;
+  if(!scriptIsArcholos2(*script))
+    return true;
+  return npcCollideAllowedBySpell(player,candidate,spellId);
+  }
+
+bool isValidSpellTargetForPlayer(const Npc& player, const Item&) {
+  GameScript* script = nullptr;
+  int32_t spellId = 0;
+  TargetType type = TARGET_TYPE_ALL;
+  if(!spellInfoForPlayer(player,script,spellId,type))
+    return true;
+  if(!scriptIsArcholos2(*script))
+    return true;
+  return (type & (TARGET_TYPE_ALL | TARGET_TYPE_ITEMS)) != 0;
+  }
+
+bool isValidSpellTargetForPlayer(const Npc& player, const Interactive& candidate) {
+  GameScript* script = nullptr;
+  int32_t spellId = 0;
+  TargetType type = TARGET_TYPE_ALL;
+  if(!spellInfoForPlayer(player,script,spellId,type))
+    return true;
+  if(!scriptIsArcholos2(*script))
+    return true;
+  // Archolos 2.0 SPELL_PICKLOCK_FOCUS: the picklock spell targets locked
+  // OCMOBLOCKABLE mobs (its target_collect_type is TARGET_TYPE_MOB = 128,
+  // which is not part of the vanilla TargetType mask).
+  const int pickId = picklockSpellId(*script);
+  if(pickId>=0 && spellId==pickId &&
+     script->dmaSpellTarget(const_cast<Interactive&>(candidate), type))
+    return true;
+  return (type & TARGET_TYPE_ALL) != 0;
+  }
+}
 
 Focus World::findFocus(const Npc &pl, const Focus& def) {
   auto  opt      = WorldObjects::NoFlg;
   auto  collAlgo = TARGET_COLLECT_FOCUS;
   auto  collType = TARGET_TYPE_ALL;
   auto& policy   = searchPolicy(pl,collAlgo,collType,opt);
+  auto setFocus  = [&](const Focus& f) -> Focus {
+    if(pl.isPlayer())
+      g3::og::archolosSetFocusInteractive(&pl, f.interactive);
+    return f;
+    };
 
   WorldObjects::SearchOpt optNpc {policy.npc_range1,  policy.npc_range2,  policy.npc_azi,  collAlgo, collType, opt};
   WorldObjects::SearchOpt optMob {policy.mob_range1,  policy.mob_range2,  policy.mob_azi,  collAlgo};
@@ -991,48 +1225,77 @@ Focus World::findFocus(const Npc &pl, const Focus& def) {
     optNpc.rangeMax = std::max(optNpc.rangeMax, policy.npc_longrange);
     }
 
+  auto ws = pl.weaponState();
+  bool picklockPrio = false;
+  if(ws==WeaponState::Mage) {
+    if(auto w = pl.inventory().activeWeapon()) {
+      GameScript& sc = script();
+      const int pickId = picklockSpellId(sc);
+      picklockPrio = pickId>=0 && w->spellId()==pickId &&
+                     g3::og::archolosHasEngineHook(&sc,"SPELL_PICKLOCK_PRIO");
+      }
+    }
   auto n     = policy.npc_prio <0 ? nullptr : wobj.findNpcNear    (pl,def.npc,        optNpc);
   auto it    = policy.item_prio<0 ? nullptr : wobj.findItem       (pl,def.item,       optItm);
   auto inter = policy.mob_prio <0 ? nullptr : wobj.findInteractive(pl,def.interactive,optMob);
-  auto ws = pl.weaponState();
   if(ws==WeaponState::Bow || ws==WeaponState::CBow) {
     optMob.flags = WorldObjects::SearchFlg(WorldObjects::FcOverride | WorldObjects::NoRay);
     inter = wobj.findInteractive(pl,def.interactive,optMob);
+    }
+  // Archolos 2.0 SPELL_PICKLOCK_PRIO: while casting SPL_PICKLOCK, a locked
+  // lockable interactive mob wins over NPC/item focus. Focus_Magic normally
+  // has mob_prio = -1, so the locked-mob search bypasses that policy.
+  if(picklockPrio) {
+#ifdef __3DS__
+    if(auto* mob = wobj.findInteractiveLocked(pl,def.interactive,optMob)) {
+      static bool logged = false;
+      if(!logged) {
+        logged = true;
+        PortEngine::ogDiag("archolos hook: SPELL_PICKLOCK_PRIO locked mob focus mob=%.*s",
+                           int(mob->displayName().size()), mob->displayName().data());
+        }
+      return setFocus(Focus(*mob));
+      }
+#endif
+    inter = nullptr;
     }
 
   if(policy.npc_prio>=policy.item_prio &&
      policy.npc_prio>=policy.mob_prio) {
     if(n)
-      return Focus(*n);
+      return setFocus(Focus(*n));
     if(policy.item_prio>=policy.mob_prio && it)
-      return Focus(*it);
-    return inter ? Focus(*inter) : Focus();
+      return setFocus(Focus(*it));
+    return setFocus(inter ? Focus(*inter) : Focus());
     }
 
   if(policy.mob_prio>=policy.item_prio &&
      policy.mob_prio>=policy.npc_prio) {
     if(inter)
-      return Focus(*inter);
+      return setFocus(Focus(*inter));
     if(policy.npc_prio>=policy.item_prio && n)
-      return Focus(*n);
-    return it ? Focus(*it) : Focus();
+      return setFocus(Focus(*n));
+    return setFocus(it ? Focus(*it) : Focus());
     }
 
   if(policy.item_prio>=policy.mob_prio &&
      policy.item_prio>=policy.npc_prio) {
     if(it)
-      return Focus(*it);
+      return setFocus(Focus(*it));
     if(policy.npc_prio>=policy.mob_prio && n)
-      return Focus(*n);
-    return inter ? Focus(*inter) : Focus();
+      return setFocus(Focus(*n));
+    return setFocus(inter ? Focus(*inter) : Focus());
     }
 
-  return Focus();
+  return setFocus(Focus());
   }
 
 Focus World::findFocus(const Focus &def) {
-  if(npcPlayer==nullptr || npcPlayer->interactive()!=nullptr)
+  if(npcPlayer==nullptr || npcPlayer->interactive()!=nullptr) {
+    if(npcPlayer!=nullptr)
+      g3::og::archolosSetFocusInteractive(npcPlayer, nullptr);
     return Focus();
+    }
   return findFocus(*npcPlayer,def);
   }
 
@@ -1373,9 +1636,10 @@ bool World::isInPfxRange(const Tempest::Vec3& p) const {
   return wview->isInPfxRange(p);
   }
 
-void World::addDlgSound(const Tempest::Sound& snd, const Tempest::Vec3& pos, float range) {
+Sound World::addDlgSound(const Tempest::Sound& snd, const Tempest::Vec3& pos, float range) {
   auto sfx = wsound.addDlgSound(snd,pos,range);
   sfx.play();
+  return sfx;
   }
 
 void World::addTrigger(AbstractTrigger* trigger) {
@@ -1618,11 +1882,19 @@ WayPath World::wayTo(const Npc &npc, const WayPoint &end) const {
   if(begin && begin->isConnected() && MoveAlgo::isClose(npc,*begin)) {
     return wmatrix->wayTo(&begin,1,npcPos,end);
     }
+#ifdef __3DS__
   auto near = wmatrix->findWayPoint(npcPos, [&npc](const WayPoint &wp) {
     if(!npc.canRayHitPoint(wp.pos))
       return false;
     return true;
     }, float(npc.handlePtr()->senses_range));
+#else
+  auto near = wmatrix->findWayPoint(npcPos, [&npc](const WayPoint &wp) {
+    if(!npc.canRayHitPoint(wp.pos))
+      return false;
+    return true;
+    });
+#endif
 #ifdef __3DS__
   const double dbgT1 = g3::sys::timeMs();
   const uint32_t dbgVisited = gWmFindVisited, dbgFilter = gWmFindFilter;

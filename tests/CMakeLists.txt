@@ -3,6 +3,19 @@ target_link_libraries(test_core PRIVATE g3tools g3soft)
 target_compile_options(test_core PRIVATE ${G3DS_WARNINGS})
 add_test(NAME core COMMAND test_core ${CMAKE_CURRENT_BINARY_DIR})
 
+# Ogg Vorbis / RIFF detection, decoding and the voice/music bakers (small fixture: tests/ogg_tone.oga).
+add_executable(test_audio_bake test_audio_bake.cpp)
+target_link_libraries(test_audio_bake PRIVATE g3tools)
+target_compile_definitions(test_audio_bake PRIVATE G3DS_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(test_audio_bake PRIVATE ${G3DS_WARNINGS})
+add_test(NAME audio_bake COMMAND test_audio_bake ${CMAKE_CURRENT_BINARY_DIR})
+
+# Credits STXT / video SRT raw entries, credit FNT files and media textures (synthetic fixtures).
+add_executable(test_media_bake test_media_bake.cpp)
+target_link_libraries(test_media_bake PRIVATE g3tools)
+target_compile_options(test_media_bake PRIVATE ${G3DS_WARNINGS})
+add_test(NAME media_bake COMMAND test_media_bake ${CMAKE_CURRENT_BINARY_DIR})
+
 add_executable(test_script test_script.cpp)
 target_link_libraries(test_script PRIVATE g3tools)
 target_compile_options(test_script PRIVATE ${G3DS_WARNINGS})

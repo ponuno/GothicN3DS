@@ -11,9 +11,17 @@ namespace g3 {
 void logf(const char* fmt, ...) {
 	va_list ap;
 	va_start(ap, fmt);
+#if defined(__3DS__) && defined(G3DS_OPENGOTHIC_RUNTIME)
+	// The OpenGothic runtime owns the bottom screen; keep legacy diagnostics
+	// out of it (stderr is swallowed there).
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+#else
 	vprintf(fmt, ap);
 	va_end(ap);
 	fputc('\n', stdout);
+#endif
 }
 
 namespace {
@@ -43,6 +51,15 @@ bool readFully(FILE* f, void* dst, u32 size) {
 
 } // namespace
 
+struct Pak::Shared {
+	PakEntry* table = nullptr;
+	char*     names = nullptr;
+	~Shared() {
+		free(table);
+		free(names);
+	}
+};
+
 bool Pak::open(const char* path) {
 	close();
 	_file = fopen(path, "rb");
@@ -55,9 +72,15 @@ bool Pak::open(const char* path) {
 
 	bool ok = fread(&_hdr, sizeof(_hdr), 1, _file) == 1 && _hdr.magic == PAK_MAGIC && _hdr.version == PAK_VERSION;
 	if (ok) {
-		_table = static_cast<PakEntry*>(malloc(size_t(_hdr.entryCount) * sizeof(PakEntry) + 1));
-		_names = static_cast<char*>(malloc(size_t(_hdr.namesSize) + 1));
-		ok = _table && _names;
+		auto shared = std::make_shared<Shared>();
+		shared->table = static_cast<PakEntry*>(malloc(size_t(_hdr.entryCount) * sizeof(PakEntry) + 1));
+		shared->names = static_cast<char*>(malloc(size_t(_hdr.namesSize) + 1));
+		ok = shared->table && shared->names;
+		if (ok) {
+			_shared = std::move(shared);
+			_table = _shared->table;
+			_names = _shared->names;
+		}
 	}
 	if (ok) {
 		ok = seekTo(_file, _hdr.tableOffset) &&
@@ -80,19 +103,48 @@ bool Pak::open(const char* path) {
 	return true;
 }
 
+bool Pak::openFrom(const char* path, const Pak& other) {
+	if (this == &other || !other.isOpen() || !other._shared || path == nullptr || *path == '\0' ||
+	    strcmp(other._path, path) != 0)
+		return open(path);
+	close();
+	_file = fopen(path, "rb");
+	if (!_file) return false;
+	setvbuf(_file, nullptr, _IONBF, 0);
+	PakHeader hdr {};
+	if (fread(&hdr, sizeof(hdr), 1, _file) != 1 || hdr.magic != PAK_MAGIC || hdr.version != PAK_VERSION ||
+	    hdr.entryCount != other._hdr.entryCount || hdr.tableOffset != other._hdr.tableOffset ||
+	    hdr.namesOffset != other._hdr.namesOffset || hdr.namesSize != other._hdr.namesSize) {
+		fclose(_file);
+		_file = nullptr;
+		return open(path);
+	}
+	_hdr = hdr;
+	_shared = other._shared;
+	_table = _shared->table;
+	_names = _shared->names;
+	snprintf(_path, sizeof(_path), "%s", path);
+	return true;
+}
+
 void Pak::close() {
 	if (_file) fclose(_file);
-	free(_table);
-	free(_names);
-	free(_scratch);
-	_file = nullptr;
+	_shared.reset();
 	_table = nullptr;
 	_names = nullptr;
+	free(_scratch);
+	_file = nullptr;
 	_scratch = nullptr;
 	_scratchCap = 0;
 	_hooks = PakHooks();
 	_path[0] = 0;
 	_hdr = {};
+}
+
+void Pak::releaseScratch() {
+	free(_scratch);
+	_scratch = nullptr;
+	_scratchCap = 0;
 }
 
 const char* Pak::name(const PakEntry& e) const {

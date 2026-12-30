@@ -88,6 +88,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef G3DS_OPENGOTHIC_RUNTIME
+#include <iostream>
+#include <streambuf>
+#endif
 
 using g3::App;
 using g3::clamp;
@@ -467,7 +471,7 @@ static void showPanel(const g3::Canvas& canvas) {
 		for (int y = y1 - 1; y >= y0; --y, from -= g3::Canvas::W)
 			column[g3::Canvas::H - 1 - y] = *from;
 	}
-	GSPGPU_FlushDataCache(fb + x0 * g3::Canvas::H, u32(x1 - x0) * g3::Canvas::H * sizeof(u16));
+	g3::gfx::gspFlushDataCache(fb + x0 * g3::Canvas::H, u32(x1 - x0) * g3::Canvas::H * sizeof(u16));
 }
 
 static void waitForStart() {
@@ -481,6 +485,20 @@ static void waitForStart() {
 
 #ifdef G3DS_OPENGOTHIC_RUNTIME
 namespace PortEngine { void ogDiag(const char* fmt, ...); }
+// OpenGothic logs to g3og.log; its Tempest log also writes std::cerr/cout,
+// which would otherwise scroll over the bottom screen. Swallow those streams.
+struct OgNullStream : std::streambuf {
+	int overflow(int c) override { return c; }
+	std::streamsize xsputn(const char*, std::streamsize n) override { return n; }
+	int sync() override { return 0; }
+};
+static void clearBottomScreen() {
+	u16 w = 0, h = 0;
+	u16* fb = reinterpret_cast<u16*>(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &w, &h));
+	if (!fb) return;
+	for (size_t i = 0; i < size_t(w) * size_t(h); ++i) fb[i] = 0;
+	g3::gfx::gspFlushDataCache(fb, u32(w) * u32(h) * sizeof(u16));
+}
 static void ogLog3dsMain(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void ogLog3dsMain(const char* fmt, ...) {
 	char buf[512];
@@ -542,8 +560,15 @@ static int runOpenGothic3ds() {
 	osSetSpeedupEnable(true);
 	gfxInitDefault();
 	gfxSet3D(false);
+	// The bottom screen belongs to the Legacy panel. consoleInit sets up its
+	// framebuffer (orientation/format) for showPanel; silence the console
+	// afterwards so Tempest/stderr logs cannot overwrite the panel.
 	consoleInit(GFX_BOTTOM, nullptr);
-	printf("Gothic 3DS - OpenGothic runtime\n");
+	consoleDebugInit(debugDevice_NULL);
+	static OgNullStream nullStream;
+	std::cout.rdbuf(&nullStream);
+	std::cerr.rdbuf(&nullStream);
+	clearBottomScreen();
 
 	g3::Audio3ds audio;
 	const bool audioOk = audio.open();
@@ -580,6 +605,15 @@ static int runOpenGothic3ds() {
 	cfg.settingsPath = kSettingsPath;
 	cfg.width = g3::gfx::SCREEN_W;
 	cfg.height = g3::gfx::SCREEN_H;
+	// The Legacy start screen at boot (its "New game" then plays the intro).
+	// Hold L at startup or put nostartmenu.flag on the SD to skip it (tests).
+	hidScanInput();
+	bool skipStartMenu = (hidKeysHeld() & KEY_L) != 0;
+	if (FILE* f = fopen("sdmc:/3ds/gothic3ds/nostartmenu.flag", "rb")) {
+		fclose(f);
+		skipStartMenu = true;
+	}
+	cfg.startMenu = !skipStartMenu;
 	// Let OpenGothic select the game, scripts and starting world. world.txt
 	// is an explicit test override, including when a mod is selected.
 	auto readOverride = [](const char* path, char (&name)[128]) -> const char* {
@@ -606,9 +640,6 @@ static int runOpenGothic3ds() {
 	}
 	ogLog3dsMain("run: runtime.start ok world=%s npcs=%u hero=%d root=%s", runtime.worldName().c_str(),
 	              unsigned(runtime.npcCount()), runtime.hasPlayer() ? 1 : 0, runtime.rootPath().c_str());
-	printf("world: %s npcs=%u hero=%s\n", runtime.worldName().empty() ? "(loading)" : runtime.worldName().c_str(),
-	       unsigned(runtime.npcCount()), runtime.hasPlayer() ? "yes" : "no");
-	printf("RUNNING OpenGothic (tick/render loop)\n");
 
 	const float dead = 18.0f;
 	auto axis = [dead](int v) {
@@ -638,8 +669,48 @@ static int runOpenGothic3ds() {
 			break;
 		}
 
+		// ---- the Legacy start menu (fix189): the world waits on it ----
+		if (runtime.startMenuActive() && !runtime.videoActive()) {
+			if (down != 0) ogLog3dsMain("run: start menu key down=%08x held=%08x", unsigned(down), unsigned(held));
+			samples = 0;
+			perfPrevMs = 0.0;
+			PortEngine::OpenGothicMenuInput mi;
+			mi.up = (repeat & (KEY_DUP | KEY_CPAD_UP)) != 0;
+			mi.down = (repeat & (KEY_DDOWN | KEY_CPAD_DOWN)) != 0;
+			mi.left = (repeat & (KEY_DLEFT | KEY_CPAD_LEFT)) != 0;
+			mi.right = (repeat & (KEY_DRIGHT | KEY_CPAD_RIGHT)) != 0;
+			mi.confirm = (down & KEY_A) != 0;
+			mi.back = (down & KEY_B) != 0;
+			mi.close = (down & KEY_START) != 0;
+			mi.rename = (down & KEY_X) != 0;
+			const auto sr = runtime.startMenuInput(mi);
+			if (sr == PortEngine::OpenGothicStartMenuResult::Exit) {
+				ogLog3dsMain("run: start menu exit at frame %u", unsigned(frameCount));
+				break;
+			}
+			if (runtime.startMenuActive()) {
+				const uint64_t menuNow = g3::sys::timeMs();
+				uint64_t menuDt = menuNow >= last ? menuNow - last : 0;
+				if (menuDt == 0) menuDt = 1000 / 60;
+				runtime.tick(uint32_t(menuDt > 50 ? 50 : menuDt), PortEngine::OpenGothicInput {});
+				if (!runtime.render(frameId)) {
+					ogLog3dsMain("run: render returned false in start menu at frame %u", unsigned(frameCount));
+					break;
+				}
+				++frameId;
+				last = g3::sys::timeMs();
+				continue;
+			}
+			// New game / loaded save: let the next tick start the intro video
+			// or the loaded world before rendering the game.
+			last = g3::sys::timeMs();
+			perfPrevMs = 0.0;
+			perf.reset();
+			continue;
+		}
+
 		// Legacy-compatible quick save/load chords: R + START / R + SELECT.
-		if (!runtime.menuOpen()) {
+		if (!runtime.menuOpen() && !runtime.videoActive()) {
 			if ((down & KEY_START) && (held & KEY_R)) {
 				const bool ok = runtime.quickSave();
 				ogLog3dsMain("run: quickSave %s", ok ? "ok" : "fail");
@@ -760,13 +831,15 @@ static int runOpenGothic3ds() {
 		const double tickT0 = g3::sys::timeMs();
 		runtime.tick(uint32_t(dt > 50 ? 50 : dt), in);
 		const double tickT1 = g3::sys::timeMs();
+		if (frameCount < 3) PortEngine::ogDiagMem("periodic");
 		const bool renderedOk = runtime.render(frameId);
 		const double tickT2 = g3::sys::timeMs();
+		if (frameCount < 3) PortEngine::ogDiagMem("periodic");
 		if (!renderedOk) {
 			ogLog3dsMain("run: render returned false at frame %u", unsigned(frameCount));
 			break;
 		}
-		if (runtime.updateBottomScreen()) {
+		if (!runtime.videoActive() && runtime.updateBottomScreen()) {
 			if (const g3::Canvas* canvas = runtime.bottomCanvas()) showPanel(*canvas);
 		}
 		const double tickT3 = g3::sys::timeMs();
@@ -831,8 +904,10 @@ static int runOpenGothic3ds() {
 			             perf.gpu.pct(0.95), perf.gpu.maxUs / 1000.0);
 			perf.reset();
 		}
+#ifdef G3DS_OG_VERBOSE_PROFILE
 		if (measuredFrame > 0 && (measuredFrame % 600) == 0)
 			PortEngine::ogDiagMem("periodic");
+#endif
 		// Avoid periodic SD stalls during normal play after the startup trace.
 		if (measuredFrame > 960) continue;
 		if (samples == 0) {
@@ -848,7 +923,9 @@ static int runOpenGothic3ds() {
 		cpuSum += fs.cpuMs;
 		gpuSum += fs.gpuMs;
 		if (measuredFrame < 8 || measuredFrame == 120 || measuredFrame == 480 || measuredFrame == 960 || samples == 480) {
+#ifdef G3DS_OG_VERBOSE_PROFILE
 			if (measuredFrame < 8) PortEngine::ogDiagMem("main frame");
+#endif
 			const auto rs = PortEngine::renderStats();
 			const auto os = g3::gfx::ogStats();
 			const auto mm = g3::gfx::memStats();

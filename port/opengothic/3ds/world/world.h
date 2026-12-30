@@ -5,6 +5,7 @@
 #include <Tempest/Matrix4x4>
 #include <string>
 #include <functional>
+#include <unordered_map>
 
 #include <zenkit/World.hh>
 
@@ -17,6 +18,7 @@
 #include "worldsound.h"
 #include "waypoint.h"
 #include "waymatrix.h"
+#include "skyorder.h"
 
 class GameSession;
 class Focus;
@@ -48,8 +50,13 @@ class World final {
     uint32_t             npcId(const Npc* ptr) const;
     Npc*                 npcById(uint32_t id);
     uint32_t             npcCount() const;
+#ifdef G3DS_RG52
+    const auto* rgCullMask(const Tempest::Vec3& eye,float range) const {
+      return wobj.rgCullMask(eye,range);
+    }
+#endif
     const std::vector<uint32_t>& animNpcCandidates() const;
-#ifdef __3DS__
+#if defined(__3DS__) || defined(G3DS_RG52)
     struct LegacyMover {
       const Vob*  object;
       std::string visual;
@@ -88,6 +95,7 @@ class World final {
     WayPath              wayTo(const Npc& pos,const WayPoint& end) const;
 
     WorldView*           view()     const { return wview.get();    }
+    WorldSound*          sound()          { return &wsound;        }
     DynamicWorld*        physic()   const { return wdynamic.get(); }
     GlobalEffects*       globalFx() const { return globFx.get();   }
 
@@ -192,7 +200,7 @@ class World final {
     bool                 canSeeSoundSource(const Tempest::Vec3& pos) const;
     bool                 isInPfxRange(const Tempest::Vec3& pos) const;
 
-    void                 addDlgSound(const Tempest::Sound& snd, const Tempest::Vec3& pos, float range);
+    Sound                addDlgSound(const Tempest::Sound& snd, const Tempest::Vec3& pos, float range);
 
     void                 addWeaponHitEffect(Npc& src, const Bullet* srcArrow, Npc& reciver);
     void                 addWeaponBlkEffect(ItemMaterial src, ItemMaterial reciver, const Tempest::Matrix4x4& pos);
@@ -211,7 +219,30 @@ class World final {
     Sound                addSoundHandle(WorldSound::SoundType type, std::string_view s, const Tempest::Vec3& pos, float range, bool freeSlot,
                                         float volumeMul = 1.f);
 
+    void                 updateVobSound(std::string_view vobName, const Tempest::Vec3& pos) {
+                           wsound.setSoundPosition(vobName,pos);
+                           }
+    void                 updateVobSoundById(uint32_t vobObjectID, const Tempest::Vec3& pos) {
+                           wsound.setSoundPositionById(vobObjectID,pos);
+                           }
+
     void                 invalidateVobIndex();
+    void                 registerVob  (std::string_view name, Vob* vob);
+    void                 unregisterVob(std::string_view name, Vob* vob);
+    size_t               setVobVisual (std::string_view name, bool show, bool collide);
+    void                 setVobPosition(std::string_view name, const Tempest::Vec3& pos);
+    bool                 startVobMorphAnim(std::string_view name, std::string_view anim);
+    Interactive*         mobsiByName  (std::string_view name) const;
+    size_t               setMobFocusName(std::string_view name, std::string_view focusSymbol);
+    bool                 vobPosition  (std::string_view name, Tempest::Vec3& pos) const;
+    void                 forEachTrigger(const std::function<void(AbstractTrigger&)>& f) { wobj.forEachTrigger(f); }
+    bool                 isRaining() const;
+    const SkyOrder&      skyOrder() const { return order; }
+    void                 orderRain(float weight, float days);
+    void                 orderSky(bool darkSky, bool lightning);
+    struct TreeCrown final { Tempest::Vec3 at; float radius=0; float top=0; };
+    void                 addTreeCrown(const Tempest::Vec3& at, float radius, float top) { treeCrownArr.push_back({at,radius,top}); }
+    const std::vector<TreeCrown>& treeCrowns() const { return treeCrownArr; }
 
   private:
     const zenkit::IFocus& searchPolicy(const Npc& pl, TargetCollect& collAlgo, TargetType& collType, WorldObjects::SearchFlg& opt) const;
@@ -237,7 +268,10 @@ class World final {
     std::unique_ptr<WorldView>            wview;
     std::unique_ptr<GlobalEffects>        globFx;
     WorldSound                            wsound;
-#ifdef __3DS__
+    std::unordered_multimap<std::string,Vob*> vobNames;
+    std::vector<TreeCrown>                treeCrownArr;
+    SkyOrder                              order;
+#if defined(__3DS__) || defined(G3DS_RG52)
     friend class Vob;
     std::vector<LegacyMover>               movers;
 #endif

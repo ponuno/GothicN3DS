@@ -32,7 +32,8 @@ std::string findFfmpeg(const std::string& given, const std::string& exeDir);
 // ships) with the system's own curl.exe and tar.exe (Windows 10 1803+), ffmpeg.exe put beside `exeDir`. Returns the
 // program or "" (no Windows, no network, or it did not run); says what it did on stdout.
 std::string fetchFfmpeg(const std::string& exeDir);
-// The video files of a game (<game>/_work/Data/Video/*.bik, any letter case), sorted.
+// The loose video files of a game (<game>/_work/Data/Video/*.bik, any letter case), sorted.
+// (The mounted archives' .bik files come from zenGameVideos in importers.h.)
 std::vector<std::string> findGameVideos(const std::string& gameDir);
 // One video into a "video/<name>" entry's bytes.
 VideoBakeResult bakeVideo(const std::string& file, const VideoBakeOptions& opt, std::vector<u8>& out);

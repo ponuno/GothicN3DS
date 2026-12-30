@@ -1758,6 +1758,24 @@ int main(int argc, char** argv) {
 	fs::create_directories(dir / "loose");
 	fs::create_directories(dir / "game" / "DATA"); // upper case: the lookup must not care
 
+	// Regression for Archolos 2.0: the binary object count of a nested mesh
+	// material archive can start with 0x0A (3338 = 0x0D0A). The BINARY archive
+	// header parser must leave that first binary byte untouched instead of
+	// consuming it as another newline after END.
+	{
+		std::printf("[ RUN ] binary archive header before a 0x0A count\n");
+		const std::string header = "ZenGin Archive\nver 1\nzCArchiverGeneric\nBINARY\nsaveGame 0\nEND\n"
+		                           "objects 3338     \nEND\n\n";
+		std::vector<std::byte> bytes;
+		for (char c : header) bytes.push_back(static_cast<std::byte>(c));
+		const uint8_t count[4] = {0x0A, 0x0D, 0x00, 0x00};
+		for (uint8_t b : count) bytes.push_back(static_cast<std::byte>(b));
+		auto rd = zenkit::Read::from(bytes.data(), bytes.size());
+		auto ar = zenkit::ReadArchive::from(rd.get());
+		(void) ar;
+		CHECK(rd->read_uint() == 3338u);
+	}
+
 	const zenkit::Mesh mesh = buildMesh();
 	const auto grass = saveTexture(64, zenkit::TextureFormat::DXT1, grassPixel);
 	const auto water = saveTexture(64, zenkit::TextureFormat::DXT1, waterPixel);

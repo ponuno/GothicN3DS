@@ -6,6 +6,7 @@
 #include "audio.h"
 #include "gfx.h"
 #include "og_diag.h"
+#include "tempest_sound_math.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +46,7 @@
 #undef private
 
 #include "rg_etc1.h"
+#include "../../../third_party/stb/stb_vorbis.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
@@ -1475,6 +1477,41 @@ Sound::Sound(IDevice& input) {
 		std::vector<uint8_t> raw(sz);
 		size_t got = input.read(raw.data(), raw.size());
 		if (got < 12) return;
+		if (std::memcmp(raw.data(), "OggS", 4) == 0) {
+			// Archolos 2.0 speech recordings have .WAV names but are Ogg Vorbis.
+			int err = 0;
+			stb_vorbis* v = stb_vorbis_open_memory(raw.data(), int(got), &err, nullptr);
+			if (!v) return;
+			struct CloseOgg {
+				stb_vorbis* v;
+				~CloseOgg() { stb_vorbis_close(v); }
+			} closeOgg {v};
+			const stb_vorbis_info info = stb_vorbis_get_info(v);
+			if (info.channels < 1 || info.channels > 8 || info.sample_rate < 1000 || info.sample_rate > 192000) return;
+			std::vector<int16_t> mono;
+			const int total = stb_vorbis_stream_length_in_samples(v);
+			if (total > 0) mono.reserve(size_t(total));
+			std::vector<int16_t> chunk(4096 * size_t(info.channels));
+			for (;;) {
+				const int frames = stb_vorbis_get_samples_short_interleaved(
+				    v, info.channels, chunk.data(), int(chunk.size()));
+				if (frames <= 0) break;
+				for (int i = 0; i < frames; ++i) {
+					int sum = 0;
+					for (int c = 0; c < info.channels; ++c)
+						sum += chunk[size_t(i) * size_t(info.channels) + size_t(c)];
+					mono.push_back(int16_t(sum / info.channels));
+				}
+			}
+			if (mono.empty()) return;
+			data = std::make_shared<Data>();
+			data->frequency = uint32_t(info.sample_rate);
+			data->format = 1; // mono 16-bit PCM, matching AudioOut channels
+			data->byteSize = uint32_t(mono.size() * sizeof(int16_t));
+			data->ptr = std::make_unique<char[]>(data->byteSize);
+			std::memcpy(data->ptr.get(), mono.data(), data->byteSize);
+			return;
+		}
 		if (std::memcmp(raw.data(), "RIFF", 4) != 0 || std::memcmp(raw.data() + 8, "WAVE", 4) != 0) return;
 		uint16_t channels = 1, bits = 16;
 		uint32_t rate = 22050;
@@ -1531,14 +1568,31 @@ uint8_t Sound::bitsPerSample() const { return 16; }
 SoundProducer::SoundProducer(uint16_t f, uint16_t c) : frequency(f), channels(c) {}
 
 struct SoundEffect::Impl {
+	// Shared listener/global-volume state. SoundDevice and SoundEffect are both
+	// main-thread objects, but the loader worker may construct/destroy sounds,
+	// so all state and the active-effect registry are guarded by sync.
+	struct PortAudioState {
+		float listenerPos[3] = {0.0f, 0.0f, 0.0f};
+		float listenerFront[3] = {0.0f, 0.0f, -1.0f};
+		float listenerUp[3] = {0.0f, 1.0f, 0.0f};
+		float globalVolume = 1.0f;
+		std::vector<Impl*> active;
+		std::vector<Impl*> channelOwner;
+		g3::AudioOut* outForChannels = nullptr;
+		std::recursive_mutex sync;
+	};
+
 	std::vector<uint8_t> pcm;
 	uint32_t frequency = 0;
 	uint8_t channels = 1;
 	float volume = 1.0f;
 	float maxDistance = 0.0f;
+	float pos[3] = {0.0f, 0.0f, 0.0f};
+	bool positional = false;
 	bool playing = false;
 	bool finished = true;
 	bool paused = false;
+	bool registered = false;
 	uint32_t channel = 0;
 	void* block = nullptr;
 	g3::AudioOut* out = nullptr;
@@ -1547,6 +1601,84 @@ struct SoundEffect::Impl {
 	// music provider in OpenGothic keeps a raw pointer to this producer, so it
 	// must stay alive for as long as the SoundEffect does.
 	std::unique_ptr<SoundProducer> producer;
+
+	static PortAudioState& audioState() {
+		static PortAudioState st;
+		return st;
+	}
+
+	TempestPortSound::Gain gainLocked() const {
+		const PortAudioState& st = audioState();
+		if (producer != nullptr) {
+			const float v = TempestPortSound::clampVolume(volume);
+			return {v, v};
+		}
+		if (!positional) {
+			return TempestPortSound::centerGain(volume, st.globalVolume);
+		}
+		TempestPortSound::Listener l;
+		l.x = st.listenerPos[0]; l.y = st.listenerPos[1]; l.z = st.listenerPos[2];
+		l.frontX = st.listenerFront[0]; l.frontY = st.listenerFront[1]; l.frontZ = st.listenerFront[2];
+		l.upX = st.listenerUp[0]; l.upY = st.listenerUp[1]; l.upZ = st.listenerUp[2];
+		return TempestPortSound::positionalGain(pos[0], pos[1], pos[2], l, volume, maxDistance, st.globalVolume);
+	}
+
+	bool ownsChannelLocked() const {
+		const PortAudioState& st = audioState();
+		if (out == nullptr || block == nullptr) return false;
+		if (out != st.outForChannels) return false;
+		if (channel >= st.channelOwner.size()) return false;
+		return st.channelOwner[channel] == this;
+	}
+
+	void applyGainLocked() {
+		if (!ownsChannelLocked()) return;
+		const TempestPortSound::Gain g = gainLocked();
+		out->set(channel, g.left, g.right, 1.0f);
+	}
+
+	void registerActiveLocked() {
+		if (registered) return;
+		audioState().active.push_back(this);
+		registered = true;
+	}
+
+	void unregisterActiveLocked() {
+		if (!registered) return;
+		auto& act = audioState().active;
+		auto it = std::find(act.begin(), act.end(), this);
+		if (it != act.end()) act.erase(it);
+		registered = false;
+	}
+
+	void clearChannelOwnerLocked() {
+		PortAudioState& st = audioState();
+		if (out == st.outForChannels && channel < st.channelOwner.size() && st.channelOwner[channel] == this)
+			st.channelOwner[channel] = nullptr;
+	}
+
+	void releasePlaybackLocked() {
+		unregisterActiveLocked();
+		PortAudioState& st = audioState();
+		if (out != nullptr && block != nullptr) {
+			if (out == st.outForChannels && channel < st.channelOwner.size() && st.channelOwner[channel] == this) {
+				out->stop(channel);
+				st.channelOwner[channel] = nullptr;
+			}
+			out->freeSamples(block);
+		}
+		block = nullptr;
+		out = nullptr;
+		playing = false;
+		finished = true;
+		paused = false;
+	}
+
+	static void updateActiveLocked() {
+		PortAudioState& st = audioState();
+		for (Impl* p : st.active)
+			if (p != nullptr) p->applyGainLocked();
+	}
 };
 
 SoundEffect::SoundEffect() : impl(new Impl()) {}
@@ -1568,74 +1700,115 @@ SoundEffect::SoundEffect(SoundDevice&, std::unique_ptr<SoundProducer>&& src) : i
 }
 SoundEffect::SoundEffect(SoundEffect&& s) = default;
 SoundEffect::~SoundEffect() {
-	if (impl && impl->out && impl->block) {
-		impl->out->stop(impl->channel);
-		impl->out->freeSamples(impl->block);
-		impl->block = nullptr;
-	}
+	if (!impl) return;
+	auto& st = Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	impl->releasePlaybackLocked();
 }
 SoundEffect& SoundEffect::operator=(SoundEffect&& s) {
 	if (this == &s) return *this;
 	// unique_ptr::operator= would destroy the old Impl directly and leak the
 	// linear-heap sample block while the DSP channel still references it.
-	if (impl && impl->out && impl->block) {
-		impl->out->stop(impl->channel);
-		impl->out->freeSamples(impl->block);
-		impl->block = nullptr;
+	if (impl) {
+		auto& st = Impl::audioState();
+		std::lock_guard<std::recursive_mutex> lock(st.sync);
+		impl->releasePlaybackLocked();
 	}
 	impl = std::move(s.impl);
 	return *this;
 }
 void SoundEffect::play() {
-	if (!impl || impl->pcm.empty()) return;
-	if (impl->out && impl->block) {
-		impl->out->stop(impl->channel);
-		impl->out->freeSamples(impl->block);
-		impl->block = nullptr;
-	}
+	if (!impl || impl->pcm.empty() || impl->producer != nullptr) return;
+	auto& st = Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	impl->releasePlaybackLocked();
 	impl->out = g_audioOut;
+	impl->playing = false;
+	impl->finished = true;
+	impl->paused = false;
+	if (impl->out == nullptr) return;
+
+	const uint32_t nch = std::max<uint32_t>(1, impl->out->channels());
+	if (st.outForChannels != impl->out) {
+		st.outForChannels = impl->out;
+		st.channelOwner.assign(nch, nullptr);
+	} else if (st.channelOwner.size() < nch) {
+		st.channelOwner.resize(nch, nullptr);
+	}
+
+	static uint32_t nextCh = 0;
+	impl->channel = (nextCh++) % nch;
+	if (impl->channel < st.channelOwner.size() && st.channelOwner[impl->channel] != nullptr &&
+	    st.channelOwner[impl->channel] != impl.get()) {
+		// The channel is stolen from an older effect: retire it now so it can
+		// no longer overwrite the new effect's gains or stop its channel.
+		st.channelOwner[impl->channel]->releasePlaybackLocked();
+	}
+
+	impl->block = impl->out->allocSamples(uint32_t(impl->pcm.size()));
+	if (impl->block == nullptr) {
+		impl->out = nullptr;
+		return;
+	}
+	std::memcpy(impl->block, impl->pcm.data(), impl->pcm.size());
+	const uint64_t frames = impl->pcm.size() / (size_t(impl->channels) * 2u);
+	impl->out->publishSamples(impl->block, uint32_t(impl->pcm.size()));
+	const TempestPortSound::Gain g = impl->gainLocked();
+	impl->out->start(impl->channel, reinterpret_cast<const int16_t*>(impl->block), uint32_t(frames),
+	                 impl->frequency, false, g.left, g.right, 1.0f);
+	if (impl->channel < st.channelOwner.size()) st.channelOwner[impl->channel] = impl.get();
 	impl->playing = true;
 	impl->finished = false;
-	impl->paused = false;
-	if (impl->out) {
-		static uint32_t nextCh = 0;
-		impl->channel = (nextCh++) % std::max<uint32_t>(1, impl->out->channels());
-		impl->block = impl->out->allocSamples(uint32_t(impl->pcm.size()));
-		if (impl->block) {
-			std::memcpy(impl->block, impl->pcm.data(), impl->pcm.size());
-			uint64_t frames = impl->pcm.size() / (size_t(impl->channels) * 2u);
-			impl->out->publishSamples(impl->block, uint32_t(impl->pcm.size()));
-			impl->out->start(impl->channel, reinterpret_cast<const int16_t*>(impl->block), uint32_t(frames),
-			                 impl->frequency, false, impl->volume, impl->volume, 1.0f);
-		}
-	}
+	impl->registerActiveLocked();
 }
 void SoundEffect::pause() { if (impl) impl->paused = true; }
 bool SoundEffect::isEmpty() const { return !impl || impl->pcm.empty(); }
 bool SoundEffect::isFinished() const {
 	if (!impl) return true;
+	auto& st = Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
 	if (impl->out && impl->block) {
 		if (impl->out->playing(impl->channel)) return false;
 		impl->finished = true;
+		impl->playing = false;
+		impl->unregisterActiveLocked();
+		impl->clearChannelOwnerLocked();
 		return true;
 	}
 	return impl->finished;
 }
 uint64_t SoundEffect::timeLength() const { return impl ? impl->durationMs : 0; }
 uint64_t SoundEffect::currentTime() const { return 0; }
-void SoundEffect::setPosition(const Vec3&) {}
-void SoundEffect::setPosition(float, float, float) {}
-void SoundEffect::setMaxDistance(float d) { if (impl) impl->maxDistance = d; }
+void SoundEffect::setPosition(const Vec3& p) { setPosition(p.x, p.y, p.z); }
+void SoundEffect::setPosition(float x, float y, float z) {
+	if (!impl) return;
+	auto& st = Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	impl->pos[0] = x; impl->pos[1] = y; impl->pos[2] = z;
+	impl->positional = true;
+	if (impl->producer == nullptr) impl->applyGainLocked();
+}
+void SoundEffect::setMaxDistance(float d) {
+	if (!impl) return;
+	auto& st = Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	impl->maxDistance = d;
+	if (impl->producer == nullptr) impl->applyGainLocked();
+}
 void SoundEffect::setVolume(float val) {
 	if (!impl) return;
+	auto& st = Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
 	impl->volume = val;
-	if (impl->out && impl->block) impl->out->set(impl->channel, val, val, 1.0f);
+	if (impl->producer == nullptr) impl->applyGainLocked();
 }
 float SoundEffect::volume() const { return impl ? impl->volume : 0.f; }
-Vec3 SoundEffect::position() const { return Vec3(); }
-float SoundEffect::x() const { return 0; }
-float SoundEffect::y() const { return 0; }
-float SoundEffect::z() const { return 0; }
+Vec3 SoundEffect::position() const {
+	return impl ? Vec3(impl->pos[0], impl->pos[1], impl->pos[2]) : Vec3();
+}
+float SoundEffect::x() const { return impl ? impl->pos[0] : 0.f; }
+float SoundEffect::y() const { return impl ? impl->pos[1] : 0.f; }
+float SoundEffect::z() const { return impl ? impl->pos[2] : 0.f; }
 
 struct SoundDevice::Data {};
 SoundDevice::SoundDevice() : data(new Data()) {}
@@ -1652,11 +1825,29 @@ SoundEffect SoundDevice::load(const Sound& snd) { return SoundEffect(*this, snd)
 SoundEffect SoundDevice::load(std::unique_ptr<SoundProducer>&& p) { return SoundEffect(*this, std::move(p)); }
 void SoundDevice::process() {}
 void SoundDevice::suspend() {}
-void SoundDevice::setListenerPosition(const Vec3&) {}
-void SoundDevice::setListenerPosition(float, float, float) {}
-void SoundDevice::setListenerDirection(const Vec3&, const Vec3&) {}
-void SoundDevice::setListenerDirection(float, float, float, float, float, float) {}
-void SoundDevice::setGlobalVolume(float) {}
+void SoundDevice::setListenerPosition(const Vec3& p) { setListenerPosition(p.x, p.y, p.z); }
+void SoundDevice::setListenerPosition(float x, float y, float z) {
+	auto& st = SoundEffect::Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	st.listenerPos[0] = x; st.listenerPos[1] = y; st.listenerPos[2] = z;
+	SoundEffect::Impl::updateActiveLocked();
+}
+void SoundDevice::setListenerDirection(const Vec3& front, const Vec3& up) {
+	setListenerDirection(front.x, front.y, front.z, up.x, up.y, up.z);
+}
+void SoundDevice::setListenerDirection(float fx, float fy, float fz, float ux, float uy, float uz) {
+	auto& st = SoundEffect::Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	st.listenerFront[0] = fx; st.listenerFront[1] = fy; st.listenerFront[2] = fz;
+	st.listenerUp[0] = ux; st.listenerUp[1] = uy; st.listenerUp[2] = uz;
+	SoundEffect::Impl::updateActiveLocked();
+}
+void SoundDevice::setGlobalVolume(float v) {
+	auto& st = SoundEffect::Impl::audioState();
+	std::lock_guard<std::recursive_mutex> lock(st.sync);
+	st.globalVolume = TempestPortSound::clampVolume(v);
+	SoundEffect::Impl::updateActiveLocked();
+}
 
 #ifdef __3DS__
 namespace {

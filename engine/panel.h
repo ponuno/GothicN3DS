@@ -209,6 +209,15 @@ public:
 	void setCursor(bool on) { openPage(on ? PAGE_INVENTORY : PAGE_PLAY); }
 	// Choosing a slot for the chosen thing (the ten slots are up).
 	bool assigning() const { return _assigning; }
+	int pickerSlot() const { return _pickerSlot; }
+#ifdef G3DS_RG52
+	void selectPickerSlot(int i) { if (_assigning && i>=0 && i<QUICK_SLOTS) _pickerSlot=i; }
+#endif
+	bool showingTalents() const { return _charPage == CHAR_TALENTS; }
+	bool showingSkills() const { return _charPage == CHAR_SKILLS; }
+	int sheetRows() const { return showingTalents() ? talentsPerPage() : skillsPerPage(); }
+	int sheetOffset() const { return sheetRows() * (showingTalents() ? _talentPage : _skillPage); }
+	void refreshItems(const InventoryView& v) { refilter(v); }
 	// (fix166) ZL held: one of the ten slots lit as the D-Pad moves (-1: none).
 	void setChoice(int slot) {
 		if (slot != _choiceSlot) _dirty = true;
@@ -217,7 +226,12 @@ public:
 	int choice() const { return _choiceSlot; }
 
 	ItemTab tab() const { return ItemTab(_tab); }
+	u32 tabIndex() const { return _tab; }
 	void setTab(ItemTab t);
+	// Script-defined categories (TXT_INV_CAT): index 0..categoryCount-1 in the
+	// order of InventoryView; the title comes from the script's own names.
+	void setCategory(u32 index, const InventoryView& v);
+	const char* tabTitle(const InventoryView& v) const;
 	u32 selected() const { return _selected; }
 	void select(u32 symbol) {
 		_selected = symbol;

@@ -445,7 +445,21 @@ void Npcs::xDetectItem(ScriptVm& vm, void* user) {
 // fix199: Wld_RemoveItem(item): the thing lying in the world is gone (a beast has eaten it). 1 if it was there.
 void Npcs::xRemoveWorldItem(ScriptVm& vm, void* user) {
 	Npcs& self = *static_cast<Npcs*>(user);
-	const int index = self.lootOf(vm.popInstance());
+	u32 symbol = SCRIPT_NONE;
+	const ScriptInstance* inst = vm.popInstanceOf(symbol);
+	int index = self.lootOf(inst);
+	// Scripts often pass an item definition symbol directly (for example
+	// WLD_REMOVEITEM(ITMIS_WOODPACK) several times): remove the first remaining
+	// world placement of that instance.
+	if (index < 0 && symbol != SCRIPT_NONE && self._heldLoot) {
+		for (u32 i = 0; i < self._heldLoot->count(); ++i) {
+			const LootItem& it = self._heldLoot->item(i);
+			if (!it.taken && it.symbol == symbol) {
+				index = int(i);
+				break;
+			}
+		}
+	}
 	vm.pushInt(index >= 0 && self._heldLoot->take(u32(index)));
 }
 

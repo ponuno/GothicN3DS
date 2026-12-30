@@ -1,4 +1,5 @@
 #include "og_ui.h"
+#include "og_archolos.h"
 #include "og_diag.h"
 
 #include "camera.h"
@@ -6,6 +7,7 @@
 #include "g3ds/pak.h"
 #include "g3ds/pic.h"
 #include "g3ds/script.h"
+#include "g3ds/tex.h"
 #include "inventory.h"
 #include "lang.h"
 #include "panel.h"
@@ -16,6 +18,9 @@
 #include "game/aiouputpipe.h"
 #include "game/constants.h"
 #include "game/gamescript.h"
+#ifdef G3DS_RG52
+#include "game/compatibility/directmemory.h"
+#endif
 #include "game/gamesession.h"
 #include "game/gametime.h"
 #include "game/inventory.h"
@@ -30,6 +35,15 @@
 #include "world/objects/interactive.h"
 #include "world/objects/item.h"
 #include "world/objects/npc.h"
+#include "world/objects/sound.h"
+#include <Tempest/Sound>
+#include "world/triggers/cscamera.h"
+#include "zenkit/vobs/Camera.hh"
+#ifdef G3DS_RG52
+#include "resources.h"
+#include <zenkit/Texture.hh>
+#include <zenkit/Stream.hh>
+#endif
 #include "world/world.h"
 
 #include <algorithm>
@@ -39,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -305,6 +320,391 @@ int drawWrapped(g3::Ui& ui, int x, int y, int width, const char* text, u32 colou
 	return lines * lh;
 }
 
+// ---- credits layout (STXT) ------------------------------------------------
+
+struct CreditsSegment {
+	uint32_t off = 0;
+	uint32_t len = 0;
+	uint32_t color = 0xFFFFFFFFu;
+	int16_t  x = 0;
+	uint8_t  size = 0;  // g3::ui::TEXT / TITLE
+	uint8_t  align = 0; // g3::ui::LEFT / CENTER
+};
+
+struct CreditsRow {
+	enum Kind : uint8_t { Text = 0, Image, Background, Space };
+	Kind     kind = Space;
+	int32_t  y = 0;
+	int32_t  h = 0;
+	uint32_t firstSeg = 0;
+	uint32_t segCount = 0;
+	uint32_t off = 0; // image / background name in layout.storage
+};
+
+struct CreditsLayout {
+	std::string storage;
+	std::vector<CreditsSegment> segments;
+	std::vector<CreditsRow> rows;
+	int totalHeight = 0;
+};
+
+void addLayoutString(CreditsLayout& layout, std::string_view s, uint32_t& off) {
+	off = uint32_t(layout.storage.size());
+	layout.storage.append(s.data(), s.size());
+	layout.storage.push_back('\0');
+}
+
+std::string_view layoutString(const CreditsLayout& layout, uint32_t off, uint32_t len) {
+	if (off >= layout.storage.size()) return {};
+	if (len == 0) return std::string_view(layout.storage.c_str() + off);
+	const size_t n = std::min<size_t>(len, layout.storage.size() - 1 - off);
+	return std::string_view(layout.storage).substr(off, n);
+}
+
+bool asciiEqualCI(std::string_view a, std::string_view b) {
+	if (a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i) {
+		unsigned char ca = static_cast<unsigned char>(a[i]);
+		unsigned char cb = static_cast<unsigned char>(b[i]);
+		if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+		if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+		if (ca != cb) return false;
+	}
+	return true;
+}
+
+void wrapCreditsText(g3::Ui& ui, std::string_view text, int width, int size, std::vector<std::string>& out) {
+	out.clear();
+	if (text.empty()) return;
+	std::string line;
+	auto lineWidth = [&](const std::string& s) { return ui.measure(s.c_str(), size); };
+	auto flushLine = [&]() {
+		if (!line.empty()) {
+			out.push_back(line);
+			line.clear();
+		}
+	};
+	std::function<void(std::string_view)> addWord;
+	addWord = [&](std::string_view word) {
+		if (word.empty()) return;
+		std::string w(word);
+		if (line.empty()) {
+			while (!w.empty() && lineWidth(w) > width) {
+				size_t bestBytes = 0;
+				std::string best;
+				const char* p = w.c_str();
+				while (*p) {
+					const char* q = p;
+					g3::utf8Next(q);
+					std::string trial = best;
+					trial.append(p, size_t(q - p));
+					if (lineWidth(trial) > width && !best.empty()) break;
+					best = std::move(trial);
+					bestBytes = size_t(q - w.c_str());
+					p = q;
+				}
+				if (bestBytes == 0) {
+					const char* q = w.c_str();
+					g3::utf8Next(q);
+					best.assign(w.c_str(), size_t(q - w.c_str()));
+					bestBytes = size_t(q - w.c_str());
+				}
+				out.push_back(best);
+				w.erase(0, bestBytes);
+			}
+			line = std::move(w);
+		} else {
+			std::string trial = line + " " + w;
+			if (lineWidth(trial) <= width) {
+				line = std::move(trial);
+				return;
+			}
+			flushLine();
+			addWord(word);
+		}
+	};
+	size_t start = 0;
+	while (start <= text.size()) {
+		const size_t nl = text.find('\n', start);
+		const std::string_view para = text.substr(start, nl == std::string_view::npos ? text.size() - start : nl - start);
+		size_t i = 0;
+		while (i < para.size()) {
+			while (i < para.size() && para[i] == ' ') ++i;
+			if (i >= para.size()) break;
+			size_t j = i;
+			while (j < para.size() && para[j] != ' ') ++j;
+			addWord(para.substr(i, j - i));
+			i = j;
+		}
+		flushLine();
+		if (nl == std::string_view::npos) break;
+		start = nl + 1;
+	}
+}
+
+bool pakHasTexture(g3::Pak* pak, std::string_view asset) {
+	if (pak == nullptr || !pak->isOpen()) return false;
+	const std::string stem = g3::og::stxtAssetStem(asset);
+	if (stem.empty()) return false;
+	char entry[96];
+	std::snprintf(entry, sizeof(entry), "tex/%.80s", stem.c_str());
+	return pak->find(entry) != nullptr;
+}
+
+// Loads tex/<stem> from data.pak (G3TX) as a UI picture. Large textures are
+// decoded from a mip level capped at 256 px to keep 3DS VRAM/heap use low.
+bool loadPakTexPicture(g3::Pak* pak, std::string_view asset, g3::UiPicture& out) {
+	g3::freeUiPicture(out);
+	if (pak == nullptr || !pak->isOpen()) return false;
+	const std::string stem = g3::og::stxtAssetStem(asset);
+	if (stem.empty()) return false;
+	char entry[96];
+	std::snprintf(entry, sizeof(entry), "tex/%.80s", stem.c_str());
+	const g3::PakEntry* e = pak->find(entry);
+	if (e == nullptr || e->size < sizeof(g3::TexHeader)) return false;
+	void* blob = pak->readAlloc(*e);
+	if (blob == nullptr) return false;
+	g3::TexHeader h {};
+	std::memcpy(&h, blob, sizeof(h));
+	if (h.magic != g3::TEX_MAGIC || !g3::texValidate(h, uint32_t(e->size - sizeof(g3::TexHeader)))) {
+		std::free(blob);
+		return false;
+	}
+	uint32_t level = 0;
+	while ((h.width >> level) > 256 || (h.height >> level) > 256) {
+		if (level + 1 >= h.mipCount) break;
+		++level;
+	}
+	g3::TexHeader sh = h;
+	sh.width = uint16_t(h.width >> level);
+	sh.height = uint16_t(h.height >> level);
+	if (sh.width < g3::TEX_MIN_SIZE || sh.height < g3::TEX_MIN_SIZE) {
+		std::free(blob);
+		return false;
+	}
+	const uint32_t w = sh.width, ht = sh.height;
+	std::vector<u8> rgba(size_t(w) * ht * 4);
+	g3::texDecodeLevel(h, static_cast<const u8*>(blob) + sizeof(g3::TexHeader), level, rgba.data());
+	std::free(blob);
+
+	g3::gfx::Texture* tex = nullptr;
+	const bool alpha = (sh.format == g3::TEX_ETC1A4) || ((sh.flags & g3::TEXF_ALPHA_TEST) != 0);
+	if (alpha) {
+		std::vector<u16> px(size_t(w) * ht);
+		for (size_t i = 0; i < px.size(); ++i) {
+			const u8* p = rgba.data() + i * 4;
+			px[i] = u16(((p[0] >> 4) << 12) | ((p[1] >> 4) << 8) | ((p[2] >> 4) << 4) | (p[3] >> 4));
+		}
+		tex = g3::gfx::uiTextureCreateRGBA4(u16(w), u16(ht), px.data());
+	} else {
+		std::vector<u16> px(size_t(w) * ht);
+		for (size_t i = 0; i < px.size(); ++i) {
+			const u8* p = rgba.data() + i * 4;
+			px[i] = u16(((p[0] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[2] >> 3));
+		}
+		tex = g3::gfx::uiTextureCreateColor(u16(w), u16(ht), px.data());
+	}
+	if (tex == nullptr) return false;
+	out.tex = tex;
+	out.width = u16(w);
+	out.height = u16(ht);
+	out.origW = h.width;
+	out.origH = h.height;
+	return true;
+}
+
+void buildCreditsLayout(const g3::og::StxtDocument& doc, g3::Ui& ui, g3::Pak* pak, CreditsLayout& out) {
+	out = CreditsLayout();
+	const int W = 400, H = 240;
+	const int margin = 12;
+	const int contentW = W - margin * 2;
+	int y = 0;
+
+	auto addSegRow = [&](const std::string& text, int size, int align, int x, u32 color) -> int {
+		const int lh = g3::Ui::lineHeight(size);
+		CreditsRow row;
+		row.kind = CreditsRow::Text;
+		row.y = y;
+		row.h = lh;
+		row.firstSeg = uint32_t(out.segments.size());
+		CreditsSegment seg;
+		seg.color = color;
+		seg.x = int16_t(x);
+		seg.size = uint8_t(size);
+		seg.align = uint8_t(align);
+		addLayoutString(out, text, seg.off);
+		seg.len = uint32_t(text.size());
+		out.segments.push_back(seg);
+		row.segCount = 1;
+		out.rows.push_back(row);
+		y += lh;
+		return lh;
+	};
+
+	auto addSpacer = [&](int h) {
+		if (h <= 0) h = 1;
+		CreditsRow row;
+		row.kind = CreditsRow::Space;
+		row.y = y;
+		row.h = h;
+		out.rows.push_back(row);
+		y += h;
+	};
+
+	auto fontSize = [](g3::og::StxtFont f) -> int {
+		return (f == g3::og::StxtFont::Heading || f == g3::og::StxtFont::Heading2)
+		           ? g3::ui::TITLE : g3::ui::TEXT;
+	};
+
+	std::vector<std::string> wrapped;
+	const auto& lines = doc.lines;
+	for (size_t li = 0; li < lines.size();) {
+		const g3::og::StxtLine& line = lines[li];
+		switch (line.kind) {
+		case g3::og::StxtLine::Empty:
+			addSpacer(5);
+			++li;
+			break;
+		case g3::og::StxtLine::Text: {
+			const std::string_view raw = doc.text(line);
+			const int size = fontSize(line.font);
+			const int align = line.align == g3::og::StxtAlign::Center ? g3::ui::CENTER : g3::ui::LEFT;
+			wrapCreditsText(ui, raw, contentW, size, wrapped);
+			for (const std::string& w : wrapped) {
+				const int x = align == g3::ui::CENTER ? W / 2 : margin;
+				addSegRow(w, size, align, x, line.color);
+			}
+			++li;
+			break;
+		}
+		case g3::og::StxtLine::Image: {
+			const std::string_view name = doc.text(line);
+			if (!pakHasTexture(pak, name)) {
+				++li;
+				break;
+			}
+			int imgH = 52;
+			CreditsRow row;
+			row.kind = CreditsRow::Image;
+			row.y = y;
+			row.h = imgH;
+			addLayoutString(out, name, row.off);
+			out.rows.push_back(row);
+			y += imgH;
+			++li;
+			break;
+		}
+		case g3::og::StxtLine::Background: {
+			const std::string_view name = doc.text(line);
+			CreditsRow row;
+			row.kind = CreditsRow::Background;
+			row.y = y;
+			row.h = 0;
+			addLayoutString(out, name, row.off);
+			out.rows.push_back(row);
+			++li;
+			break;
+		}
+		case g3::og::StxtLine::Space: {
+			if (line.page) {
+				addSpacer(H);
+			} else {
+				int h = int(line.value) * H / 8192;
+				if (h < 0) h = 0;
+				addSpacer(h > 0 ? h : 3);
+			}
+			++li;
+			break;
+		}
+		case g3::og::StxtLine::CardStart: {
+			int h = int(line.value) * H / 8192;
+			if (h < 0) h = 0;
+			addSpacer(h > 0 ? h : 4);
+			++li;
+			break;
+		}
+		case g3::og::StxtLine::CardEnd:
+			addSpacer(6);
+			++li;
+			break;
+		case g3::og::StxtLine::ColumnsStart: {
+			const int n = std::clamp<int>(line.columns, 1, 8);
+			std::vector<const g3::og::StxtLine*> texts;
+			++li;
+			while (li < lines.size() && lines[li].kind != g3::og::StxtLine::ColumnsEnd) {
+				if (lines[li].kind == g3::og::StxtLine::Text && !doc.text(lines[li]).empty())
+					texts.push_back(&lines[li]);
+				++li;
+			}
+			if (li < lines.size()) ++li; // ColumnsEnd
+			if (texts.empty()) break;
+			const int gap = 6;
+			const int colW = std::max(32, (contentW - gap * (n - 1)) / n);
+			struct Piece {
+				std::string text;
+				u8 size = g3::ui::TEXT;
+				u32 color = 0xFFFFFFFFu;
+			};
+			std::vector<std::vector<Piece>> cols;
+			cols.resize(size_t(n));
+			const int total = int(texts.size());
+			const int per = std::max(1, (total + n - 1) / n);
+			for (int c = 0; c < n; ++c) {
+				const int b = c * per;
+				if (b >= total) continue;
+				const int e = std::min(total, b + per);
+				for (int k = b; k < e; ++k) {
+					const g3::og::StxtLine* tl = texts[size_t(k)];
+					const int size = fontSize(tl->font);
+					wrapCreditsText(ui, doc.text(*tl), colW, size, wrapped);
+					for (const std::string& w : wrapped) {
+						Piece p;
+						p.text = w;
+						p.size = u8(size);
+						p.color = tl->color;
+						cols[size_t(c)].push_back(std::move(p));
+					}
+				}
+			}
+			size_t maxRows = 0;
+			for (const auto& col : cols) maxRows = std::max(maxRows, col.size());
+			for (size_t r = 0; r < maxRows; ++r) {
+				CreditsRow row;
+				row.kind = CreditsRow::Text;
+				row.y = y;
+				row.firstSeg = uint32_t(out.segments.size());
+				int rowH = 0;
+				for (int c = 0; c < n; ++c) {
+					const auto& col = cols[size_t(c)];
+					if (r >= col.size()) continue;
+					const Piece& p = col[r];
+					CreditsSegment seg;
+					seg.color = p.color;
+					seg.x = int16_t(margin + c * (colW + gap));
+					seg.size = p.size;
+					seg.align = g3::ui::LEFT;
+					addLayoutString(out, p.text, seg.off);
+					seg.len = uint32_t(p.text.size());
+					out.segments.push_back(seg);
+					rowH = std::max(rowH, g3::Ui::lineHeight(p.size));
+				}
+				row.segCount = uint32_t(out.segments.size() - row.firstSeg);
+				row.h = std::max(1, rowH);
+				out.rows.push_back(row);
+				y += row.h;
+			}
+			break;
+		}
+		case g3::og::StxtLine::ColumnsEnd:
+		case g3::og::StxtLine::Music:
+		case g3::og::StxtLine::Track:
+			++li;
+			break;
+		}
+	}
+	out.totalHeight = std::max(1, y);
+}
+
 const char* const kSkillVars[] = {
     "PLAYER_TALENT_SMITH", "PLAYER_TALENT_ALCHEMY", "PLAYER_TALENT_RUNES", "PLAYER_TALENT_FOREST",
     "PLAYER_TALENT_TAKEANIMALTROPHY", "PLAYER_TALENT_WISPDETECTOR", "PLAYER_TALENT_FOOD",
@@ -324,7 +724,7 @@ struct PortUi::Impl {
 		bool outputSvm(Npc& npc, std::string_view text) override { return owner->dlgOutput(npc, text); }
 		bool outputOv(Npc& npc, std::string_view text) override { return owner->dlgOutput(npc, text); }
 		bool printScr(Npc& npc, int time, std::string_view msg, int x, int y, std::string_view font) override {
-			return owner->dlgPrintScr(npc, time, msg);
+			return owner->dlgPrintScr(npc, time, msg, x, y);
 		}
 		bool close() override { return owner->dlgClosePipe(); }
 		bool isFinished() override { return !owner->isDialogActive(); }
@@ -341,6 +741,14 @@ struct PortUi::Impl {
 	Focus hudFocus;
 	const Npc* hudTarget = nullptr;
 	bool hudLocked = false;
+	std::vector<std::pair<std::string, g3::UiPicture>> overlayPics;
+	const Item* lastInfoItem = nullptr;
+	std::vector<std::pair<std::string, std::string>> menuTexts;
+	GameScript::LogSection dmaLogCache[2];
+	bool dmaLogAvailable[2] = {false, false};
+	int dmaDiarySection = 0;
+	int dmaDiaryCard = 0;
+	int dmaDiaryPage = 0;
 	g3::InventoryPanel panel;
 	g3::InventoryView view;
 	bool panelReady = false;
@@ -348,6 +756,8 @@ struct PortUi::Impl {
 
 	u32 quick[kQuickSlots] = {};
 	u32 lastStamp = 0xFFFFFFFFu;
+	u32 lastUiPage = 0xFFFFFFFFu;
+	u32 catSyncedTab = 0;
 	u32 viewSerial = 0;
 	u16 missingThumbs[128] = {};
 	u32 missingThumbCount = 0;
@@ -360,6 +770,20 @@ struct PortUi::Impl {
 	u32 msgSerial = 0;
 	float toastTime = 0.0f;
 	char toast[192] = {};
+#ifdef G3DS_RG52
+	struct ScreenLine { int x,y; float seconds; std::string text; };
+	std::vector<ScreenLine> screenLines;
+	void printScreen(std::string_view msg,int x,int y,int seconds) {
+		ScreenLine next{x,y,float(seconds),textOf(msg)};
+		if (x>=0 && y>=0) {
+			for (auto& line:screenLines) if (line.x==x && line.y==y) {
+				line=std::move(next);
+				return;
+			}
+		}
+		if (!next.text.empty()) screenLines.push_back(std::move(next));
+	}
+#endif
 
 	// Containers / chests.
 	enum ChestKind : u8 { CK_None, CK_Container, CK_Corpse, CK_Trade };
@@ -370,6 +794,7 @@ struct PortUi::Impl {
 
 	// Lockpicking.
 	Interactive* lockInter = nullptr;
+	std::string lockCombo;
 	u32 lockProgress = 0;
 	i32 lockPicks = 0;
 	char lockNews[64] = {};
@@ -389,8 +814,19 @@ struct PortUi::Impl {
 	u32 dlgDepth = 0;
 	std::vector<uint32_t> dlgExcept;
 	u64 dlgCurTime = 0; // ms
+	Sound dlgVoice;
+
+	void stopDlgVoice() {
+		dlgVoice.stop();
+		dlgVoice = Sound();
+	}
 	std::string dlgText;
 	bool dlgCurIsPl = false;
+	std::string subtitleName;
+	u32 subtitleColor = 0xFFFFFFFFu;
+	bool subtitleBottom = false;
+	Npc* dlgSpeaker = nullptr;
+	std::vector<Npc*> dlgGuests;
 	bool dlgTrade = false;
 	bool trading = false;
 	u32 talkSerial = 1;
@@ -413,9 +849,38 @@ struct PortUi::Impl {
 	std::string chapterSub;
 	float chapterTime = 0.0f;
 
+	// Archolos 2.0 credits screen (STXT in data.pak).
+	bool creditsActive = false;
+	g3::og::CreditsScreen creditsScreen = g3::og::CreditsScreen::Motd;
+	g3::og::StxtDocument creditsDoc;
+	CreditsLayout creditsLayout;
+	bool creditsLayoutReady = false;
+	double creditsScroll = 0.0;
+	bool creditsPaused = false;
+	double creditsEndTimer = 0.0;
+	std::vector<g3::og::CreditsScreen> creditsQueue;
+	struct CreditsTex {
+		std::string name;
+		g3::UiPicture pic;
+		bool tried = false;
+	};
+	std::vector<CreditsTex> creditsTex;
+	std::string creditsBgName;
+	g3::UiPicture creditsBg;
+	bool creditsBgTried = false;
+
+	// Video subtitle overlay (Archolos 2.0 ZVIDEOSUBTITLES).
+	bool videoOverlayActive = false;
+	std::string videoOverlayName;
+	std::vector<g3::og::SubtitleCue> videoCues;
+	double videoTimeMs = 0.0;
+	int videoCueIndex = -1;
+	std::string videoSubtitleText;
+
 	Impl() {
 		for (int i = 0; i < kQuickSlots; ++i) quick[i] = kNone;
 		pipe.owner = this;
+		creditsTex.reserve(4);
 	}
 
 	// ---- message helpers ----
@@ -445,6 +910,158 @@ struct PortUi::Impl {
 	}
 	void bumpChest() { ++chestSerial; }
 	void bumpDoc() { ++docSerial; }
+
+	g3::UiPicture* overlayPicture(const std::string& name) {
+		for (auto& kv : overlayPics)
+			if (kv.first == name) return &kv.second;
+		overlayPics.emplace_back(name, g3::UiPicture {});
+		g3::UiPicture& pic = overlayPics.back().second;
+#ifdef G3DS_RG52
+		loadGamepadPicture(name, pic);
+#endif
+		if (!pic.loaded() && pakOpen) loadPakTexPicture(&pak, name, pic);
+		ogDiag("ui: texture %s %ux%u", name.c_str(), unsigned(pic.width), unsigned(pic.height));
+		return &pic;
+	}
+
+	void clearOverlayPics() {
+		for (auto& kv : overlayPics) g3::freeUiPicture(kv.second);
+		overlayPics.clear();
+		lastInfoItem = nullptr;
+	}
+
+	void drawDmaOverlay(g3::Ui& ui, int W, int H) {
+		GameScript* script = (gothic && gothic->world()) ? &gothic->world()->script() : nullptr;
+		if (script == nullptr || !script->hasDma()) return;
+		std::vector<GameScript::DmaOverlayItem> items;
+		script->dmaOverlay(items, W, H);
+		if (items.empty()) return;
+		const float sx = float(W) / 8192.0f, sy = float(H) / 8192.0f;
+		for (auto& it : items) {
+			const u32 a = (it.color >> 24) & 0xFFu;
+			if (a == 0) continue;
+			// Gothic uses ARGB, the port's UI uses RGBA.
+			it.color = (it.color << 8) | a;
+			if (it.kind == GameScript::DmaOverlayItem::Text) {
+				const int x = int(it.x * sx), y = int(it.y * sy);
+				ui.text(x, y, it.name.c_str(), it.color, g3::ui::TEXT, g3::ui::LEFT, false);
+				continue;
+			}
+			if (it.kind == GameScript::DmaOverlayItem::Image) {
+				const int x = int(it.x * sx), y = int(it.y * sy);
+				const int w = int(it.w * sx), h = int(it.h * sy);
+				if (w <= 0 || h <= 0) continue;
+				if (it.name.empty() || it.name == "DEFAULT.TGA" || it.name == "DEFAULT") {
+					ui.rect(x, y, x + w, y + h, it.color);
+					continue;
+				}
+				g3::UiPicture* pic = overlayPicture(it.name);
+				if (pic != nullptr && pic->loaded())
+					g3::drawUiPicture(ui, *pic, x, y, x + w, y + h, it.color);
+				continue;
+			}
+			if (it.kind == GameScript::DmaOverlayItem::Model) {
+				if (it.model == nullptr || it.model->user_ptr == nullptr) continue;
+				const Item& item = *reinterpret_cast<const Item*>(it.model->user_ptr);
+				const int x = int(it.x * sx), y = int(it.y * sy);
+				const int w = int(it.w * sx), h = int(it.h * sy);
+				if (w <= 0 || h <= 0) continue;
+				const u8 kind = kindOfItem(item);
+				u8 icon = 0; u32 tint = 0;
+				pictureOf(item, kind, icon, tint);
+				const int scale = g3::max(1, g3::min(w, h) / 16);
+				ui.icon(x + (w - 16 * scale) / 2, y + (h - 16 * scale) / 2, icon, tint, scale);
+				continue;
+			}
+			if (it.kind == GameScript::DmaOverlayItem::Triangle) {
+#ifdef G3DS_RG52
+				g3::gfx::Texture* texture = nullptr;
+				if (!it.name.empty() && it.name != "DEFAULT.TGA" && it.name != "DEFAULT") {
+					auto* pic = overlayPicture(it.name);
+					if (!pic || !pic->loaded()) continue;
+					texture = pic->tex;
+				}
+				g3::gfx::UiTriangle tri{};
+				tri.rgba = it.color;
+				tri.blend = it.blend;
+				for (int k=0;k<3;++k) {
+					const auto& v = it.vertices[k];
+					tri.vertices[k] = {v.x*sx, v.y*sy, v.u, v.v};
+				}
+				ui.triangle(texture, tri);
+#else
+				float x0 = it.vertices[0].x, x1 = it.vertices[0].x;
+				float y0 = it.vertices[0].y, y1 = it.vertices[0].y;
+				for (int k = 1; k < 3; ++k) {
+					x0 = g3::min(x0, it.vertices[k].x); x1 = g3::max(x1, it.vertices[k].x);
+					y0 = g3::min(y0, it.vertices[k].y); y1 = g3::max(y1, it.vertices[k].y);
+				}
+				const int ix0 = int(x0 * sx), iy0 = int(y0 * sy);
+				const int ix1 = int(x1 * sx), iy1 = int(y1 * sy);
+				if (ix1 > ix0 && iy1 > iy0) {
+					if (it.name.empty() || it.name == "DEFAULT.TGA" || it.name == "DEFAULT")
+						ui.rect(ix0, iy0, ix1, iy1, it.color);
+					else if (g3::UiPicture* pic = overlayPicture(it.name); pic != nullptr && pic->loaded())
+						g3::drawUiPicture(ui, *pic, ix0, iy0, ix1, iy1, it.color);
+				}
+#endif
+				continue;
+			}
+		}
+	}
+
+	void syncItemInfoHooks() {
+		if (gothic == nullptr) return;
+		Npc* hero = gothic->player();
+		GameScript* script = (gothic->world() != nullptr) ? &gothic->world()->script() : nullptr;
+		if (hero == nullptr || script == nullptr || !script->hasDma()) return;
+		const u32 page = panel.page();
+		Item* sel = (page == g3::InventoryPanel::PAGE_INVENTORY || page == g3::InventoryPanel::PAGE_CHEST)
+		                ? selectedItem() : nullptr;
+		if (sel == lastInfoItem) return;
+		lastInfoItem = sel;
+		if (sel != nullptr) {
+			script->dmaItemDescription(*sel);
+			script->dmaItemInfo(*sel);
+		}
+	}
+
+	void storeMenuTexts(GameScript& script) {
+		auto texts = script.dmaTakeMenuTexts();
+		for (auto& kv : texts) {
+			ogDiag("ui: script menu text [%s]=[%s]", kv.first.c_str(), kv.second.c_str());
+			bool found = false;
+			for (auto& e : menuTexts) {
+				if (e.first == kv.first) {
+					e.second = std::move(kv.second);
+					found = true;
+					break;
+				}
+			}
+			if (!found) menuTexts.push_back(std::move(kv));
+		}
+	}
+
+	const char* menuTextOr(const char* key, const char* fallback) const {
+		if (key != nullptr) {
+			for (const auto& e : menuTexts)
+				if (e.first == key && !e.second.empty()) return e.second.c_str();
+		}
+		return fallback;
+	}
+
+	void refreshDmaLog(GameScript& script) {
+		for (int k = 0; k < 2; ++k) {
+			dmaLogCache[k] = script.dmaLogSection(k == 1);
+			dmaLogAvailable[k] = dmaLogCache[k].exists;
+		}
+		ogDiag("ui: dma log bestiary exists=%d unlocked=%d cards=%zu; bounty exists=%d unlocked=%d cards=%zu",
+		       int(dmaLogAvailable[0]), int(dmaLogCache[0].unlocked), dmaLogCache[0].cards.size(),
+		       int(dmaLogAvailable[1]), int(dmaLogCache[1].unlocked), dmaLogCache[1].cards.size());
+		dmaDiarySection = 0;
+		dmaDiaryCard = 0;
+		dmaDiaryPage = 0;
+	}
 
 	Item* selectedItem() {
 		if (!gothic) return nullptr;
@@ -513,6 +1130,8 @@ struct PortUi::Impl {
 		e.count = count;
 		e.value = item.cost();
 		e.kind = kindOfItem(item);
+		e.mainFlags = u32(item.mainFlag());
+		e.itemFlags = u32(item.itemFlag());
 		pictureOf(item, e.kind, e.icon, e.tint);
 		itemName(item, e.name, sizeof(e.name));
 		e.picture = thumbOf(item);
@@ -793,6 +1412,47 @@ struct PortUi::Impl {
 		nameOfItem(hero.currentArmor() ? hero.currentArmor()->clsId() : size_t(-1), sh.armor, sizeof(sh.armor));
 	}
 
+	// Archolos 2.0 / CoM inventory categories (TXT_INV_CAT, INV_CAT_GROUPS).
+	// The scripts keep the active one in CATINV_ACTIVECATEGORY.
+	void fillCategories(GameScript& script) {
+		const auto& names = script.inventoryCategoryNames();
+		const int n = g3::InventoryView::MAX_CATEGORIES;
+		const bool has = int(names.size()) >= n;
+		bool changed = view.hasCategories != has;
+		view.hasCategories = has;
+		if (has) {
+			if (view.categoryCount != u8(n)) { view.categoryCount = u8(n); changed = true; }
+			for (int i = 0; i < n; ++i) {
+				char name[sizeof(view.categoryNames[0])];
+				name[0] = 0;
+				copyText(names[size_t(i)], name, sizeof(name));
+				if (std::strcmp(name, view.categoryNames[i]) != 0) {
+					std::memcpy(view.categoryNames[i], name, sizeof(name));
+					changed = true;
+				}
+				const u32 mask = script.inventoryCategoryMask(i);
+				if (view.categoryMask[i] != mask) { view.categoryMask[i] = mask; changed = true; }
+			}
+		} else if (view.categoryCount != 0) {
+			view.categoryCount = 0;
+			changed = true;
+			for (int i = 0; i < n; ++i) {
+				view.categoryNames[i][0] = 0;
+				view.categoryMask[i] = 0;
+			}
+		}
+		if (changed) {
+			++view.version;
+			if (has)
+				ogDiag("ui: inventory categories=%d masks=%u,%u,%u,%u,%u,%u,%u,%u,%u names=[%s|%s|%s|%s|%s|%s|%s|%s|%s]",
+				       n, view.categoryMask[0], view.categoryMask[1], view.categoryMask[2], view.categoryMask[3],
+				       view.categoryMask[4], view.categoryMask[5], view.categoryMask[6], view.categoryMask[7],
+				       view.categoryMask[8], view.categoryNames[0], view.categoryNames[1], view.categoryNames[2],
+				       view.categoryNames[3], view.categoryNames[4], view.categoryNames[5], view.categoryNames[6],
+				       view.categoryNames[7], view.categoryNames[8]);
+		}
+	}
+
 	void fillDiary(GameScript& script) {
 		const QuestLog& ql = script.questLog();
 		u32 order[g3::InventoryView::DIARY_TOPICS];
@@ -865,7 +1525,7 @@ struct PortUi::Impl {
 		if (lockInter) {
 			c.lock = true;
 			c.open = true;
-			c.length = u8(std::min(lockTurnCount(lockInter->pickLockCode().data()), 16));
+			c.length = u8(std::min(lockTurnCount(lockCombo.empty() ? lockInter->pickLockCode().data() : lockCombo.c_str()), 16));
 			c.progress = u8(lockProgress & 0xFF);
 			i32 picks = lockPicks;
 			if (GameScript* sc = &script) {
@@ -950,11 +1610,6 @@ struct PortUi::Impl {
 			h = mix(h, u32(q.section));
 			h = mix(h, u32(q.entry.size()));
 		}
-		if (gothic && gothic->gameSession()) {
-			const gtime t = gothic->gameSession()->time();
-			h = mix(h, u32(t.day()));
-			h = mix(h, u32(t.hour() * 60 + t.minute()));
-		}
 		// skill globals (crafts/hunting)
 		ensureSkillCache(*script);
 		for (int i = 0; i < kSkillVarCount; ++i) {
@@ -981,6 +1636,7 @@ struct PortUi::Impl {
 		t.count = 0;
 		if (dlgOther) copyText(dlgOther->displayName(), t.partner, sizeof(t.partner));
 		if (dlgCurIsPl && dlgPl) copyText(dlgPl->displayName(), t.speaker, sizeof(t.speaker));
+		else if (dlgSpeaker != nullptr) copyText(dlgSpeaker->displayName(), t.speaker, sizeof(t.speaker));
 		else if (dlgOther) copyText(dlgOther->displayName(), t.speaker, sizeof(t.speaker));
 		if (saying) std::snprintf(t.line, sizeof(t.line), "%s", dlgText.c_str());
 		if (choosing) {
@@ -999,6 +1655,17 @@ struct PortUi::Impl {
 		GameScript* script = w ? &w->script() : nullptr;
 		const u32 stamp = computeStamp(g, hero, script);
 		const bool talkChanged = lastTalkSerial != talkSerial;
+		// Only the diary displays the clock. A minute tick must not rebuild
+		// the inventory or repaint the bottom screen during normal play.
+		if (panel.page() == g3::InventoryPanel::PAGE_DIARY && g.gameSession()) {
+			const gtime t = g.gameSession()->time();
+			const float hour = float(t.hour()) + float(t.minute()) / 60.0f;
+			if (v.day != i32(t.day()) || v.timeOfDay != hour) {
+				v.day = i32(t.day());
+				v.timeOfDay = hour;
+				++v.version;
+			}
+		}
 		if (stamp == lastStamp && talkChanged == false && v.present == (hero != nullptr)) return;
 		lastStamp = stamp;
 		if (!hero || !w || !script) {
@@ -1022,6 +1689,7 @@ struct PortUi::Impl {
 		v.busyText[0] = 0;
 		v.ore = 0;
 		v.message[0] = 0;
+		fillCategories(*script);
 		// carried items
 		fillInventoryFrom(*hero, true, v.items, v.count, g3::INVENTORY_MAX, false);
 		sortEntries(v.items, v.count);
@@ -1099,11 +1767,6 @@ struct PortUi::Impl {
 		fillChestView(g, *hero);
 		fillSheet(*hero, *script);
 		fillDiary(*script);
-		if (g.gameSession()) {
-			const gtime t = g.gameSession()->time();
-			v.day = i32(t.day());
-			v.timeOfDay = float(t.hour()) + float(t.minute()) / 60.0f;
-		}
 		// document state
 		v.doc.open = docActive;
 		v.doc.map = docMap;
@@ -1124,7 +1787,14 @@ struct PortUi::Impl {
 	bool dlgHaveToWaitOutput() const {
 		if (dlgPl && dlgPl->haveOutput()) return true;
 		if (dlgOther && dlgOther->haveOutput()) return true;
+		for (Npc* g : dlgGuests)
+			if (g != nullptr && g->haveOutput()) return true;
 		return false;
+	}
+
+	bool dlgWaitTrialogFinish() const {
+		if (!gothic || gothic->world() == nullptr) return false;
+		return gothic->world()->script().dmaTrialogFinishPending();
 	}
 
 	void dlgOnStart(Npc& pl, Npc& ot) {
@@ -1146,12 +1816,14 @@ struct PortUi::Impl {
 		bumpTalk();
 		if (dlgChoices.empty()) {
 			if (dlgDepth > 0) dlgOnStart(*dlgPl, *dlgOther);
-			else dlgCloseAll();
+			else if (!dlgWaitTrialogFinish()) dlgCloseAll();
 		}
 	}
 
 	void dlgOnEntry(const GameScript::DlgChoice& e) {
 		if (!dlgPl || !dlgOther || !gothic) return;
+		if (gothic->world())
+			gothic->world()->script().dmaDialogChoice(nullptr, false, -1);
 		dlgSelected = e;
 		dlgDepth = 1;
 		dlgTrade = e.isTrade;
@@ -1164,10 +1836,26 @@ struct PortUi::Impl {
 	void dlgCloseAll() {
 		Npc* prevPl = dlgPl;
 		Npc* prevNpc = dlgOther;
+		if (prevPl && gothic && gothic->world()) {
+			GameScript& script = gothic->world()->script();
+			script.dmaDialogChoice(nullptr, false, -1);
+			script.dmaDialogUpdate(nullptr, nullptr, {}, false, -1);
+		}
+		for (Npc* guest : dlgGuests) {
+			if (guest != nullptr) {
+				if (gothic && gothic->world() != nullptr && guest->haveOutputPipe(&pipe))
+					guest->setOutputPipe(gothic->world()->script().openAiOuput());
+				guest->stopDlgAnim();
+			}
+		}
+		dlgGuests.clear();
+		dlgSpeaker = nullptr;
+		dlgCurIsPl = false;
 		dlgPl = nullptr;
 		dlgOther = nullptr;
 		dlgDepth = 0;
 		dlgTrade = false;
+		stopDlgVoice();
 		dlgCurTime = 0;
 		dlgText.clear();
 		dlgChoices.clear();
@@ -1189,6 +1877,18 @@ struct PortUi::Impl {
 
 	void dlgTick(Gothic& g, uint32_t dt) {
 		(void)g;
+		if (dlgPl && gothic && gothic->world()) {
+			GameScript& script = gothic->world()->script();
+			const bool active = dlgState == DlgState::Active && !trading && dlgCurTime == 0 &&
+			                    !dlgHaveToWaitOutput() && !dlgChoices.empty();
+			int sel = -1;
+			if (active)
+				sel = std::clamp(panel.talkCursor(), 0, int(dlgChoices.size()) - 1);
+			const GameScript::DlgChoice* entry = (active && sel >= 0 && size_t(sel) < dlgChoices.size())
+			                                     ? &dlgChoices[size_t(sel)] : nullptr;
+			script.dmaDialogChoice(entry, entry != nullptr && entry->isSubChoice, sel);
+			script.dmaDialogUpdate(dlgOther, dlgPl, dlgChoices, entry != nullptr, sel);
+		}
 		if (dlgState == DlgState::PreStart && dlgPl && dlgOther) {
 			dlgExcept.clear();
 			dlgTrade = false;
@@ -1206,7 +1906,8 @@ struct PortUi::Impl {
 		if (dlgCurTime == 0) {
 			if (dlgTrade && !dlgHaveToWaitOutput()) {
 				dlgStartTrade();
-			} else if (dlgChoices.empty() && dlgState != DlgState::Idle && !dlgHaveToWaitOutput()) {
+			} else if (dlgChoices.empty() && dlgState != DlgState::Idle && !dlgHaveToWaitOutput() &&
+			           !dlgWaitTrialogFinish()) {
 				dlgCloseAll();
 			}
 		}
@@ -1227,20 +1928,24 @@ struct PortUi::Impl {
 		chestNpc = nullptr;
 		panel.openPage(g3::InventoryPanel::PAGE_CHEST);
 		panel.setSide(0);
+		if (gothic && gothic->world())
+			gothic->world()->script().dmaTradeBegin();
 		bumpChest();
 		bumpTalk();
 	}
 
 	bool dlgOutput(Npc& npc, std::string_view msg) {
-		if (&npc != dlgPl && &npc != dlgOther) return true;
+		const bool guest = std::find(dlgGuests.begin(), dlgGuests.end(), &npc) != dlgGuests.end();
+		if (&npc != dlgPl && &npc != dlgOther && !guest) return true;
 		if (dlgCurTime > 0) return false;
 		GameSession* game = gothic ? gothic->gameSession() : nullptr;
 		if (!game) return false;
-		if (dlgPl == &npc) {
-			if (dlgOther) dlgOther->stopDlgAnim();
-		} else {
-			if (dlgPl) dlgPl->stopDlgAnim();
-		}
+		dlgSpeaker = &npc;
+		dlgCurIsPl = (&npc == dlgPl);
+		if (dlgPl && dlgPl != &npc) dlgPl->stopDlgAnim();
+		if (dlgOther && dlgOther != &npc) dlgOther->stopDlgAnim();
+		for (Npc* g : dlgGuests)
+			if (g != nullptr && g != &npc) g->stopDlgAnim();
 		const std::string_view raw = game->messageByName(msg);
 		dlgText = textOf(raw);
 		u32 chars = 0;
@@ -1252,25 +1957,52 @@ struct PortUi::Impl {
 		u64 dur = u64(chars) * 55u;
 		if (dur < 1200) dur = 1200;
 		if (dur > 9000) dur = 9000;
+		stopDlgVoice();
+		if (World* w = gothic ? gothic->world() : nullptr) {
+			auto sound = game->messageSound(msg, true);
+			if (sound && !sound->isEmpty()) {
+				const u64 voiceMs = sound->timeLength();
+				if (voiceMs > 0) dur = voiceMs;
+				ogDiag("runtime.dialog voice key=%.*s ms=%u", int(msg.size()), msg.data(), unsigned(voiceMs));
+				dlgVoice = w->addDlgSound(*sound, npc.mapHeadBone(), WorldSound::talkRange);
+			} else {
+				ogDiag("runtime.dialog voice missing key=%.*s", int(msg.size()), msg.data());
+			}
+		}
 		dlgCurTime = dur;
-		dlgCurIsPl = (dlgPl == &npc);
+		if (gothic && gothic->world()) {
+			subtitleName = dlgCurIsPl ? std::string{} : std::string(npc.displayName());
+			subtitleColor = dlgCurIsPl ? 0xFFFFFFFFu : 0xFFFFFF1Au;
+			subtitleBottom = false;
+			gothic->world()->script().dmaDialogMessage(subtitleName, subtitleColor, subtitleBottom, dlgCurIsPl);
+		}
+		ogDiag("dialog: output npc=%d key=%.*s duration=%u", int(npc.handle().id),
+		       int(msg.size()), msg.data(), unsigned(dur));
 		npc.setAiOutputBarrier(dur, false);
 		npc.startFaceAnim("VISEME", 1, dur);
 		bumpTalk();
 		return true;
 	}
 
-	bool dlgPrintScr(Npc& npc, int time, std::string_view msg) {
+	bool dlgPrintScr(Npc& npc, int time, std::string_view msg, int x, int y) {
 		(void)npc; (void)time;
 		if (dlgCurTime > 0) return false;
+#ifdef G3DS_RG52
+		printScreen(msg,x,y,time);
+#else
+		(void)x; (void)y;
 		std::string t = textOf(msg);
 		std::snprintf(toast, sizeof(toast), "%s", t.c_str());
 		toastTime = 3.0f;
+#endif
 		return true;
 	}
 
 	bool dlgClosePipe() {
 		if (dlgCurTime > 0) return false;
+		if (dlgPl && gothic && gothic->world() &&
+		    gothic->world()->script().dmaTrialogFinishPending())
+			return false;
 		dlgChoices.clear();
 		dlgCloseAll();
 		dlgState = DlgState::Idle;
@@ -1282,6 +2014,16 @@ struct PortUi::Impl {
 			ogDiag("runtime.dialog skip player=%d remaining=%u", int(dlgCurIsPl), unsigned(dlgCurTime));
 			if (dlgPl) dlgPl->setAiOutputBarrier(0, false);
 			if (dlgOther) dlgOther->setAiOutputBarrier(0, false);
+			for (Npc* guest : dlgGuests)
+				if (guest != nullptr) guest->setAiOutputBarrier(0, false);
+			if (dlgSpeaker != nullptr && dlgSpeaker != dlgPl && dlgSpeaker != dlgOther)
+				dlgSpeaker->setAiOutputBarrier(0, false);
+			// All hands stop gesturing when a phrase is skipped, as in the original.
+			if (dlgPl) dlgPl->stopDlgAnim();
+			if (dlgOther) dlgOther->stopDlgAnim();
+			for (Npc* guest : dlgGuests)
+				if (guest != nullptr) guest->stopDlgAnim();
+			stopDlgVoice();
 			dlgCurTime = 1;
 		}
 	}
@@ -1344,6 +2086,7 @@ struct PortUi::Impl {
 		chestInter = nullptr;
 		chestNpc = nullptr;
 		lockInter = nullptr;
+		lockCombo.clear();
 		lockProgress = 0;
 		lockPicks = 0;
 		lockNews[0] = 0;
@@ -1360,7 +2103,15 @@ struct PortUi::Impl {
 			lockInter = it;
 			lockProgress = 0;
 			lockNews[0] = 0;
-			const u32 pid = gothic->world()->script().lockPickId();
+			GameScript& script = gothic->world()->script();
+			{
+				const std::string_view raw = it->pickLockCode();
+				int len = int(script.dmaPickLockLength(*it, raw.size()));
+				if (len < 0) len = 0;
+				if (len > int(raw.size())) len = int(raw.size());
+				lockCombo.assign(raw.data(), size_t(len));
+			}
+			const u32 pid = script.lockPickId();
 			lockPicks = pid != kNone ? i32(pl->inventory().itemCount(pid)) : 0;
 			trading = false;
 			chestKind = CK_None;
@@ -1384,6 +2135,9 @@ struct PortUi::Impl {
 
 	void startCorpse(Npc* other) {
 		if (!other) return;
+		GameScript* script = (gothic && gothic->world()) ? &gothic->world()->script() : nullptr;
+		if (script != nullptr && !script->dmaCanOpenDead(*other))
+			return;
 		bool any = false;
 		for (auto it = other->inventory().iterator(Inventory::T_Ransack); it.isValid(); ++it) { any = true; break; }
 		if (!any) {
@@ -1424,7 +2178,7 @@ struct PortUi::Impl {
 		Npc* pl = gothic ? gothic->player() : nullptr;
 		if (!pl || !lockInter || !gothic || !gothic->world()) return;
 		GameScript& script = gothic->world()->script();
-		const char* combo = lockInter->pickLockCode().data();
+		const char* combo = lockCombo.empty() ? lockInter->pickLockCode().data() : lockCombo.c_str();
 		const char want = lockTurnAt(combo, lockProgress);
 		const bool right = slot != 0;
 		const u32 pid = script.lockPickId();
@@ -1456,9 +2210,11 @@ struct PortUi::Impl {
 		} else {
 			lockProgress = 0;
 			const bool g2 = gothic->version().game == 2;
-			const int chance = g2 ? pl->attribute(ATR_DEXTERITY) : (100 - pl->talentValue(TALENT_PICKLOCK));
-			const int roll = int(script.rand(100));
-			if (chance <= roll) {
+			const int  dex = g2 ? pl->attribute(ATR_DEXTERITY) : (100 - pl->talentValue(TALENT_PICKLOCK));
+			const uint32_t limit = g2 ? uint32_t(script.dmaLockPickBreakLimit(100)) : 100u;
+			const int  roll = int(script.rand(limit));
+			const bool broke = dex <= roll;
+			if (broke) {
 				script.invokePickLock(*pl, 0, 1);
 				pl->delItem(pid, 1);
 				lockPicks = pid != kNone ? i32(pl->inventory().itemCount(pid)) : 0;
@@ -1550,6 +2306,8 @@ struct PortUi::Impl {
 
 	void closeTrade() {
 		if (!trading) return;
+		if (gothic && gothic->world())
+			gothic->world()->script().dmaTradeEnd();
 		trading = false;
 		trader = nullptr;
 		chestKind = CK_None;
@@ -1592,6 +2350,12 @@ struct PortUi::Impl {
 			if (n > 1) setMessageFmt(g3::tr("Куплено: %s ×%d (-%d)"), name, int(n), int(price * n));
 			else setMessageFmt(g3::tr("Куплено: %s (-%d)"), name, int(price));
 		} else {
+			if (script.dmaSellItem(*pl, *it)) {
+				std::string msg(script.messageByName("T_CANNOTTAKE"));
+				if (msg.empty()) msg = "Нельзя взять этот предмет";
+				setMessage(msg.c_str(), true);
+				return;
+			}
 			const i32 have = i32(pl->inventory().itemCount(symbol));
 			const i32 eq = i32(it->equipCount());
 			const i32 sellable = have - eq;
@@ -1699,6 +2463,7 @@ struct PortUi::Impl {
 		pl->dropItem(symbol, size_t(n));
 		const i32 after = i32(pl->inventory().itemCount(symbol));
 		if (after < before) {
+			ogDiag("archolos hook: EV_DROPVOB dropped symbol=%u count=%d", unsigned(symbol), int(before - after));
 			if (n > 1) setMessageFmt(g3::tr("Выброшено: %s ×%d"), name, int(n));
 			else setMessageFmt(g3::tr("Выброшено: %s"), name);
 		} else {
@@ -1711,6 +2476,7 @@ struct PortUi::Impl {
 	void docClose() {
 		if (!docActive) return;
 		docActive = false;
+		DocumentMenu::setDocumentShown(false);
 		docPage = 0;
 		docPages.clear();
 		docMap = false;
@@ -1781,6 +2547,9 @@ struct PortUi::Impl {
 	}
 
 	void syncPages(Gothic& g) {
+		if (panel.page() == g3::InventoryPanel::PAGE_INVENTORY && g.world() != nullptr &&
+		    g.world()->script().dmaTakeInventoryClose())
+			panel.openPage(g3::InventoryPanel::PAGE_PLAY);
 		if (Npc* player = g.player()) {
 			if (player->isDown()) {
 				if (lockInter) cancelLock(true);
@@ -1812,7 +2581,398 @@ struct PortUi::Impl {
 		}
 	}
 
-	void preTick(Gothic& g, uint32_t dtMs, float dtSec, const OpenGothicPanelInput& in, bool& capture) {
+	// DirectMemory::logSection owns the script topic list for each unlocked
+	// journal section. The status hooks belong to the character page only.
+	void handleDiaryTransition(Gothic& g, u32 oldPage, u32 newPage) {
+		if (oldPage == newPage) return;
+		GameScript* script = g.world() != nullptr ? &g.world()->script() : nullptr;
+		if (script == nullptr) return;
+		if (oldPage == g3::InventoryPanel::PAGE_DIARY && newPage != g3::InventoryPanel::PAGE_DIARY) {
+			dmaDiarySection = 0;
+			dmaDiaryCard = 0;
+			dmaDiaryPage = 0;
+			for (auto& section:dmaLogCache) section={};
+		}
+		if (newPage == g3::InventoryPanel::PAGE_DIARY && oldPage != g3::InventoryPanel::PAGE_DIARY) {
+			refreshDmaLog(*script);
+		}
+		if (oldPage == g3::InventoryPanel::PAGE_CHARACTER && newPage != g3::InventoryPanel::PAGE_CHARACTER)
+			script->dmaStatusScreen(false);
+		if (newPage == g3::InventoryPanel::PAGE_CHARACTER && oldPage != g3::InventoryPanel::PAGE_CHARACTER) {
+			menuTexts.clear();
+			script->dmaStatusScreen(true);
+			storeMenuTexts(*script);
+		}
+		if (newPage == g3::InventoryPanel::PAGE_INVENTORY && oldPage != g3::InventoryPanel::PAGE_INVENTORY) {
+			if (auto* pl = g.player()) script->dmaInventoryOpen(*pl);
+		}
+		if (newPage == g3::InventoryPanel::PAGE_INVENTORY || newPage == g3::InventoryPanel::PAGE_CHEST) {
+			if (oldPage != newPage) {
+				fillCategories(*script);
+				if (view.hasCategories) {
+					// Android syncScriptCategory: opening the pack keeps the
+					// script's current category, containers/trade start at all.
+					if (newPage == g3::InventoryPanel::PAGE_CHEST) script->setInventoryScriptCategory(0);
+					const int sc = script->inventoryScriptCategory();
+					const int cat = std::clamp(sc < 0 ? 0 : sc, 0, int(view.categoryCount) - 1);
+					panel.setCategory(u32(cat), view);
+					catSyncedTab = panel.tabIndex();
+					ogDiag("ui: inventory category=%u script=%d count=%u", panel.tabIndex(), sc, unsigned(view.categoryCount));
+				}
+			}
+		}
+	}
+
+	void trackPage(Gothic& g) {
+		const u32 page = panel.page();
+		if (page != lastUiPage) {
+			handleDiaryTransition(g, lastUiPage, page);
+			lastUiPage = page;
+		}
+	}
+
+	// ---- Archolos 2.0 credits / subtitles ----
+	bool creditsAssetExists(g3::og::CreditsScreen sc) const {
+		if (!pakOpen) return false;
+		return pak.find(g3::og::creditsScreenAsset(sc)) != nullptr;
+	}
+
+	void freeCreditsMedia() {
+		g3::freeUiPicture(creditsBg);
+		creditsBgName.clear();
+		creditsBgTried = false;
+		for (CreditsTex& t : creditsTex) g3::freeUiPicture(t.pic);
+		creditsTex.clear();
+	}
+
+	void clearCreditsState() {
+		freeCreditsMedia();
+		creditsDoc = g3::og::StxtDocument();
+		creditsLayout = CreditsLayout();
+		creditsLayoutReady = false;
+		creditsScroll = 0.0;
+		creditsPaused = false;
+		creditsEndTimer = 0.0;
+	}
+
+	void closeCreditsAll(bool userExit) {
+		creditsActive = false;
+		creditsQueue.clear();
+		if (userExit) g3::og::clearCreditsRequests();
+		clearCreditsState();
+	}
+
+	bool beginCreditsScreen(g3::og::CreditsScreen sc) {
+		if (!creditsAssetExists(sc)) return false;
+		const char* asset = g3::og::creditsScreenAsset(sc);
+		const g3::PakEntry* e = pak.find(asset);
+		if (e == nullptr) return false;
+		void* blob = pak.readAlloc(*e);
+		if (blob == nullptr) return false;
+		std::string raw(static_cast<const char*>(blob), size_t(e->size));
+		std::free(blob);
+		clearCreditsState();
+		creditsDoc = g3::og::parseStxt(raw);
+		creditsScreen = sc;
+		creditsActive = true;
+		return true;
+	}
+
+	void finishCredits(bool userExit) {
+		if (userExit) {
+			closeCreditsAll(true);
+			return;
+		}
+		while (!creditsQueue.empty()) {
+			const g3::og::CreditsScreen next = creditsQueue.front();
+			creditsQueue.erase(creditsQueue.begin());
+			if (beginCreditsScreen(next)) return;
+		}
+		creditsActive = false;
+		clearCreditsState();
+	}
+
+	void drainCreditRequests() {
+		g3::og::CreditsScreen sc;
+		while (g3::og::takeCreditsRequest(sc)) {
+			if (!creditsAssetExists(sc)) continue;
+			if (!creditsActive) {
+				if (!beginCreditsScreen(sc)) continue;
+			} else {
+				creditsQueue.push_back(sc);
+			}
+		}
+	}
+
+	bool openCreditsInternal(std::string_view screen) {
+		g3::og::CreditsScreen sc;
+		if (!g3::og::mapCreditsScreen(screen, sc)) return false;
+		if (!creditsAssetExists(sc)) return false;
+		creditsQueue.clear();
+		return beginCreditsScreen(sc);
+	}
+
+	bool openStartCreditsInternal() {
+		std::vector<g3::og::CreditsScreen> seq;
+		if (creditsAssetExists(g3::og::CreditsScreen::Motd)) seq.push_back(g3::og::CreditsScreen::Motd);
+		if (creditsAssetExists(g3::og::CreditsScreen::Base)) seq.push_back(g3::og::CreditsScreen::Base);
+		if (seq.empty()) return false;
+		creditsQueue.clear();
+		for (size_t i = 1; i < seq.size(); ++i) creditsQueue.push_back(seq[i]);
+		return beginCreditsScreen(seq.front());
+	}
+
+	bool subtitleSettingsEnabled() const {
+		return g3::og::parseSubTitlesSetting(Gothic::settingsGetS("GAME", "subTitles"));
+	}
+
+	void startVideoOverlayInternal(std::string_view name) {
+		stopVideoOverlayInternal();
+		videoOverlayActive = true;
+		videoOverlayName = std::string(name);
+		videoTimeMs = 0.0;
+		videoCueIndex = -1;
+		videoSubtitleText.clear();
+		if (pakOpen) {
+			const std::string asset = g3::og::subtitleAssetForVideo(name);
+			if (!asset.empty()) {
+				const g3::PakEntry* e = pak.find(asset.c_str());
+				if (e != nullptr) {
+					if (void* blob = pak.readAlloc(*e)) {
+						videoCues = g3::og::parseSrt(
+						    std::string_view(static_cast<const char*>(blob), size_t(e->size)));
+						std::free(blob);
+					}
+				}
+			}
+		}
+		updateVideoOverlayInternal(0, 0.0, false);
+	}
+
+	void stopVideoOverlayInternal() {
+		videoOverlayActive = false;
+		videoOverlayName.clear();
+		videoCues.clear();
+		videoTimeMs = 0.0;
+		videoCueIndex = -1;
+		videoSubtitleText.clear();
+	}
+
+	void updateVideoOverlayInternal(uint32_t dtMs, double timeMs, bool externalTime) {
+		if (!videoOverlayActive) return;
+		if (externalTime) videoTimeMs = timeMs;
+		else videoTimeMs += double(dtMs);
+		if (!subtitleSettingsEnabled()) {
+			videoSubtitleText.clear();
+			videoCueIndex = -1;
+			return;
+		}
+		if (videoCues.empty()) {
+			videoSubtitleText.clear();
+			videoCueIndex = -1;
+			return;
+		}
+		const g3::og::SubtitleCue* cue =
+		    g3::og::findSubtitleCue(videoCues, int64_t(videoTimeMs));
+		if (cue == nullptr) {
+			videoSubtitleText.clear();
+			videoCueIndex = -1;
+			return;
+		}
+		const int idx = int(cue - videoCues.data());
+		if (idx == videoCueIndex && !videoSubtitleText.empty()) return;
+		videoCueIndex = idx;
+		zenkit::DaedalusVm* vm = nullptr;
+		if (gothic) {
+			GameSession* sess = gothic->gameSession();
+			GameScript* script = sess != nullptr ? sess->script() : nullptr;
+			if (script) vm = &script->getVm();
+		}
+		const std::string resolved = g3::og::resolveVmSubtitleTokens(vm, cue->text);
+		videoSubtitleText = textOf(resolved);
+	}
+
+	uint32_t videoSubtitleDurationMsInternal() const {
+		int64_t end = 0;
+		for (const g3::og::SubtitleCue& cue : videoCues)
+			if (cue.endMs > end) end = cue.endMs;
+		return end > 0 ? uint32_t(end) : 0u;
+	}
+
+	void ensureCreditsLayout(g3::Ui& ui) {
+		if (creditsLayoutReady) return;
+		buildCreditsLayout(creditsDoc, ui, pakOpen ? &pak : nullptr, creditsLayout);
+		creditsLayoutReady = true;
+	}
+
+	g3::UiPicture* getCreditsTexture(std::string_view name) {
+		const std::string key(name);
+		for (CreditsTex& t : creditsTex) {
+			if (t.name == key) return &t.pic;
+		}
+		if (creditsTex.size() >= 4) {
+			g3::freeUiPicture(creditsTex.front().pic);
+			creditsTex.erase(creditsTex.begin());
+		}
+		CreditsTex entry;
+		entry.name = key;
+		entry.tried = true;
+		if (pakOpen && !key.empty())
+			loadPakTexPicture(&pak, key, entry.pic);
+		creditsTex.push_back(std::move(entry));
+		return &creditsTex.back().pic;
+	}
+
+	void updateCreditsBackground(std::string_view name) {
+		const std::string key(name);
+		if (creditsBgTried && creditsBgName == key) return;
+		g3::freeUiPicture(creditsBg);
+		creditsBgName = key;
+		creditsBgTried = true;
+		if (pakOpen && !key.empty() && !asciiEqualCI(key, "clear"))
+			loadPakTexPicture(&pak, key, creditsBg);
+	}
+
+	void drawSubtitlesOverlay(g3::Ui& ui) {
+		const int W = 400, H = 240;
+		if (!videoOverlayActive || videoSubtitleText.empty()) return;
+		if (!subtitleSettingsEnabled()) return;
+		std::vector<std::string> lines;
+		wrapCreditsText(ui, videoSubtitleText, W - 28, g3::ui::TEXT, lines);
+		if (lines.empty()) return;
+		if (lines.size() > 4) lines.resize(4);
+		const int lh = g3::Ui::lineHeight(g3::ui::TEXT);
+		const int total = int(lines.size()) * lh;
+		const int y0 = H - 8 - total;
+		ui.rect(6, y0 - 4, W - 6, H - 3, 0x000000C8u);
+		ui.frame(6, y0 - 4, W - 6, H - 3, 0x000000FFu);
+		for (size_t i = 0; i < lines.size(); ++i)
+			ui.text(W / 2, y0 + int(i) * lh, lines[i].c_str(), g3::ui::WHITE,
+			        g3::ui::TEXT, g3::ui::CENTER);
+	}
+
+	void drawCredits(g3::Ui& ui, Gothic& g) {
+		(void)g;
+		const int W = 400, H = 240;
+		ensureCreditsLayout(ui);
+		ui.rect(0, 0, W, H, 0x050608FFu);
+
+		std::string bgWant;
+		const int scroll = int(creditsScroll);
+		for (const CreditsRow& row : creditsLayout.rows) {
+			if (row.kind != CreditsRow::Background) continue;
+			if (row.y > scroll + H / 2) break;
+			const std::string_view name = layoutString(creditsLayout, row.off, 0);
+			if (asciiEqualCI(name, "clear"))
+				bgWant.clear();
+			else
+				bgWant = std::string(name);
+		}
+		updateCreditsBackground(bgWant);
+		if (creditsBg.loaded()) {
+			g3::drawUiPicture(ui, creditsBg, 0, 0, W, H);
+			ui.rect(0, 0, W, H, 0x00000060u);
+		}
+
+		for (const CreditsRow& row : creditsLayout.rows) {
+			if (row.y + row.h < scroll || row.y > scroll + H) continue;
+			const int sy = row.y - scroll;
+			switch (row.kind) {
+			case CreditsRow::Text: {
+				for (uint32_t k = 0; k < row.segCount; ++k) {
+					const CreditsSegment& seg = creditsLayout.segments[row.firstSeg + k];
+					if (seg.off >= creditsLayout.storage.size()) continue;
+					const char* txt = creditsLayout.storage.c_str() + seg.off;
+					ui.text(seg.x, sy, txt, seg.color, seg.size, seg.align);
+				}
+				break;
+			}
+			case CreditsRow::Image: {
+				const std::string_view name = layoutString(creditsLayout, row.off, 0);
+				g3::UiPicture* pic = getCreditsTexture(name);
+				if (pic != nullptr && pic->loaded()) {
+					const int maxH = std::min<int>(row.h, 48);
+					const int maxW = 280;
+					float sc = std::min(float(maxW) / float(pic->width), float(maxH) / float(pic->height));
+					if (sc <= 0.0f) sc = 1.0f;
+					const int dw = std::max(1, int(float(pic->width) * sc));
+					const int dh = std::max(1, int(float(pic->height) * sc));
+					const int x0 = (W - dw) / 2;
+					const int y0 = sy + (row.h - dh) / 2;
+					g3::drawUiPicture(ui, *pic, x0, y0, x0 + dw, y0 + dh);
+				}
+				break;
+			}
+			default:
+				break;
+			}
+		}
+
+		if (creditsLayout.rows.empty()) {
+			ui.text(W / 2, H / 2 - 8, "CREDITS", g3::ui::GREY, g3::ui::TITLE, g3::ui::CENTER);
+		}
+
+		// Scroll bar and control hints.
+		if (creditsLayout.totalHeight > 0) {
+			const int sh = std::max(12, H * H / std::max(H, creditsLayout.totalHeight));
+			const int sy = int((double(std::max(0, creditsLayout.totalHeight - H)) > 0.0)
+			                       ? double(scroll) * double(H - sh) /
+			                             double(std::max(1, creditsLayout.totalHeight - H))
+			                       : 0.0);
+			ui.rect(W - 4, 0, W - 1, H, 0x00000080u);
+			ui.rect(W - 4, sy, W - 1, sy + sh, 0xE8C77AC0u);
+		}
+		ui.rect(0, H - 15, W, H, 0x000000B8u);
+#ifdef G3DS_RG52
+		const char* hint = "Y: ускорение    A: пауза    B: выход";
+#else
+		const char* hint = g3::tr("R: ускорение  A/вниз: далее  X: пауза  B: выход");
+#endif
+		ui.text(W / 2, H - 15, hint, 0xD2C5A2FFu, g3::ui::TEXT, g3::ui::CENTER, false);
+		if (creditsPaused)
+			ui.text(8, 6, g3::tr("Пауза"), g3::ui::GOLD, g3::ui::TEXT, g3::ui::LEFT);
+	}
+
+#ifdef G3DS_RG52
+#include "../../../platform/rg52/gamepad_ui.inc"
+#endif
+	void preTick(Gothic& g, uint32_t dtMs, float dtSec, const OpenGothicPanelInput& in, bool& capture,
+	             uint32_t heldButtons) {
+		drainCreditRequests();
+		if (creditsActive) {
+			capture = true;
+			if (in.back) {
+				finishCredits(true);
+				capture = true;
+				return;
+			}
+			if (in.select || in.assign) creditsPaused = !creditsPaused;
+			const double dt = double(dtMs) / 1000.0;
+			if (in.confirm) creditsScroll += 170.0;
+			if (in.down) creditsScroll += 24.0;
+			if (in.up) creditsScroll = std::max(0.0, creditsScroll - 24.0);
+			const bool fast = (heldButtons & OGButton_Right) != 0 || in.nextTab;
+			if (!creditsPaused) creditsScroll += dt * (fast ? 6.0 : 1.0) * 48.0;
+			if (creditsLayoutReady && creditsLayout.totalHeight > 0) {
+				const double maxScroll = double(creditsLayout.totalHeight);
+				if (creditsScroll >= maxScroll) {
+					creditsScroll = maxScroll;
+					if (!creditsPaused && !in.confirm && !in.down) {
+						creditsEndTimer += dt;
+						if (creditsEndTimer >= 1.2) {
+							finishCredits(false);
+							capture = creditsActive;
+						}
+					} else {
+						creditsEndTimer = 0.0;
+					}
+				} else {
+					creditsEndTimer = 0.0;
+				}
+			}
+			return;
+		}
+
 		const bool wasOpen = panel.open() || isDialogActive() || docActive || trading || lockInter != nullptr || chestKind != CK_None;
 		dlgTick(g, dtMs);
 		syncPages(g);
@@ -1834,20 +2994,53 @@ struct PortUi::Impl {
 		pin.drop = in.drop;
 		pin.dropAll = in.dropAll;
 
+#ifdef G3DS_RG52
+		if (padInput(g, in, pin)) {
+			capture = true;
+			trackPage(g);
+			return;
+		}
+#endif
 		if (in.select && panel.page() == g3::InventoryPanel::PAGE_PLAY && !isDialogActive() && !docActive) {
-			panel.openPage(g3::InventoryPanel::PAGE_INVENTORY);
+			GameSession* sess = g.gameSession();
+			GameScript* script = sess != nullptr ? sess->script() : nullptr;
+			if (script == nullptr || script->dmaCanOpenInventory())
+				panel.openPage(g3::InventoryPanel::PAGE_INVENTORY);
 		}
 
 		const g3::PanelCommand cmd = panel.update(pin, view, dtSec);
 		if (cmd.type != g3::PANEL_NONE) {
 			handleCommand(g, cmd);
 		}
+		if (view.hasCategories && g.world() != nullptr &&
+		    (panel.page() == g3::InventoryPanel::PAGE_INVENTORY || panel.page() == g3::InventoryPanel::PAGE_CHEST) &&
+		    !trading) {
+			GameScript& sc = g.world()->script();
+			const u32 tab = panel.tabIndex();
+			if (tab != catSyncedTab) {
+				sc.setInventoryScriptCategory(int(tab));
+				const int actual = sc.inventoryScriptCategory();
+				const u32 actualTab = actual < 0 ? 0 : std::min<u32>(u32(actual), u32(view.categoryCount - 1));
+				if (actualTab != panel.tabIndex()) panel.setCategory(actualTab, view);
+				catSyncedTab = panel.tabIndex();
+				ogDiag("ui: inventory category=%u script=%d", panel.tabIndex(), sc.inventoryScriptCategory());
+			} else {
+				const int actual = sc.inventoryScriptCategory();
+				if (actual >= 0 && u32(actual) < view.categoryCount && u32(actual) != tab) {
+					panel.setCategory(u32(actual), view);
+					catSyncedTab = panel.tabIndex();
+					ogDiag("ui: inventory category synced=%u script=%d", panel.tabIndex(), actual);
+				}
+			}
+		}
 		syncPages(g);
+		trackPage(g);
 		capture = wasOpen || panel.open() || isDialogActive() || docActive || trading || lockInter != nullptr || chestKind != CK_None;
 	}
 
 	void postTick(Gothic& g, uint32_t dtMs, float dtSec) {
 		(void)dtMs;
+		if (creditsActive || videoOverlayActive) return;
 		if (messageTime > 0.0f) {
 			messageTime -= dtSec;
 			if (messageTime <= 0.0f) {
@@ -1858,6 +3051,10 @@ struct PortUi::Impl {
 				view.messageTime = messageTime;
 			}
 		}
+#ifdef G3DS_RG52
+		for (auto& line:screenLines) line.seconds-=dtSec;
+		std::erase_if(screenLines,[](const ScreenLine& line){ return line.seconds<=0; });
+#endif
 		if (toastTime > 0.0f) {
 			toastTime -= dtSec;
 			if (toastTime < 0.0f) toastTime = 0.0f;
@@ -1875,18 +3072,25 @@ struct PortUi::Impl {
 			bumpTalk();
 		}
 		syncPages(g);
+		trackPage(g);
 		rebuildView(g);
 	}
 
 	bool applyDialogCamera(Camera& camera) const {
 		if (!isDialogActive() || !dlgPl || !dlgOther) return false;
+		if (gothic != nullptr && gothic->world() != nullptr &&
+		    gothic->world()->script().dmaDialogCameraOff()) return false;
+		Npc* partner = dlgOther;
+		if (dlgSpeaker != nullptr && dlgSpeaker != dlgPl && dlgSpeaker != dlgOther &&
+		    std::find(dlgGuests.begin(), dlgGuests.end(), dlgSpeaker) != dlgGuests.end())
+			partner = dlgSpeaker;
 		Tempest::Vec3 p0 = dlgPl->cameraBone();
-		Tempest::Vec3 p1 = dlgOther->cameraBone();
+		Tempest::Vec3 p1 = partner->cameraBone();
 		camera.setTarget((p0 + p1) * 0.5f + Tempest::Vec3(0, 50, 0));
-		if (dlgPl == dlgOther) return true;
+		if (dlgPl == partner) return true;
 		p0 -= p1;
 		const float l = p0.length();
-		const float a = dlgCurIsPl ? dlgOther->rotation() - 45.0f : dlgPl->rotation() + 45.0f;
+		const float a = dlgCurIsPl ? partner->rotation() - 45.0f : dlgPl->rotation() + 45.0f;
 		camera.setDialogDistance(l);
 		camera.setSpin(Tempest::PointF(0.0f, a));
 		return true;
@@ -1895,6 +3099,14 @@ struct PortUi::Impl {
 	// ---- top overlay ----
 	void drawTop(g3::Ui& ui, Gothic& g) {
 		const int W = 400, H = 240;
+		if (creditsActive) {
+			drawCredits(ui, g);
+			return;
+		}
+		if (videoOverlayActive) {
+			drawSubtitlesOverlay(ui);
+			return;
+		}
 		Camera* cam = g.camera();
 		const auto projectToTop = [&](const Tempest::Vec3& pos, int& x, int& y) -> bool {
 			if (cam == nullptr) return false;
@@ -1908,20 +3120,54 @@ struct PortUi::Impl {
 			return x > -50 && x < W + 50 && y > -50 && y < H + 50;
 		};
 		Npc* hero = g.player();
+		GameSession* sess = g.gameSession();
+		GameScript* script = sess != nullptr ? sess->script() : nullptr;
+		syncItemInfoHooks();
 		const bool items = view.present && (panel.inspecting() > 0.0f || panel.assigning());
 		const bool character = view.present && hero != nullptr;
 		const int lhTop = g3::Ui::lineHeight(g3::ui::TEXT);
 		// ---- the top-screen HUD (as in the Legacy renderer) ----
+#ifdef G3DS_RG52
+		const bool dmaStatusHidden = script != nullptr &&
+		    (script->dmaCutsceneStatusHidden() || !script->dmaPlayerStatusShown());
+		if (character && !panel.open() && !isDialogActive() && !quickOpen && view.hpMax > 0 &&
+		    (!dmaStatusHidden || script->dmaAlwaysShowHpBar())) {
+			hudBar(ui, barBack, barHealth, 10, H - 22, 110, float(view.hp) / view.hpMax, 0xC8463CFFu);
+			if (script != nullptr) {
+				const int over = script->dmaOverheal();
+				if (over > 0) {
+					const float maxHp = float(g3::max(1, view.hpMax));
+					const float from = g3::max(0.0f, 1.0f - float(over) / maxHp);
+					const float to = g3::min(1.0f, float(view.hp) / maxHp);
+					if (to > from) {
+						const int x0 = 10 + 6 + int(98.0f * from);
+						const int x1 = 10 + 6 + int(98.0f * to);
+						ui.rect(x0, H - 19, x1, H - 10, 0xE87D32BFu);
+					}
+				}
+			}
+		}
+		if (character && !panel.open() && !isDialogActive() && !quickOpen && !dmaStatusHidden) {
+#else
 		if (character) {
-			if (!items && hero->weaponState() == WeaponState::Mage && view.manaMax > 0) {
+#endif
+			const bool showManaBar = script == nullptr || !script->hasDma()
+			                         ? hero->weaponState() == WeaponState::Mage
+			                         : script->dmaCanShowManaBar();
+			if (!items && view.manaMax > 0 && showManaBar) {
 				hudBar(ui, barBack, barMana, W - 120, H - 22, 110, float(view.mana) / float(view.manaMax), 0x4678E0FFu);
 			}
 			const Npc* target = hudTarget;
-			if (target != nullptr && target != hero && !target->isDown() && !view.talk.active && !isDialogActive()) {
+			if (target != nullptr && target != hero && !target->isDown() && !view.talk.active && !isDialogActive() &&
+			    (script == nullptr || script->dmaShowFocusBar(const_cast<Npc&>(*target)))) {
 				char name[64];
 				copyText(target->displayName(), name, sizeof(name));
 				const bool hostile = hero->isEnemy(*target);
-				if (name[0]) ui.text(W / 2, 4, name, hudLocked ? g3::ui::GOLD : g3::ui::WHITE, g3::ui::TEXT, g3::ui::CENTER);
+				if (name[0]) {
+					u32 nameColor = hudLocked ? g3::ui::GOLD : g3::ui::WHITE;
+					if (script != nullptr) script->dmaFocusNameColor(nameColor);
+					ui.text(W / 2, 4, name, nameColor, g3::ui::TEXT, g3::ui::CENTER);
+				}
 				const g3::i32 thp = target->attribute(ATR_HITPOINTS);
 				const g3::i32 tmax = target->attribute(ATR_HITPOINTSMAX);
 				const bool armed = hero->weaponState() != WeaponState::NoWeapon;
@@ -1935,13 +3181,17 @@ struct PortUi::Impl {
 				}
 			}
 			// The thing or person in focus, with the button that acts on it.
-			if (hudFocus && !items && !panel.open() && !isDialogActive()) {
+			if (hudFocus && !items && !panel.open() && !isDialogActive() &&
+			    (!hudFocus.npc || script == nullptr || script->dmaShowFocusBar(*hudFocus.npc))) {
 				char line[128] = "";
 				if (hudFocus.npc) {
 					char nm[64];
 					copyText(hudFocus.npc->displayName(), nm, sizeof(nm));
-					if (hudFocus.npc->isDown()) std::snprintf(line, sizeof(line), g3::tr("Обыскать: %s"), nm);
-					else std::snprintf(line, sizeof(line), g3::tr("Поговорить: %s"), nm);
+					if (hudFocus.npc->isDown())
+						std::snprintf(line, sizeof(line), g3::tr("Обыскать: %s"), nm);
+					else if (hudFocus.npc->isHuman())
+						std::snprintf(line, sizeof(line), g3::tr("Поговорить: %s"), nm);
+					// Animals and other creatures are not talkable: no "Talk" hint.
 				} else if (hudFocus.item) {
 					copyText(hudFocus.item->displayName(), line, sizeof(line));
 				} else if (hudFocus.interactive) {
@@ -2022,6 +3272,16 @@ struct PortUi::Impl {
 			ui.text(x1 - 10, y1 - 18, num, 0x5A4630FFu, g3::ui::TEXT, g3::ui::RIGHT);
 			return;
 		}
+#ifdef G3DS_RG52
+		drawGamepad(ui);
+		if (script != nullptr && script->hasDma()) drawDmaOverlay(ui, W, H);
+		const int lh = g3::Ui::lineHeight(g3::ui::TEXT);
+		for (const auto& line:screenLines) {
+			const int x=line.x<0 ? (W-ui.measure(line.text.c_str()))/2 : W*std::min(100,line.x)/100;
+			const int y=line.y<0 ? (H-lh)/2 : (H-lh)*std::min(100,line.y)/100;
+			ui.text(x,y,line.text.c_str(),g3::ui::WHITE);
+		}
+#else
 		// Diary page.
 		if (panel.page() == g3::InventoryPanel::PAGE_DIARY) {
 			ui.rect(0, 0, W, H, 0x0B0806FFu); // (the page keeps its 4:3 shape: dark bars at the sides)
@@ -2146,6 +3406,7 @@ struct PortUi::Impl {
 				}
 			}
 		}
+#endif
 		// Chapter card.
 		if (chapterActive) {
 			const float a = std::min(1.0f, chapterTime / 0.7f);
@@ -2174,6 +3435,14 @@ struct PortUi::Impl {
 PortUi::PortUi() : impl_(new Impl()) {}
 PortUi::~PortUi() { shutdown(); }
 
+const g3::Pak* PortUi::pak() const {
+	return impl_ && impl_->pakOpen ? &impl_->pak : nullptr;
+}
+
+g3::Pak* PortUi::pak() {
+	return impl_ && impl_->pakOpen ? &impl_->pak : nullptr;
+}
+
 bool PortUi::init(const char* uiPakPath) {
 	shutdown();
 	impl_->pakOpen = false;
@@ -2199,10 +3468,15 @@ bool PortUi::init(const char* uiPakPath) {
 	ogDiag("ui: pak=%s open=%d skin=%d bars=%d/%d/%d/%d diary=%d", uiPakPath ? uiPakPath : "(null)",
 	       int(impl_->pakOpen), int(impl_->skinLoaded), int(impl_->barBack.loaded()), int(impl_->barHealth.loaded()),
 	       int(impl_->barMana.loaded()), int(impl_->barMisc.loaded()), int(impl_->logPaper.loaded()));
+#ifdef G3DS_RG52
+	impl_->panelReady = true; // input and selection only; no RGB565 canvas
+#else
 	impl_->panelReady = impl_->panel.init();
+#endif
 	impl_->panel.setPictures(&impl_->pictures);
 	impl_->panel.setSkin(impl_->skinLoaded ? &impl_->skin : nullptr);
 	impl_->panel.openPage(g3::InventoryPanel::PAGE_PLAY);
+	impl_->lastUiPage = g3::InventoryPanel::PAGE_PLAY;
 	impl_->panelShown = false;
 	return impl_->panelReady;
 }
@@ -2210,6 +3484,10 @@ bool PortUi::init(const char* uiPakPath) {
 void PortUi::shutdown() {
 	if (!impl_) return;
 	if (impl_->gothic) unbindGothic(*impl_->gothic);
+	impl_->creditsActive = false;
+	impl_->creditsQueue.clear();
+	impl_->clearCreditsState();
+	impl_->stopVideoOverlayInternal();
 	impl_->panel.release();
 	impl_->panelReady = false;
 	impl_->panelShown = false;
@@ -2226,6 +3504,10 @@ void PortUi::shutdown() {
 	impl_->hudFocus = Focus();
 	impl_->hudTarget = nullptr;
 	impl_->hudLocked = false;
+	impl_->menuTexts.clear();
+	impl_->dmaLogAvailable[0] = impl_->dmaLogAvailable[1] = false;
+	impl_->dmaDiarySection = 0;
+	impl_->clearOverlayPics();
 	if (impl_->pakOpen) {
 		impl_->pak.close();
 		impl_->pakOpen = false;
@@ -2240,6 +3522,7 @@ void PortUi::shutdown() {
 	impl_->dlgChoices.clear();
 	impl_->dlgState = Impl::DlgState::Idle;
 	impl_->lastStamp = 0xFFFFFFFFu;
+	impl_->lastUiPage = 0xFFFFFFFFu;
 	impl_->missingThumbCount = 0;
 	impl_->cachedSkillScript = nullptr;
 	impl_->view = g3::InventoryView();
@@ -2248,6 +3531,10 @@ void PortUi::shutdown() {
 
 void PortUi::reset() {
 	if (!impl_) return;
+	impl_->creditsActive = false;
+	impl_->creditsQueue.clear();
+	impl_->clearCreditsState();
+	impl_->stopVideoOverlayInternal();
 	impl_->resetChestState();
 	impl_->docActive = false;
 	impl_->docPage = 0;
@@ -2260,9 +3547,17 @@ void PortUi::reset() {
 	g3::freeUiPicture(impl_->chapterPic);
 	impl_->trading = false;
 	impl_->trader = nullptr;
+	if (impl_->gothic && impl_->gothic->world() != nullptr) {
+		for (Npc* guest : impl_->dlgGuests)
+			if (guest != nullptr) guest->setOutputPipe(impl_->gothic->world()->script().openAiOuput());
+	}
+	impl_->dlgGuests.clear();
+	impl_->dlgSpeaker = nullptr;
+	impl_->dlgCurIsPl = false;
 	impl_->dlgPl = nullptr;
 	impl_->dlgOther = nullptr;
 	impl_->dlgState = Impl::DlgState::Idle;
+	impl_->stopDlgVoice();
 	impl_->dlgCurTime = 0;
 	impl_->dlgChoices.clear();
 	impl_->dlgExcept.clear();
@@ -2270,6 +3565,13 @@ void PortUi::reset() {
 	impl_->hudFocus = Focus();
 	impl_->hudTarget = nullptr;
 	impl_->hudLocked = false;
+	impl_->lastInfoItem = nullptr;
+	impl_->menuTexts.clear();
+	impl_->dmaLogAvailable[0] = impl_->dmaLogAvailable[1] = false;
+	impl_->dmaDiarySection = 0;
+	impl_->dmaDiaryCard = 0;
+	impl_->dmaDiaryPage = 0;
+	impl_->lastUiPage = 0xFFFFFFFFu;
 	impl_->message[0] = 0;
 	impl_->messageTime = 0.0f;
 	impl_->toast[0] = 0;
@@ -2279,6 +3581,10 @@ void PortUi::reset() {
 	impl_->missingThumbCount = 0;
 	impl_->cachedSkillScript = nullptr;
 	impl_->view = g3::InventoryView();
+#ifdef G3DS_RG52
+	impl_->quickOpen = false;
+	impl_->screenLines.clear();
+#endif
 	if (impl_->panelReady) impl_->panel.openPage(g3::InventoryPanel::PAGE_PLAY);
 	impl_->panelShown = false;
 }
@@ -2286,6 +3592,7 @@ void PortUi::reset() {
 void PortUi::bindGothic(Gothic& g) {
 	impl_->gothic = &g;
 	g.onDialogPipe.bind(this, &PortUi::onDialogPipe);
+	g.onDialogGuest.bind(this, &PortUi::onDialogGuest);
 	g.isNpcInDialogFn = [this](const Npc* npc) { return isNpcInDialog(npc); };
 	g.onPrint.bind(this, &PortUi::onPrint);
 	g.onPrintScreen.bind(this, &PortUi::onPrintScreen);
@@ -2295,6 +3602,7 @@ void PortUi::bindGothic(Gothic& g) {
 
 void PortUi::unbindGothic(Gothic& g) {
 	g.onDialogPipe.ubind(this, &PortUi::onDialogPipe);
+	g.onDialogGuest.ubind(this, &PortUi::onDialogGuest);
 	if (g.isNpcInDialogFn) g.isNpcInDialogFn = nullptr;
 	g.onPrint.ubind(this, &PortUi::onPrint);
 	g.onPrintScreen.ubind(this, &PortUi::onPrintScreen);
@@ -2303,8 +3611,55 @@ void PortUi::unbindGothic(Gothic& g) {
 	if (impl_->gothic == &g) impl_->gothic = nullptr;
 }
 
-void PortUi::preTick(Gothic& g, uint32_t dtMs, float dtSec, const OpenGothicPanelInput& in, bool& capture) {
-	impl_->preTick(g, dtMs, dtSec, in, capture);
+void PortUi::preTick(Gothic& g, uint32_t dtMs, float dtSec, const OpenGothicPanelInput& in, bool& capture,
+                     uint32_t heldButtons) {
+	impl_->preTick(g, dtMs, dtSec, in, capture, heldButtons);
+}
+
+bool PortUi::openCredits(std::string_view screen) {
+	return impl_ && impl_->openCreditsInternal(screen);
+}
+
+bool PortUi::openStartCredits() {
+	return impl_ && impl_->openStartCreditsInternal();
+}
+
+bool PortUi::creditsActive() const {
+	return impl_ && impl_->creditsActive;
+}
+
+void PortUi::closeCredits() {
+	if (impl_) impl_->closeCreditsAll(true);
+}
+
+bool PortUi::hasCreditsAssets() const {
+	return impl_ && (impl_->creditsAssetExists(g3::og::CreditsScreen::Motd) ||
+	                 impl_->creditsAssetExists(g3::og::CreditsScreen::Base));
+}
+
+void PortUi::startVideoOverlay(std::string_view videoName) {
+	if (impl_) impl_->startVideoOverlayInternal(videoName);
+}
+
+void PortUi::stopVideoOverlay() {
+	if (impl_) impl_->stopVideoOverlayInternal();
+}
+
+void PortUi::updateVideoOverlay(uint32_t dtMs, double timeMs, bool externalTime) {
+	if (impl_) impl_->updateVideoOverlayInternal(dtMs, timeMs, externalTime);
+}
+
+bool PortUi::videoOverlayActive() const {
+	return impl_ && impl_->videoOverlayActive;
+}
+
+bool PortUi::videoSubtitlesVisible() const {
+	return impl_ && impl_->videoOverlayActive && !impl_->videoSubtitleText.empty() &&
+	       impl_->subtitleSettingsEnabled();
+}
+
+uint32_t PortUi::videoSubtitleDurationMs() const {
+	return impl_ ? impl_->videoSubtitleDurationMsInternal() : 0u;
 }
 
 void PortUi::postTick(Gothic& g, uint32_t dtMs, float dtSec) {
@@ -2352,6 +3707,11 @@ bool PortUi::wantsFocusAction(const Focus& focus, const Npc& player) const {
 		return false;
 	}
 	if (focus.npc && focus.npc->isDown()) return true;
+	if (focus.item && player.isDive()) {
+		GameScript* script = (impl_->gothic && impl_->gothic->world()) ? &impl_->gothic->world()->script() : nullptr;
+		if (script != nullptr && script->dmaUnderwaterPickup())
+			return true;
+	}
 	return false;
 }
 
@@ -2365,16 +3725,32 @@ void PortUi::handleFocusAction(Gothic& g, const Focus& focus) {
 		}
 		return;
 	}
+	if (focus.item && g.player()->isDive() && g.world() != nullptr &&
+	    g.world()->script().dmaUnderwaterPickup()) {
+		ogDiag("archolos hook: PC_DIVING pickup");
+		g.player()->takeItem(*focus.item);
+		return;
+	}
 	if (focus.npc && focus.npc->isDown()) {
 		impl_->startCorpse(focus.npc);
 	}
 }
 
 void PortUi::onDialogPipe(Npc& player, Npc& npc, AiOuputPipe*& out) {
+	if (!impl_->dlgGuests.empty() && impl_->gothic != nullptr && impl_->gothic->world() != nullptr) {
+		const AiOuputPipe* prevPipe = &impl_->pipe;
+		for (Npc* guest : impl_->dlgGuests)
+			if (guest != nullptr && guest->haveOutputPipe(prevPipe))
+				guest->setOutputPipe(impl_->gothic->world()->script().openAiOuput());
+	}
 	impl_->dlgPl = &player;
 	impl_->dlgOther = &npc;
+	impl_->dlgGuests.clear();
+	impl_->dlgSpeaker = nullptr;
+	impl_->dlgCurIsPl = false;
 	impl_->dlgState = Impl::DlgState::PreStart;
 	impl_->dlgTrade = false;
+	impl_->stopDlgVoice();
 	impl_->dlgCurTime = 0;
 	impl_->dlgText.clear();
 	impl_->dlgChoices.clear();
@@ -2383,10 +3759,21 @@ void PortUi::onDialogPipe(Npc& player, Npc& npc, AiOuputPipe*& out) {
 	impl_->bumpTalk();
 }
 
+void PortUi::onDialogGuest(Npc& guest) {
+	if (!impl_->gothic || impl_->dlgState == Impl::DlgState::Idle) return;
+	if (&guest == impl_->dlgPl || &guest == impl_->dlgOther) return;
+	if (std::find(impl_->dlgGuests.begin(), impl_->dlgGuests.end(), &guest) == impl_->dlgGuests.end())
+		impl_->dlgGuests.push_back(&guest);
+	guest.setOutputPipe(&impl_->pipe);
+	std::string name(guest.displayName());
+	ogDiag("ui: dialog guest npc=%d name=%s total=%zu", int(guest.handle().id), name.c_str(), impl_->dlgGuests.size());
+}
+
 bool PortUi::isNpcInDialog(const Npc* npc) const {
 	if (impl_->dlgState == Impl::DlgState::Idle && impl_->dlgCurTime == 0) return false;
 	if (npc == nullptr) return true;
-	return npc == impl_->dlgPl || npc == impl_->dlgOther;
+	if (npc == impl_->dlgPl || npc == impl_->dlgOther) return true;
+	return std::find(impl_->dlgGuests.begin(), impl_->dlgGuests.end(), npc) != impl_->dlgGuests.end();
 }
 
 void PortUi::onPrint(std::string_view msg) {
@@ -2397,12 +3784,18 @@ void PortUi::onPrint(std::string_view msg) {
 }
 
 void PortUi::onPrintScreen(std::string_view msg, int x, int y, int time, const GthFont& font) {
+#ifdef G3DS_RG52
+	(void)font;
+	impl_->printScreen(msg,x,y,time);
+#else
 	(void)x; (void)y; (void)time; (void)font;
 	onPrint(msg);
+#endif
 }
 
 void PortUi::onShowDocument(const DocumentMenu::Show& doc) {
 	impl_->docActive = true;
+	DocumentMenu::setDocumentShown(true);
 	impl_->docPages.clear();
 	for (const DocumentMenu::Page& p : doc.pages) {
 		impl_->docPages.push_back(textOf(p.text));
@@ -2435,11 +3828,37 @@ void PortUi::onIntroChapter(const ChapterScreen::Show& ch) {
 	impl_->chapterActive = true;
 }
 
-bool PortUi::pageOpen() const { return impl_->panelReady && impl_->panel.open(); }
+bool PortUi::pageOpen() const {
+#ifdef G3DS_RG52
+	if (impl_->quickOpen) return true;
+#endif
+	return impl_->panelReady && impl_->panel.open();
+}
 bool PortUi::dialogActive() const { return impl_->isDialogActive(); }
 bool PortUi::applyDialogCamera(Camera& camera) const { return impl_->applyDialogCamera(camera); }
 bool PortUi::trading() const { return impl_->trading; }
 bool PortUi::documentActive() const { return impl_->docActive; }
+
+bool PortUi::beginTrade(Npc& other) {
+	if (!impl_ || impl_->gothic == nullptr || impl_->gothic->player() == nullptr) return false;
+	Npc* pl = impl_->gothic->player();
+	if (pl == &other) return false;
+	if (impl_->gothic && impl_->gothic->world() != nullptr) {
+		for (Npc* guest : impl_->dlgGuests)
+			if (guest != nullptr) guest->setOutputPipe(impl_->gothic->world()->script().openAiOuput());
+	}
+	impl_->dlgGuests.clear();
+	impl_->dlgSpeaker = nullptr;
+	impl_->dlgCurIsPl = false;
+	impl_->dlgPl = pl;
+	impl_->dlgOther = &other;
+	impl_->dlgState = Impl::DlgState::Idle;
+	impl_->stopDlgVoice();
+	impl_->dlgCurTime = 0;
+	impl_->dlgTrade = false;
+	impl_->dlgStartTrade();
+	return impl_->trading && impl_->trader == &other;
+}
 uint32_t PortUi::page() const { return impl_->panelReady ? uint32_t(impl_->panel.page()) : 0; }
 uint32_t PortUi::viewVersion() const { return impl_->view.version; }
 

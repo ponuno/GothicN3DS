@@ -7,6 +7,16 @@
 #include "gfx.h"
 
 namespace g3 {
+#ifdef G3DS_RG52
+namespace gfx {
+struct UiTriangle {
+	struct Vertex { float x, y, u, v; } vertices[3];
+	u32 rgba;
+	int blend;
+};
+void uiTriangle(Texture* texture, const UiTriangle& triangle);
+}
+#endif
 
 // Colours are 0xRRGGBBAA.
 namespace ui {
@@ -89,12 +99,20 @@ public:
 	// order; no gfx call is made until replay().
 	void beginDeferred();
 	void replay();
+#ifdef G3DS_RG52
+	void triangle(gfx::Texture* texture, const gfx::UiTriangle& triangle);
+#endif
 	u32 pending() const { return _count; }
 	u32 dropped() const { return _dropped; }
 
 private:
 	struct Op { gfx::Texture* tex; u32 first, count; };
+#ifdef G3DS_RG52
+	static constexpr u32 MAX_OPS = 256;
+	gfx::UiTriangle _triangles[MAX_OPS];
+#else
 	static constexpr u32 MAX_OPS = 32;
+#endif
 	void quad(int x0, int y0, int x1, int y1, int u0, int v0, int u1, int v1, u32 rgba);
 	void pictureQuad(gfx::Texture* tex, int x0, int y0, int x1, int y1,
 	                 int u0, int v0, int u1, int v1, u32 rgba);

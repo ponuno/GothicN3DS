@@ -229,6 +229,7 @@ enum NpcActionKind : u8 {
 	// player: those said first); hash: other's action it waits out (actionSerial); f: seconds it may wait at most
 	NPC_ACT_WAIT_END,
 	NPC_ACT_SHOOT,      // fix199: AI_ShootAt: i: the target (Game's index): one shot with what is in hand
+	NPC_ACT_SOUND,      // AI_Snd_Play / AI_Snd_Play3D: i: character whose place the sound comes from; text: C_SFX name
 };
 
 struct NpcAction {
@@ -1020,6 +1021,8 @@ private:
 	static void xWaitTillEnd(ScriptVm& vm, void* user); // fix199
 	static void xAimAt(ScriptVm& vm, void* user);       // fix199
 	static void xShootAt(ScriptVm& vm, void* user);     // fix199
+	static void xSndPlay(ScriptVm& vm, void* user);
+	static void xSndPlay3D(ScriptVm& vm, void* user);
 	static void xSetRefuseTalk(ScriptVm& vm, void* user);
 	static void xRefuseTalk(ScriptVm& vm, void* user);
 	static void xStandUp(ScriptVm& vm, void* user);

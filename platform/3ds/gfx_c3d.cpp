@@ -35,6 +35,9 @@
 
 #if defined(G3DS_OPENGOTHIC_RUNTIME)
 #include "og_diag.h"
+#define G3DS_GFX_DIAG(...) PortEngine::ogDiag(__VA_ARGS__)
+#else
+#define G3DS_GFX_DIAG(...) ((void)0)
 #endif
 
 #define DISPLAY_TRANSFER_FLAGS                                                                       \
@@ -58,6 +61,16 @@ struct ApiGuard final {
 
 void apiLock() { if (gApiDepth++ == 0) LightLock_Lock(&gApiLock); }
 void apiUnlock() { if (--gApiDepth == 0) LightLock_Unlock(&gApiLock); }
+
+// GSP cache-maintenance calls may come from the main thread (the bottom
+// screen's showPanel) while the render thread records a frame. Serialize the
+// GSP requests without widening the whole-frame gApiLock.
+static LightLock gGspLock = 1;
+void gspFlushDataCache(const void* addr, u32 size) {
+	LightLock_Lock(&gGspLock);
+	GSPGPU_FlushDataCache(addr, size);
+	LightLock_Unlock(&gGspLock);
+}
 
 struct Texture {
 	C3D_Tex tex;
@@ -941,7 +954,7 @@ bool init() {
 		static const u16 corners[6] = {0, 1, 2, 2, 1, 3};
 		for (int k = 0; k < 6; ++k) gUiIndices[q * 6 + k] = u16(q * 4 + corners[k]);
 	}
-	GSPGPU_FlushDataCache(gUiIndices, gUiCapacity * 6 * sizeof(u16));
+	gspFlushDataCache(gUiIndices, gUiCapacity * 6 * sizeof(u16));
 	gUiBuffer = 0;
 	return true;
 }
@@ -1035,8 +1048,12 @@ void releaseDestroyed() {
 	// An empty frame: C3D_FrameBegin returns once the GPU has finished
 	// everything submitted before, and ending a frame without draw calls
 	// submits nothing.
+	static u32 dbgRd = 0;
+	const bool dbgRdOn = dbgRd++ < 8;
+	if (dbgRdOn) G3DS_GFX_DIAG("gfx: releaseDestroyed enter");
 	if (!C3D_FrameBegin(0)) return;
 	C3D_FrameEnd(GX_CMDLIST_FLUSH);
+	if (dbgRdOn) G3DS_GFX_DIAG("gfx: releaseDestroyed done");
 	ogReapAllMeshes();
 	reap();
 }
@@ -1186,8 +1203,8 @@ Mesh* meshCreate(const WorldVertex* vertices, u32 vertexCount, const u16* indice
 	memcpy(m->vertices, vertices, vbytes);
 	memcpy(m->indices, indices, ibytes);
 	// The GPU reads these through physical memory; push them out of the CPU cache.
-	GSPGPU_FlushDataCache(m->vertices, vbytes);
-	GSPGPU_FlushDataCache(m->indices, ibytes);
+	gspFlushDataCache(m->vertices, vbytes);
+	gspFlushDataCache(m->indices, ibytes);
 
 	initBufInfo(&m->buf);
 	BufInfo_Add(&m->buf, m->vertices, sizeof(WorldVertex), 3, 0x210);
@@ -1205,7 +1222,7 @@ void meshUpdate(Mesh* m, const WorldVertex* vertices, u32 vertexCount) {
 	if (vertexCount > m->vertexCap) vertexCount = m->vertexCap;
 	const u32 bytes = vertexCount * u32(sizeof(WorldVertex));
 	memcpy(m->vertices, vertices, bytes);
-	GSPGPU_FlushDataCache(m->vertices, bytes);
+	gspFlushDataCache(m->vertices, bytes);
 }
 
 Mesh* meshCreateLod(const Mesh* src, const ModelPart* parts, u32 partCount, float posScale, float cellCm,
@@ -1253,10 +1270,14 @@ Mesh* meshCreateLod(const Mesh* src, const ModelPart* parts, u32 partCount, floa
 			const int cx = int(floorf(fx * invCell));
 			const int cy = int(floorf(fy * invCell));
 			const int cz = int(floorf(fz * invCell));
-			const u32 bone = u32(v.r) / 3u;
-			const u64 key = (u64(u16(cx)) << 48) | (u64(u16(cy)) << 32) | (u64(u16(cz)) << 16) | u64(bone);
-			u32 slot = u32((key * 0x9E3779B97F4A7C15ull) >> 32) & (hcap - 1u);
-			while (hkey[slot] != ~0ull && hkey[slot] != key) slot = (slot + 1u) & (hcap - 1u);
+			// A shared bind-space cell only stays together in motion if both
+			// palette indices and the blend weight agree.
+			const u64 key = (u64(u16(cx)) << 48) | (u64(u16(cy)) << 32) | (u64(u16(cz)) << 16) |
+			                (u64(v.r) << 8) | v.g;
+			u32 slot = (u32((key * 0x9E3779B97F4A7C15ull) >> 32) ^ (u32(v.b) * 2654435761u)) & (hcap - 1u);
+			while (hkey[slot] != ~0ull &&
+			       (hkey[slot] != key || sv[clusterRep[hval[slot]]].b != v.b))
+				slot = (slot + 1u) & (hcap - 1u);
 			if (hkey[slot] == ~0ull) {
 				hkey[slot] = key;
 				hval[slot] = ncl;
@@ -1293,6 +1314,12 @@ Mesh* meshCreateLod(const Mesh* src, const ModelPart* parts, u32 partCount, floa
 			out[outN++] = u16(c);
 		}
 		outCount[pi] = outN - outFirst[pi];
+		// A small material (e.g. a hand) may collapse entirely into one cell.
+		if (outCount[pi] == 0 && part.indexCount <= ic - outN) {
+			memcpy(out + outN, si + part.firstIndex, part.indexCount * sizeof(u16));
+			outCount[pi] = part.indexCount;
+			outN += part.indexCount;
+		}
 	}
 	free(remap); free(clusterRep); free(clusterDist); free(hkey); free(hval);
 	if (outN == 0 || outN * 100u >= ic * 95u) {
@@ -1306,7 +1333,7 @@ Mesh* meshCreateLod(const Mesh* src, const ModelPart* parts, u32 partCount, floa
 	if (!m->indices) { free(m); free(out); return nullptr; }
 	memcpy(m->indices, out, ibytes);
 	free(out);
-	GSPGPU_FlushDataCache(m->indices, ibytes);
+	gspFlushDataCache(m->indices, ibytes);
 	m->vertices = src->vertices;
 	m->sharedVerts = true;
 	m->vertexCount = vc;
@@ -1341,8 +1368,11 @@ static bool frameBeginSynced() {
 	// the GPU fence is needed. Keep the display wait on faster frames.
 	static u32 previousBlank = 0;
 	const u32 blank = C3D_FrameCounter(0);
+	static u32 dbgFb = 0;
+	if (dbgFb++ < 16) G3DS_GFX_DIAG("gfx: frameBeginSynced blank=%u prev=%u sync=%d", unsigned(blank), unsigned(previousBlank), int(blank == previousBlank));
 	if (blank == previousBlank) C3D_FrameSync();
 	if (!C3D_FrameBegin(0)) return false;
+	if (dbgFb <= 16) G3DS_GFX_DIAG("gfx: C3D_FrameBegin ok blank=%u", unsigned(C3D_FrameCounter(0)));
 	previousBlank = C3D_FrameCounter(0);
 	return true;
 #else
@@ -2065,8 +2095,8 @@ void ogFlush() {
 	}
 	if (pi < gOg.vcount) packOne(gOg.verts[pi], dst[pi]);
 	memcpy(m->indices, gOg.idx, gOg.icount * u32(sizeof(u16)));
-	GSPGPU_FlushDataCache(m->vertices, gOg.vcount * u32(sizeof(WorldVertex)));
-	GSPGPU_FlushDataCache(m->indices, gOg.icount * u32(sizeof(u16)));
+	gspFlushDataCache(m->vertices, gOg.vcount * u32(sizeof(WorldVertex)));
+	gspFlushDataCache(m->indices, gOg.icount * u32(sizeof(u16)));
 	// setChunkTransform also updates the frame's fog terms for the PICA path.
 	setChunkTransform(origin, scale, 1.0f / 1024.0f);
 	gOgChunk[0] = origin[0] - gAnchor[0];
@@ -2376,8 +2406,8 @@ void ogMergedEnd() {
 	gOgMerged = nullptr;
 	gOgMergedActive = false;
 	if (m == nullptr) return;
-	GSPGPU_FlushDataCache(m->vertices, m->vertexCount * u32(sizeof(WorldVertex)));
-	GSPGPU_FlushDataCache(m->indices, m->indexCount * u32(sizeof(u16)));
+	gspFlushDataCache(m->vertices, m->vertexCount * u32(sizeof(WorldVertex)));
+	gspFlushDataCache(m->indices, m->indexCount * u32(sizeof(u16)));
 	ogRetireMesh(m);
 }
 
@@ -2417,8 +2447,8 @@ Mesh* ogMeshWriteEnd() {
 	Mesh* m = gWriteMesh;
 	gWriteMesh = nullptr;
 	if (m == nullptr) return nullptr;
-	GSPGPU_FlushDataCache(m->vertices, m->vertexCount * u32(sizeof(WorldVertex)));
-	GSPGPU_FlushDataCache(m->indices, m->indexCount * u32(sizeof(u16)));
+	gspFlushDataCache(m->vertices, m->vertexCount * u32(sizeof(WorldVertex)));
+	gspFlushDataCache(m->indices, m->indexCount * u32(sizeof(u16)));
 	gMem.meshBytes += m->vertexCap * u32(sizeof(WorldVertex)) + m->indexCap * u32(sizeof(u16));
 	++gMem.meshCount;
 	return m;
@@ -2621,7 +2651,7 @@ void uiDraw(Texture* t, const UiQuad* quads, u32 count) {
 			o.a = 0;
 		}
 	}
-	GSPGPU_FlushDataCache(v, count * 4 * sizeof(WorldVertex));
+	gspFlushDataCache(v, count * 4 * sizeof(WorldVertex));
 	gUiUsed += count;
 	initBufInfo(&gUiBufInfo);
 	BufInfo_Add(&gUiBufInfo, gUiVertices[gUiBuffer], sizeof(WorldVertex), 3, 0x210);
@@ -2702,8 +2732,11 @@ void frameEnd() {
 	gFrameStats.commandBufferUse = float(recorded) / float(kOwnBufferWords);
 	GPUCMD_SetBuffer(nullptr, 0, 0);
 	g3::trace("gfx: waiting for the GPU (the frame before) and the display");
+	static u32 dbgFe = 0;
+	if (dbgFe++ < 16) G3DS_GFX_DIAG("gfx: frameEnd wait owned=%u idx=%d", unsigned(recorded), gOwnIndex);
 	if (!frameBeginSynced()) return; // cannot happen without C3D_FRAME_NONBLOCK; the frame is dropped
 	g3::trace("gfx: submitting the frame");
+	if (dbgFe <= 16) G3DS_GFX_DIAG("gfx: frameEnd submitting");
 	markSync();
 	gFrameStats.gpuMs = C3D_GetDrawingTime(); // of the frame the GPU has just finished
 	// The GPU is idle: whatever was destroyed while it drew can go. The frame
@@ -2724,7 +2757,9 @@ void frameEnd() {
 	// C3D_FrameBegin pointed the command writer at citro3d's own (empty)
 	// buffer; point it back at the end of what was recorded.
 	GPUCMD_SetBuffer(gOwnBuffer[gOwnIndex], kOwnBufferWords, recorded);
+	if (dbgFe <= 16) G3DS_GFX_DIAG("gfx: frameEnd C3D_FrameEnd call idx=%d words=%u", gOwnIndex, unsigned(recorded));
 	C3D_FrameEnd(0);
+	if (dbgFe <= 16) G3DS_GFX_DIAG("gfx: frameEnd C3D_FrameEnd done next=%d", gOwnIndex ^ 1);
 	gReflHasPass = gReflRecorded;
 	gReflPassSeq = gFrameSeq;
 	gOwnIndex ^= 1; // the GPU reads this buffer now; the next frame is written into the other

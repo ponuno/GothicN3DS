@@ -72,7 +72,7 @@ OG_OBJS      :=
 
 ifeq ($(OPENGOTHIC),1)
 CXXFLAGS += -DG3DS_OPENGOTHIC_RUNTIME
-LDFLAGS  += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc_usable_size -Wl,--wrap=linearAlloc
+LDFLAGS  += -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=malloc_usable_size -Wl,--wrap=memalign -Wl,--wrap=linearAlloc
 LDFLAGS  += -Wl,--wrap=linearFree -Wl,--wrap=linearMemAlign -Wl,--wrap=linearSpaceFree -Wl,--wrap=linearGetSize
 INCLUDES += port/opengothic/src port/opengothic/compat
 
@@ -84,8 +84,8 @@ OG_COMMON_REL := $(filter-out graphics/instancestorage.cpp world/world.cpp,$(OG_
 OG_CPPS += $(addprefix $(BUILD)/og_src/common/,$(OG_COMMON_REL))
 OG_CCS  += $(filter-out %/MmapPosix.cc %/MmapWin32.cc $(patsubst $(TOPDIR)/%,%,$(OG_ZENKIT)/src/Vfs.cc),$(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_ZENKIT)/src/,*.cc)))
 # Use port-side ZenKit VM/script sources for 3DS optimizations.
-OG_CCS  := $(filter-out third_party/OpenGothic/lib/ZenKit/src/DaedalusScript.cc third_party/OpenGothic/lib/ZenKit/src/DaedalusVm.cc third_party/OpenGothic/lib/ZenKit/src/Mesh.cc third_party/OpenGothic/lib/ZenKit/src/world/BspTree.cc third_party/OpenGothic/lib/ZenKit/src/World.cc,$(OG_CCS))
-OG_CCS  += port/opengothic/3ds/zenkit/DaedalusScript.cc port/opengothic/3ds/zenkit/DaedalusVm.cc port/opengothic/3ds/zenkit/Mesh.cc port/opengothic/3ds/zenkit/BspTree.cc port/opengothic/3ds/zenkit/World.cc
+OG_CCS  := $(filter-out third_party/OpenGothic/lib/ZenKit/src/DaedalusScript.cc third_party/OpenGothic/lib/ZenKit/src/DaedalusVm.cc third_party/OpenGothic/lib/ZenKit/src/Mesh.cc third_party/OpenGothic/lib/ZenKit/src/world/BspTree.cc third_party/OpenGothic/lib/ZenKit/src/World.cc third_party/OpenGothic/lib/ZenKit/src/archive/ArchiveBinary.cc,$(OG_CCS))
+OG_CCS  += port/opengothic/3ds/zenkit/DaedalusScript.cc port/opengothic/3ds/zenkit/DaedalusVm.cc port/opengothic/3ds/zenkit/Mesh.cc port/opengothic/3ds/zenkit/BspTree.cc port/opengothic/3ds/zenkit/World.cc port/opengothic/3ds/zenkit/ArchiveBinary.cc
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(wildcard $(OG_ZENKIT)/vendor/libsquish/*.cpp))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletDynamics/,*.cpp))
 OG_CPPS += $(patsubst $(TOPDIR)/%,%,$(call rwildcard,$(OG_DIR)/lib/bullet3/src/BulletCollision/,*.cpp))
@@ -96,6 +96,7 @@ OG_CS   += third_party/OpenGothic/lib/miniz/miniz.c
 
 OG_CPPS += port/opengothic/src/tempest_headless.cpp \
            port/opengothic/src/tempest_port_backend.cpp \
+           port/opengothic/src/og_archolos.cpp \
            port/opengothic/src/pak_vfs.cpp \
            port/opengothic/src/baked_world.cpp \
            port/opengothic/src/baked_model.cpp \
@@ -247,6 +248,8 @@ ifeq ($(OPENGOTHIC),1)
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/aiqueue.h $(OG_SRC)/common/world/aiqueue.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/aiqueue.cpp $(OG_SRC)/common/world/aiqueue.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/collisionzone.h $(OG_SRC)/common/world/collisionzone.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/worldsound.h $(OG_SRC)/common/world/worldsound.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/worldsound.cpp $(OG_SRC)/common/world/worldsound.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/worldobjects.h $(OG_SRC)/common/world/worldobjects.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/world.h $(OG_SRC)/common/world/world.h
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/worldobjects.cpp $(OG_SRC)/common/world/worldobjects.cpp
@@ -275,6 +278,9 @@ ifeq ($(OPENGOTHIC),1)
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/vob.cpp $(OG_SRC)/common/world/objects/vob.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/vobbundle.cpp $(OG_SRC)/common/world/objects/vobbundle.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/item.cpp $(OG_SRC)/common/world/objects/item.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/triggers/cscamera.cpp $(OG_SRC)/common/world/triggers/cscamera.cpp
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/sound.h $(OG_SRC)/common/world/objects/sound.h
+	@cp -p $(TOPDIR)/port/opengothic/3ds/world/objects/sound.cpp $(OG_SRC)/common/world/objects/sound.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/physicmeshshape.cpp $(OG_SRC)/common/physics/physicmeshshape.cpp
 	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/collisionworld.* $(OG_SRC)/common/physics/
 	@cp -p $(TOPDIR)/port/opengothic/3ds/physics/physicvbo.h $(OG_SRC)/common/physics/physicvbo.h

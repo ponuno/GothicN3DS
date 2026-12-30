@@ -7,6 +7,7 @@
 #include "gfx.h"
 #include "lang.h"
 #include "menu.h"
+#include "start_menu.h"
 #include "sky.h"
 #include "ui.h"
 
@@ -31,6 +32,7 @@
 #include "world/objects/npc.h"
 #include "world/world.h"
 #include "g3ds/math.h"
+#include "og_archolos.h"
 #include "sys.h"
 #include "og_diag.h"
 #include "og_collision.h"
@@ -46,10 +48,13 @@
 #include <Tempest/Pixmap>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -58,6 +63,9 @@
 #include <vector>
 
 #ifdef __3DS__
+#include "g3ds/pak.h"
+#include "music.h"
+#include "video.h"
 #include <3ds.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -77,10 +85,128 @@ extern "C" char* fake_heap_end;
 
 static s64 gOgLogT0 = 0;
 static FILE* gOgLogFile = nullptr;
-static char  gOgLogBuf[4096];
-static size_t gOgLogPending = 0;
+static char  gOgLogBuf[16384];
 static LightLock gOgLogLock = 1;
 static thread_local bool gOgLogBusy = false;
+
+// Diagnostic switches (safe defaults for retail play):
+//   debug.txt words: renderlog (detailed flushed trace), syncrender (force
+//   synchronous rendering), renderparallel (force parallel rendering).
+//   flag files: sdmc:/3ds/gothic3ds/render_log.flag / render_sync.flag /
+//   render_parallel.flag; host env: G3DS_OG_RENDER_LOG / G3DS_OG_SYNC_RENDER /
+//   G3DS_OG_PARALLEL_RENDER.
+// The default is chosen below (kOgDefaultParallelRender).
+static const bool kOgDefaultParallelRender = true;
+static bool gOgDiagInit = false;
+static bool gOgTraceEnabled = false;
+static bool gOgForceSyncRender = false;
+static bool gOgForceParallelRender = false;
+
+static bool ogFileExists(const char* path) {
+	FILE* f = std::fopen(path, "rb");
+	if (!f) return false;
+	std::fclose(f);
+	return true;
+}
+
+static bool ogWordIn(const char* text, const char* word) {
+	for (const char* p = text; *p;) {
+		while (*p && !((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9'))) ++p;
+		char w[64];
+		size_t n = 0;
+		while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')) {
+			const char c = (*p >= 'A' && *p <= 'Z') ? char(*p + 32) : *p;
+			if (n + 1 < sizeof(w)) w[n++] = c;
+			++p;
+		}
+		w[n] = 0;
+		if (n && std::strcmp(w, word) == 0) return true;
+	}
+	return false;
+}
+
+static void ogDiagInitFlags() {
+	if (gOgDiagInit) return;
+	gOgDiagInit = true;
+	bool sync = false, parallel = false, trace = false;
+	if (const char* e = std::getenv("G3DS_OG_RENDER_LOG")) {
+		if (e[0] && e[0] != '0') trace = true;
+	}
+	if (const char* e = std::getenv("G3DS_OG_SYNC_RENDER")) {
+		if (e[0] && e[0] != '0') sync = true;
+	}
+	if (const char* e = std::getenv("G3DS_OG_PARALLEL_RENDER")) {
+		if (e[0] && e[0] != '0') parallel = true;
+	}
+#ifdef __3DS__
+	if (FILE* f = std::fopen("sdmc:/3ds/gothic3ds/debug.txt", "rb")) {
+		char text[1024];
+		const size_t n = std::fread(text, 1, sizeof(text) - 1, f);
+		std::fclose(f);
+		text[n] = 0;
+		if (ogWordIn(text, "renderlog") || ogWordIn(text, "rendertrace")) trace = true;
+		if (ogWordIn(text, "syncrender")) sync = true;
+		if (ogWordIn(text, "renderparallel")) parallel = true;
+	}
+	if (ogFileExists("sdmc:/3ds/gothic3ds/render_log.flag")) trace = true;
+	if (ogFileExists("sdmc:/3ds/gothic3ds/render_sync.flag")) sync = true;
+	if (ogFileExists("sdmc:/3ds/gothic3ds/render_parallel.flag")) parallel = true;
+#endif
+	gOgTraceEnabled = trace;
+	gOgForceParallelRender = parallel;
+	gOgForceSyncRender = sync && !parallel;
+}
+
+static void ogTrace(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ogTrace(const char* fmt, ...) {
+	if (!gOgDiagInit) ogDiagInitFlags();
+	if (!gOgTraceEnabled || gOgLogBusy) return;
+	gOgLogBusy = true;
+	char line[768];
+	va_list ap;
+	va_start(ap, fmt);
+	std::vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	LightLock_Lock(&gOgLogLock);
+	if (gOgLogFile == nullptr) {
+		gOgLogFile = std::fopen("sdmc:/3ds/gothic3ds/g3og.log", "a");
+		if (gOgLogFile == nullptr) { LightLock_Unlock(&gOgLogLock); gOgLogBusy = false; return; }
+		std::setvbuf(gOgLogFile, gOgLogBuf, _IOFBF, sizeof(gOgLogBuf));
+	}
+	if (gOgLogT0 == 0) gOgLogT0 = osGetTime();
+	std::fprintf(gOgLogFile, "[%lld] %s\n", (long long)(osGetTime() - gOgLogT0), line);
+	std::fflush(gOgLogFile);
+	LightLock_Unlock(&gOgLogLock);
+	gOgLogBusy = false;
+}
+
+static bool ogLogLineShouldFlush(const char* line) {
+	if (std::strncmp(line, "start:", 6) == 0) return true;
+	if (std::strncmp(line, "start menu:", 11) == 0) return true;
+	if (std::strncmp(line, "video", 5) == 0) return true;
+	if (std::strncmp(line, "mem ", 4) == 0) return true;
+	if (std::strncmp(line, "fbsite ", 7) == 0) return true;
+	if (std::strncmp(line, "run:", 4) == 0 && std::strncmp(line, "run: frame ", 11) != 0) return true;
+	if (std::strncmp(line, "render:", 7) == 0) return true;
+	if (std::strncmp(line, "thread diag:", 12) == 0) return true;
+	if (std::strncmp(line, "alloc:", 6) == 0) return true;
+	if (std::strstr(line, "exception") != nullptr) return true;
+	if (std::strstr(line, " failed:") != nullptr) return true;
+	// The first frames are the ones needed to diagnose startup hangs, and the
+	// perf summaries are written once per 300 frames at most.
+	if (std::strncmp(line, "run.perf", 8) == 0) return true;
+	if (std::strncmp(line, "legacy frame ", 13) == 0) return true;
+	if (std::strncmp(line, "legacy update ", 14) == 0) return true;
+	if (std::strncmp(line, "legacy preload ", 15) == 0) return true;
+	if (std::strncmp(line, "run: frame ", 11) == 0) {
+		int frame = -1;
+		if (std::sscanf(line + 11, "%d", &frame) == 1) {
+			if (frame < 8 || frame == 120 || (frame > 0 && frame % 480 == 0)) return true;
+		}
+	}
+	return gOgTraceEnabled;
+}
+
 static void ogLog3ds(const char* fmt, ...) {
 	if (gOgLogBusy) return;
 	gOgLogBusy = true;
@@ -97,26 +223,77 @@ static void ogLog3ds(const char* fmt, ...) {
 	}
 	if (gOgLogT0 == 0) gOgLogT0 = osGetTime();
 	std::fprintf(gOgLogFile, "[%lld] %s\n", (long long)(osGetTime() - gOgLogT0), line);
-	gOgLogPending += std::strlen(line) + 16;
-	const bool hot = std::strstr(line, "start") != nullptr ||
-	                 std::strstr(line, "run:") != nullptr ||
-	                 std::strstr(line, "mem ") != nullptr ||
-	                 std::strstr(line, "exception") != nullptr ||
-	                 std::strstr(line, "failed") != nullptr ||
-	                 std::strstr(line, "alloc:") != nullptr ||
-	                 std::strstr(line, "runtime.") != nullptr ||
-	                 std::strstr(line, "legacy") != nullptr;
-	if (hot || gOgLogPending >= 4096) {
+	// A synchronous SD flush can cost an entire frame. Let stdio batch
+	// gameplay reports, including counters such as "failed=0".
+	if (ogLogLineShouldFlush(line)) {
 		std::fflush(gOgLogFile);
-		gOgLogPending = 0;
 	}
 	LightLock_Unlock(&gOgLogLock);
 	gOgLogBusy = false;
 }
 #define OG_LOG(...) ogLog3ds(__VA_ARGS__)
 #else
+#ifdef G3DS_RG52
+#define OG_LOG(...) PortEngine::ogDiag(__VA_ARGS__)
+#else
 #define OG_LOG(...) ((void)0)
 #endif
+static inline void ogTrace(const char*, ...) {}
+#endif
+
+// Optional audio archives (KM_Speech*PL.mod, KM_Sound.mod, Sounds*.vdf,
+// KM_Music.mod) live in <game>/audio so the main data.pak stays small.  Expose
+// them in the materialized VFS root's Data/ directory before OpenGothic scans
+// its archives.  Symlinks avoid a second multi-gigabyte copy on the SD card.
+static size_t linkExternalAudioArchives(const std::string& root, const char* pakPath) {
+  if (pakPath == nullptr || *pakPath == '\0') return 0;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path pak = fs::absolute(fs::path(pakPath), ec);
+  if (ec) return 0;
+  const fs::path audioDir = pak.parent_path() / "audio";
+  if (!fs::is_directory(audioDir, ec) || ec) return 0;
+  const fs::path dataDir = fs::path(root) / "Data";
+  fs::create_directories(dataDir, ec);
+  if (ec) return 0;
+  size_t linked = 0;
+  for (fs::directory_iterator it(audioDir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code fileEc;
+    if (!it->is_regular_file(fileEc) || fileEc) {
+      ec.clear();
+      continue;
+    }
+    std::string ext = it->path().extension().string();
+    for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (ext != ".mod" && ext != ".vdf") continue;
+    const fs::path dst = dataDir / it->path().filename();
+#ifdef G3DS_RG52
+    // The score decoder reads this archive directly. Retire only the link
+    // created by older builds, never a regular file in the user's Data tree.
+    if(it->path().filename()=="KM_Music.mod") {
+      if(fs::is_symlink(dst,fileEc) && fs::equivalent(dst,it->path(),fileEc))
+        fs::remove(dst,fileEc);
+      continue;
+    }
+#endif
+    std::error_code linkEc;
+    if (fs::exists(dst, linkEc)) {
+      ++linked;
+      continue;
+    }
+    fs::create_symlink(fs::absolute(it->path(), fileEc), dst, linkEc);
+    if (linkEc) {
+      linkEc.clear();
+      fs::create_hard_link(it->path(), dst, linkEc);
+    }
+    if (linkEc) {
+      linkEc.clear();
+      fs::copy_file(it->path(), dst, fs::copy_options::skip_existing, linkEc);
+    }
+    if (!linkEc) ++linked;
+  }
+  return linked;
+}
 
 #include <new>
 #include <cstdlib>
@@ -223,7 +400,7 @@ void dumpFbSites() {
 // heap cannot serve them. It also lets libctru's linearAlloc allocate its
 // bookkeeping through wrapped malloc even when the main heap is exhausted.
 constexpr std::size_t kTinyMax       = 512;
-constexpr std::size_t kTinyPoolBytes = 192u * 1024u;
+constexpr std::size_t kTinyPoolBytes = 512u * 1024u;
 alignas(16) std::uint8_t gTinyPool[kTinyPoolBytes];
 struct alignas(16) TinyHdr {
 	uint32_t size;
@@ -322,7 +499,7 @@ std::size_t bookSize(void* p) {
 // heap cannot serve them.
 constexpr std::size_t kMidClasses   = 7;
 constexpr std::size_t kMidBlock[kMidClasses] = {64, 128, 256, 512, 1024, 2048, 4096};
-constexpr std::size_t kMidPoolBytes = 256u * 1024u;
+constexpr std::size_t kMidPoolBytes = 4u * 1024u * 1024u;
 alignas(16) std::uint8_t gMidPool[kMidPoolBytes];
 TinyHdr* gMidFree[kMidClasses] = {};
 std::size_t gMidUsed = 0;
@@ -412,6 +589,47 @@ inline bool isOurLinearPtr(void* p) {
 	auto* h = reinterpret_cast<LinAllocHdr*>(linBaseOf(p));
 	return h->magic == kLinAllocMagic;
 }
+
+// libctru's threadCreate allocates the thread stack with newlib memalign,
+// which bypasses the malloc wrappers above. When the 96 MiB ordinary heap is
+// full and fragmented (the big worlds do this), memalign returns NULL even
+// though the linear heap has tens of MiB free. Allocate memalign blocks from
+// our pools/linear heap (never the fragmented ordinary heap) and keep a small
+// header before the aligned pointer so free() can find the raw block. The
+// range check makes reading the prefix safe for ordinary malloc pointers too.
+constexpr uint64_t kMemalignMagic = 0x4D454D414C49474Eull; // "MEMALIGN"
+struct alignas(8) MemalignHdr {
+	uint64_t magic;
+	uintptr_t base;
+	uint32_t size;
+};
+static_assert(sizeof(MemalignHdr) % alignof(MemalignHdr) == 0,
+              "MemalignHdr must keep its 8-byte alignment");
+inline MemalignHdr* memalignHdr(void* p) {
+	if (p == nullptr) return nullptr;
+	const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+	bool inPool = isTinyPtr(p) || isMidPtr(p) || isBookPtr(p);
+	if (!inPool && isLinearPtr(p)) {
+		const uintptr_t lo = reinterpret_cast<uintptr_t>(__ctru_linear_heap);
+		inPool = a >= lo + sizeof(MemalignHdr);
+	}
+	if (!inPool) return nullptr;
+	if (isTinyPtr(p) && a < reinterpret_cast<uintptr_t>(gTinyPool) + sizeof(MemalignHdr)) return nullptr;
+	if (isMidPtr(p) && a < reinterpret_cast<uintptr_t>(gMidPool) + sizeof(MemalignHdr)) return nullptr;
+	if (isBookPtr(p) && a < reinterpret_cast<uintptr_t>(gBookPool) + sizeof(MemalignHdr)) return nullptr;
+	auto* h = reinterpret_cast<MemalignHdr*>(a - sizeof(MemalignHdr));
+	return h->magic == kMemalignMagic ? h : nullptr;
+}
+
+void* memalignRawAlloc(std::size_t sz, void* pc) {
+	void* p = nullptr;
+	if (sz <= kTinyMax) p = tinyAlloc(sz);
+	if (!p && sz <= kMidBlock[kMidClasses - 1] - sizeof(TinyHdr)) p = midAlloc(sz);
+	if (!p) p = linAllocRaw(sz);
+	if (p && isLinearPtr(p) && !isTinyPtr(p) && !isMidPtr(p))
+		reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->site = noteLinFallback(pc, sz);
+	return p;
+}
 void* portAlloc(std::size_t sz, void* pc) {
 	if (sz == 0) sz = 1;
 	void* p = __real_malloc(sz);
@@ -423,6 +641,11 @@ void* portAlloc(std::size_t sz, void* pc) {
 		if (p) reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->site = noteLinFallback(pc, sz);
 	}
 	if (!p && !gLinBusyDepth) {
+		static bool firstFailDumped = false;
+		if (!firstFailDumped) {
+			firstFailDumped = true;
+			dumpFbSites();
+		}
 		ogLog3ds("alloc: fail size=%u pc=%08x lin=%u mid=%u/%u tiny=%u/%u book=%u/%u m32=%u/%u",
 		         unsigned(sz), unsigned(reinterpret_cast<uintptr_t>(pc)), unsigned(linearSpaceFree()),
 		         unsigned(gMidUsed), unsigned(kMidPoolBytes), unsigned(gTinyUsed), unsigned(kTinyPoolBytes),
@@ -479,6 +702,12 @@ extern "C" void* __wrap_calloc(std::size_t n, std::size_t sz) {
 }
 extern "C" void __wrap_free(void* p) {
 	if (!p) return;
+	if (auto* h = memalignHdr(p)) {
+		void* base = reinterpret_cast<void*>(h->base);
+		h->magic = 0;
+		__wrap_free(base);
+		return;
+	}
 	if (isOurLinearPtr(p)) {
 		auto* h = reinterpret_cast<LinAllocHdr*>(linBaseOf(p));
 		const uint32_t site = h->site;
@@ -496,6 +725,14 @@ extern "C" void __wrap_free(void* p) {
 extern "C" void* __wrap_realloc(void* p, std::size_t sz) {
 	if (!p) return __wrap_malloc(sz);
 	if (sz == 0) { __wrap_free(p); return nullptr; }
+	if (auto* h = memalignHdr(p)) {
+		const std::size_t old = h->size;
+		void* np = __wrap_malloc(sz);
+		if (!np) return nullptr;
+		std::memcpy(np, p, old < sz ? old : sz);
+		__wrap_free(p);
+		return np;
+	}
 	if (isOurLinearPtr(p) || isTinyPtr(p) || isMidPtr(p) || isBookPtr(p)) {
 		const std::size_t old = isOurLinearPtr(p)
 		    ? reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size
@@ -517,11 +754,38 @@ extern "C" void* __wrap_realloc(void* p, std::size_t sz) {
 }
 extern "C" std::size_t __wrap_malloc_usable_size(void* p) {
 	if (!p) return 0;
+	if (auto* h = memalignHdr(p)) return h->size;
 	if (isOurLinearPtr(p)) return reinterpret_cast<LinAllocHdr*>(linBaseOf(p))->size;
 	if (isBookPtr(p)) return bookSize(p);
 	if (isMidPtr(p)) return midSize(p);
 	if (isTinyPtr(p)) return tinySize(p);
 	return __real_malloc_usable_size(p);
+}
+extern "C" void* __real_memalign(std::size_t, std::size_t);
+extern "C" void* __wrap_memalign(std::size_t alignment, std::size_t size) {
+	if (alignment < 8) alignment = 8;
+	if ((alignment & (alignment - 1)) != 0 || alignment > (std::size_t(1) << 30)) return nullptr;
+	if (size == 0) size = 1;
+	// Keep normal libc behaviour while the ordinary heap still works (and in
+	// particular before the tiny/mid/linear pools are initialised at startup).
+	if (void* real = __real_memalign(alignment, size)) return real;
+	if (size > std::size_t(-1) - alignment - sizeof(MemalignHdr)) return nullptr;
+	const std::size_t total = size + alignment + sizeof(MemalignHdr);
+	void* raw = memalignRawAlloc(total, __builtin_return_address(0));
+	if (raw == nullptr) {
+		ogLog3ds("alloc: memalign fail align=%u size=%u lin=%u tiny=%u/%u mid=%u/%u",
+		         unsigned(alignment), unsigned(size), unsigned(linearSpaceFree()),
+		         unsigned(gTinyUsed), unsigned(kTinyPoolBytes),
+		         unsigned(gMidUsed), unsigned(kMidPoolBytes));
+		return nullptr;
+	}
+	const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+	const uintptr_t aligned = (base + sizeof(MemalignHdr) + alignment - 1) & ~(uintptr_t(alignment) - 1);
+	auto* h = reinterpret_cast<MemalignHdr*>(aligned - sizeof(MemalignHdr));
+	h->magic = kMemalignMagic;
+	h->base  = base;
+	h->size  = uint32_t(size);
+	return reinterpret_cast<void*>(aligned);
 }
 extern "C" void* __real_linearAlloc(std::size_t);
 extern "C" void* __real_linearMemAlign(std::size_t, std::size_t);
@@ -580,6 +844,9 @@ extern uint32_t gOgDynRayCalls, gOgDynCamRayCalls;
 }
 #endif
 
+#ifdef G3DS_RG52
+#include "../../../platform/rg52/timing.h"
+#endif
 namespace PortEngine {
 
 namespace {
@@ -591,6 +858,14 @@ float wrapDeg(float a) {
 }
 
 void ogDiag(const char* fmt, ...) {
+#if defined(__3DS__) && !defined(G3DS_OG_VERBOSE_PROFILE)
+	// Skip formatting the per-subsystem profiler dumps on retail hardware.
+	// Keep the NPC scheduling checks alongside the main loop's run.perf.
+	if (std::strncmp(fmt, "runtime.", 8) == 0 &&
+	    std::strncmp(fmt, "runtime.bubble ", 15) != 0 &&
+	    std::strncmp(fmt, "runtime.schedule ", 17) != 0)
+		return;
+#endif
 	char buf[512];
 	va_list ap;
 	va_start(ap, fmt);
@@ -653,6 +928,104 @@ void ogDiagMem(const char* tag) {
 #endif
 }
 
+#ifdef __3DS__
+namespace {
+alignas(8) uint8_t gRawThreadStack[0x2000];
+volatile uint32_t gRawThreadRan = 0;
+
+void rawThreadEntry(void*) {
+	gRawThreadRan = 1;
+	__sync_synchronize();
+	svcExitThread();
+}
+
+// Bypasses libctru's memalign so the result is the kernel's verdict alone:
+// 0 means core/priority/thread slots are allowed, 0xD9001BEA means core2
+// was denied by the exheader kernel flags.
+Result rawThreadTest(int core, int prio, uint32_t* ran) {
+	gRawThreadRan = 0;
+	Handle h = 0;
+	u32* top = reinterpret_cast<u32*>(gRawThreadStack + sizeof(gRawThreadStack));
+	Result rc = svcCreateThread(&h, &rawThreadEntry, 0, top, prio, core);
+	if (R_SUCCEEDED(rc)) {
+		(void)svcWaitSynchronization(h, U64_MAX);
+		(void)svcCloseHandle(h);
+	}
+	if (ran) *ran = gRawThreadRan;
+	return rc;
+}
+
+void logThreadCreateFailure(const char* what, int core, int prio, uint32_t stackSize) {
+	bool isNew = false;
+	const Result aptRes = APT_CheckNew3DS(&isNew);
+	s32 curPrio = -1;
+	(void)svcGetThreadPriority(&curPrio, CUR_THREAD_HANDLE);
+	const s32 nCore = isNew ? 4 : 2;
+	u8 pmask[4] = {}, tmask[4] = {};
+	const Result pmRes = svcGetProcessAffinityMask(pmask, CUR_PROCESS_HANDLE, nCore);
+	const Result tmRes = svcGetThreadAffinityMask(tmask, CUR_THREAD_HANDLE, nCore);
+	s32 ideal = -1;
+	const Result idRes = svcGetThreadIdealProcessor(&ideal, CUR_THREAD_HANDLE);
+	u32 raw2Ran = 0, raw0Ran = 0;
+	const Result raw2 = isNew ? rawThreadTest(2, prio, &raw2Ran) : Result(0);
+	const Result raw0 = rawThreadTest(0, prio, &raw0Ran);
+	const struct mallinfo mi = mallinfo();
+	const char* brk = static_cast<const char*>(sbrk(0));
+	ogDiag("%s failed: core=%d stack=%u prio=0x%02x curPrio=0x%02x new3ds=%d apt=%08x",
+	       what, core, unsigned(stackSize), unsigned(prio), unsigned(curPrio),
+	       isNew ? 1 : 0, unsigned(aptRes));
+	ogDiag("thread diag: pmask=%02x,%02x,%02x,%02x(%08x) tmask=%02x,%02x,%02x,%02x(%08x) ideal=%d(%08x)",
+	       pmask[0], pmask[1], pmask[2], pmask[3], unsigned(pmRes),
+	       tmask[0], tmask[1], tmask[2], tmask[3], unsigned(tmRes),
+	       int(ideal), unsigned(idRes));
+	ogDiag("thread diag: raw svcCreateThread(core2)=%08x ran=%u core0=%08x ran=%u heap=%u/%u free=%u ord=%u lin=%u/%u",
+	       isNew ? unsigned(raw2) : 0xFFFFFFFFu, unsigned(raw2Ran),
+	       unsigned(raw0), unsigned(raw0Ran),
+	       unsigned(brk - fake_heap_start), unsigned(fake_heap_end - fake_heap_start),
+	       unsigned(mi.fordblks), unsigned(mi.ordblks),
+	       unsigned(linearSpaceFree()), unsigned(__ctru_linear_heap_size));
+	if (isNew) {
+		if (R_SUCCEEDED(raw2))
+			ogDiag("thread diag: core2 SVC allowed -> failure is libctru/stack allocation, not exheader flag 0x2000");
+		else if (unsigned(raw2) == 0xD9001BEAu)
+			ogDiag("thread diag: core2 denied by kernel (0xD9001BEA): exheader kernel flag 0x2000 missing/inactive");
+		else
+			ogDiag("thread diag: core2 svcCreateThread error %08x", unsigned(raw2));
+	}
+}
+} // namespace
+#endif
+
+namespace {
+
+#ifdef __3DS__
+std::string siblingPakPath(std::string_view pakPath, const char* file) {
+	if (pakPath.empty() || file == nullptr || !*file) return {};
+	std::string p(pakPath);
+	const size_t slash = p.find_last_of("/\\");
+	const std::string dir = slash == std::string::npos ? std::string() : p.substr(0, slash + 1);
+	const std::string candidate = dir + file;
+	std::error_code ec;
+	if (std::filesystem::exists(candidate, ec) && !ec) return candidate;
+	return {};
+}
+
+// "ARCHOLOS_MAINLAND.ZEN" -> "archolos_mainland" (the Legacy world/<name>
+// asset name used by the baked music zones).
+std::string legacyWorldAsset(std::string_view world) {
+	std::string_view base = world;
+	const size_t slash = base.find_last_of("/\\");
+	if (slash != std::string_view::npos) base = base.substr(slash + 1);
+	const size_t dot = base.rfind('.');
+	if (dot != std::string_view::npos) base = base.substr(0, dot);
+	std::string out(base);
+	for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return out;
+}
+#endif
+
+} // namespace
+
 struct OpenGothicRuntime::Impl {
 	std::string tempDir;
 	bool ownsTempDir = false;
@@ -671,6 +1044,26 @@ struct OpenGothicRuntime::Impl {
 	std::unique_ptr<Shaders> shaders;
 	std::unique_ptr<Gothic> gothic;
 	std::unique_ptr<GameMusic> music;
+#ifdef __3DS__
+	// OpenGothic's GameMusic plays DirectMusic .sgt segments and its producer
+	// is not mixed by the 3DS Tempest adapter; Archolos 2.0 ships .OGA tracks in
+	// music.pak.  The port's Legacy g3::Music reads exactly that archive and
+	// uses the platform AudioOut, so the runtime drives it for 2.0 zone music
+	// and MUSIC_OVERRIDETRACK as well.
+	std::unique_ptr<g3::Music> legacyMusic;
+	std::unique_ptr<g3::Pak> musicZonePakA;
+	std::unique_ptr<g3::Pak> musicZonePakB;
+	std::string legacyMusicWorld;
+	std::unique_ptr<g3::VideoPlayer> videoPlayer;
+#endif
+	bool videoPlaying = false;
+	bool videoReturnsToMenu = false;
+	bool pendingVideoPlay = false;
+	std::string pendingVideoName;
+	double videoFallbackMs = 0.0;
+	double videoFallbackDurationMs = 0.0;
+	float videoHold = 0.0f;
+	uint64_t lastMusicOverrideSerial = 0;
 	std::unique_ptr<KeyCodec> keyCodec;
 	std::unique_ptr<InventoryMenu> inventory;
 	std::unique_ptr<DialogMenu> dialogs;
@@ -681,6 +1074,11 @@ struct OpenGothicRuntime::Impl {
 	OpenGothicPresenter presenter;
 	std::unique_ptr<LegacyScene> legacy;
 	std::string legacyPak;
+#ifdef __3DS__
+	// Legacy chunks are preloaded on the first render call, after the first
+	// tick has released the startup collision cache (see ensureLegacyPreloaded).
+	bool legacyPreloadPending = false;
+#endif
 	std::string collisionDir;
 	bool legacyWanted = true;
 	g3::Settings settings;
@@ -690,21 +1088,27 @@ struct OpenGothicRuntime::Impl {
 	LegacyFrameSnapshot renderFrames[2];
 	g3::Ui renderUi[2];
 	Thread renderThread = nullptr;
-	std::mutex renderMutex;
-	std::condition_variable renderCv;
-	bool renderThreadRunning = false;
-	bool renderQuit = false;
-	bool renderReady = false;
-	int  renderPendingIdx = 0;
-	uint64_t renderPendingSeq = 0;
-	uint8_t renderPendingFrameId = 0;
-	uint64_t renderSeq = 0;
-	uint64_t renderDone = 0;
-	bool renderFailed = false;
-	float renderLastFrameMs = 0.f;
+	// Handshake with the render thread: libctru LightLock + polled flags.
+	// libctru's CondVar/LightEvent path is avoided here on purpose: it also
+	// gives explicit timeouts and a stage a watchdog/log can report.
+	LightLock renderLock = 1;
+	volatile bool renderThreadRunning = false;
+	volatile bool renderThreadDisabled = false;
+	volatile bool renderThreadHung = false;
+	volatile bool renderQuit = false;
+	volatile bool renderReady = false;
+	volatile int  renderPendingIdx = 0;
+	volatile uint64_t renderPendingSeq = 0;
+	volatile uint8_t renderPendingFrameId = 0;
+	volatile uint64_t renderSeq = 0;
+	volatile uint64_t renderDone = 0;
+	volatile bool renderFailed = false;
+	volatile float renderLastFrameMs = 0.f;
+	volatile uint32_t renderBeat = 0;
+	volatile const char* renderStage = "idle";
 	uint32_t renderLegacyLogFrames = 0;
 	bool parallelProbeDone = false;
-	bool parallelSupported = false;
+	bool parallelProbeOk = false;
 	struct CoreProbe {
 		volatile uint32_t ready = 0, go = 0, done = 0;
 		uint64_t t0 = 0, t1 = 0;
@@ -727,10 +1131,13 @@ struct OpenGothicRuntime::Impl {
 		CoreProbe p;
 		bool isNew = false;
 		const Result aptRes = APT_CheckNew3DS(&isNew);
+		if (!isNew) {
+			ogDiag("render: core probe skipped (new3ds=0 apt=%08x)", unsigned(aptRes));
+			return false;
+		}
 		Thread th = threadCreate(&Impl::coreProbeThread, &p, 0x4000, 0x30, 2, false);
 		if (th == nullptr) {
-			ogDiag("render: core probe threadCreate(core2) failed (new3ds=%d apt=%08x); staying synchronous",
-			       isNew ? 1 : 0, unsigned(aptRes));
+			logThreadCreateFailure("render: core probe threadCreate(core2)", 2, 0x30, 0x4000);
 			return false;
 		}
 		for (uint32_t i = 0; i < 100000u && !p.ready; ++i) svcSleepThread(1000);
@@ -760,15 +1167,31 @@ struct OpenGothicRuntime::Impl {
 	}
 #endif
 	bool menuOpen = false;
+	g3::StartMenu startMenu;
+	bool startMenuActive = false;
+	bool startMenuLoaded = false;
+	bool swallowMenuButtons = false;
+	bool creditsFromStartMenu = false;
+	std::string startMenuToast;
+	float startMenuToastTime = 0.0f;
 	std::string settingsPath;
 	std::string saveDir;
 	std::string menuMessage;
+	std::string lastSaveError;
+	std::array<g3::SaveInfo, g3::SAVE_ALL> saveSlots {};
+	std::array<std::string, g3::SAVE_ALL> saveSlotReasons {};
+	std::array<bool, g3::SAVE_ALL> saveSlotCompatible {};
+	g3::SaveMenuView saveMenuView {};
+	bool hasPendingSave = false;
+	bool hasPendingLoad = false;
+	std::string pendingSaveSlot, pendingSaveName, pendingLoadSlot;
 
 	uint32_t width = 400, height = 240;
 	float fpsElapsed = 0, displayedFps = 0;
 	unsigned fpsFrames = 0;
 	bool active = false;
 	uint32_t prevButtons = 0;
+	std::vector<int> dmaActiveKeys;
 	// Legacy-style control state (see tick): synthetic key presses for the
 	// D-pad combos, analog axes held as OpenGothic actions and the ZR target lock.
 	bool synthAction = false, synthLeft = false, synthRight = false, synthForward = false, synthBack = false;
@@ -780,6 +1203,8 @@ struct OpenGothicRuntime::Impl {
 	bool pendingFocusToggle = false;
 	float lookIdle = 10.0f;
 	std::string cachedWorld;
+	std::string cachedWorldDisplay;
+	std::string cachedVersion;
 	uint32_t cachedNpcs = 0;
 	bool cachedHero = false;
 
@@ -791,7 +1216,105 @@ struct OpenGothicRuntime::Impl {
 		lockWorld = nullptr;
 		targetFlickArmed = true;
 		pendingFocusToggle = false;
-		lookIdle = 10.0f;
+		prevButtons = 0;
+	}
+
+	bool isArcholos2Session() const {
+		if (!gothic) return false;
+		GameSession* sess = gothic->gameSession();
+		if (sess == nullptr) return false;
+		GameScript* script = sess->script();
+		return script != nullptr && g3::og::archolosIsArcholos2(script);
+	}
+
+	void drawMenuOverlayLines(g3::Ui& ui) const {
+		if (menu.page() == g3::Menu::PAGE_MAIN && portUi && portUi->hasCreditsAssets())
+			ui.text(g3::gfx::SCREEN_W / 2, 0, "X: Credits", 0xE8C77AFFu, g3::ui::TEXT, g3::ui::CENTER);
+		if (menu.page() == g3::Menu::PAGE_GAME && isArcholos2Session()) {
+			const g3::og::HardcoreMode mode = g3::og::readHardcoreModeFromSettings();
+			char line[96];
+			std::snprintf(line, sizeof(line), "Hardcore: %s  [X]", g3::og::hardcoreModeName(mode));
+			ui.text(g3::gfx::SCREEN_W / 2, 0, line, 0xE8C77AFFu, g3::ui::TEXT, g3::ui::CENTER);
+		}
+	}
+
+	static int parseArcholosKeyCode(std::string_view s) {
+		if (s.size() < 4) return 0;
+		int code = 0;
+		for (size_t i = 0; i < 4; ++i) {
+			const char c = s[i];
+			int v = 0;
+			if (c >= '0' && c <= '9') v = c - '0';
+			else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+			else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+			else return 0;
+			code = (code << 4) | v;
+		}
+		return code;
+	}
+
+	// Archolos 2.0 GAME_KEYEVENT / MEM_KeyState: keep the set of key codes
+	// currently held (from [KEYS]) and send both press and release events.
+	void updateArcholosKeyState(Gothic& g, uint32_t cur, bool active) {
+		GameSession* sess = g.gameSession();
+		GameScript* script = sess != nullptr ? sess->script() : nullptr;
+		if (script == nullptr) {
+			dmaActiveKeys.clear();
+			return;
+		}
+		std::vector<int> codes;
+		auto add = [&](const char* name) {
+			const int code = parseArcholosKeyCode(Gothic::settingsGetS("KEYS", name));
+			if (code > 0 && std::find(codes.begin(), codes.end(), code) == codes.end())
+				codes.push_back(code);
+		};
+		if (active) {
+			const bool zl = (cur & OGButton_Cycle) != 0;
+			const bool zr = (cur & OGButton_Focus) != 0;
+			if (cur & OGButton_Forward) add("keyUp");
+			if (cur & OGButton_Back) add("keyDown");
+			if (cur & OGButton_Left) add("keyStrafeLeft");
+			if (cur & OGButton_Right) add("keyStrafeRight");
+			if (cur & OGButton_RotateL) add("keyLeft");
+			if (cur & OGButton_RotateR) add("keyRight");
+			if (cur & OGButton_Jump) add("keySMove");
+			if (cur & OGButton_Action) add("keyAction");
+			if (cur & OGButton_Weapon) add("keyWeapon");
+			if (cur & OGButton_Parade) add("keyParade");
+			if (cur & OGButton_Walk) add("keySlow");
+			if (cur & OGButton_Sneak) add("keySneak");
+			if (cur & OGButton_ActionLeft) add("keyActionLeft");
+			if (cur & OGButton_ActionRight) add("keyActionRight");
+			if (cur & OGButton_LookBack) add("keyLook");
+			if (cur & OGButton_FirstPerson) add("keyLookFP");
+			if (cur & OGButton_DpadUp) {
+				if (zr) add("keyAttackSummon");
+				else if (zl) add("keyAmbientVobs");
+				else if ((cur & OGButton_Action) == 0) add("keyTorch");
+			}
+			if (cur & OGButton_DpadDown) {
+				if (zr) add("keyAcrobatic");
+			}
+			if (cur & OGButton_DpadLeft) {
+				if (zr) add("keyKillSummon");
+				else add("keyLeft");
+			}
+			if (cur & OGButton_DpadRight) {
+				if (zr) add("keyPassiveSummon");
+				else add("keyRight");
+			}
+		}
+		for (int code : dmaActiveKeys) {
+			if (std::find(codes.begin(), codes.end(), code) == codes.end())
+				script->dmaKeyState(code, false);
+		}
+		for (int code : codes) {
+			if (std::find(dmaActiveKeys.begin(), dmaActiveKeys.end(), code) == dmaActiveKeys.end()) {
+				script->dmaKeyState(code, true);
+				script->dmaKey(code);
+			}
+		}
+		dmaActiveKeys = std::move(codes);
 	}
 
 	void cycleWeapon(Gothic& g) {
@@ -870,10 +1393,13 @@ struct OpenGothicRuntime::Impl {
 			Npc* best = nullptr;
 			float bestScore = 1e9f;
 			const uint32_t count = w->npcCount();
+	// Archolos 2.0 C_CANFOCUSNPC: filter NPC-targeted target selection too.
 			for (uint32_t i = 0; i < count; ++i) {
 				Npc* n = w->npcById(i);
 				if (n == nullptr || n == pl || n == except || n->isPlayer() || n->isDown()) continue;
 				if (pl->isEnemy(*n) != wantEnemy) continue;
+				if (!g3::og::isValidSpellTargetForPlayer(*pl, *n)) continue;
+				if (!w->script().dmaCanFocusNpc(*n, pl->weaponState() != WeaponState::NoWeapon)) continue;
 				const Tempest::Vec3 d = n->position() - p0;
 				if (std::fabs(d.y) > 300.0f) continue;
 				const float dist2 = d.x * d.x + d.z * d.z;
@@ -903,6 +1429,8 @@ struct OpenGothicRuntime::Impl {
 		for (uint32_t i = 0; i < count; ++i) {
 			Npc* n = w->npcById(i);
 			if (n == nullptr || n == pl || n == lockedTarget || n->isPlayer() || n->isDown()) continue;
+			if (!g3::og::isValidSpellTargetForPlayer(*pl, *n)) continue;
+			if (!g3::og::archolosCanFocusNpc(&w->script(), *n)) continue;
 			const Tempest::Vec3 d = n->position() - p0;
 			const float dist2 = d.x * d.x + d.y * d.y + d.z * d.z;
 			if (dist2 > 2500.0f * 2500.0f) continue;
@@ -926,7 +1454,9 @@ struct OpenGothicRuntime::Impl {
 		Npc* target = pickTarget(w, pl);
 		if (target == nullptr) {
 			Focus f = playerControl ? playerControl->focus() : Focus{};
-			if (f.npc != nullptr && f.npc != pl && !f.npc->isDown()) {
+			if (f.npc != nullptr && f.npc != pl && !f.npc->isDown() &&
+			    g3::og::isValidSpellTargetForPlayer(*pl, *f.npc) &&
+			    w->script().dmaCanFocusNpc(*f.npc, pl->weaponState() != WeaponState::NoWeapon)) {
 				const Tempest::Vec3 d = f.npc->position() - pl->position();
 				if (d.x * d.x + d.y * d.y + d.z * d.z <= 2500.0f * 2500.0f) target = f.npc;
 			}
@@ -949,6 +1479,8 @@ struct OpenGothicRuntime::Impl {
 				const Tempest::Vec3 d = lockedTarget->position() - pl->position();
 				valid = d.x * d.x + d.y * d.y + d.z * d.z <= 2500.0f * 2500.0f;
 			}
+			if (valid) valid = g3::og::isValidSpellTargetForPlayer(*pl, *lockedTarget);
+			if (valid) valid = w->script().dmaCanFocusNpc(*lockedTarget, pl->weaponState() != WeaponState::NoWeapon);
 			if (!valid) lockedTarget = nullptr;
 		}
 		if (lockedTarget == nullptr) return;
@@ -1140,16 +1672,372 @@ struct OpenGothicRuntime::Impl {
 	}
 #endif
 
+	std::string contentVersionLabel() const {
+		if (!gothic) return {};
+		GameSession* sess = gothic->gameSession();
+		GameScript* script = sess != nullptr ? sess->script() : nullptr;
+		if (script == nullptr) return cachedVersion;
+		auto& vm = script->getVm();
+		std::string v = g3::og::vmSymbolString(vm, "GAME_VERSION_NAME");
+		if (!v.empty()) return v;
+		// Fallback for a stripped DAT: derive the mod version from the profile.
+		const g3::og::ContentProfile profile =
+		    g3::og::detectContentProfile(vm, int(gothic->version().game));
+		if (profile == g3::og::ContentProfile::Archolos2) return "v2.0";
+		if (profile == g3::og::ContentProfile::Archolos1) return "v1.2.11";
+		return cachedVersion;
+	}
+
+	void updateWorldDisplayName() {
+		cachedVersion.clear();
+		if (!gothic) {
+			cachedWorldDisplay.clear();
+			return;
+		}
+		GameSession* sess = gothic->gameSession();
+		GameScript* script = sess != nullptr ? sess->script() : nullptr;
+		if (script != nullptr) {
+			auto& vm = script->getVm();
+			cachedVersion = g3::og::vmSymbolString(vm, "GAME_VERSION_NAME");
+			if (cachedVersion.empty()) {
+				const g3::og::ContentProfile profile =
+				    g3::og::detectContentProfile(vm, int(gothic->version().game));
+				if (profile == g3::og::ContentProfile::Archolos2) cachedVersion = "v2.0";
+				else if (profile == g3::og::ContentProfile::Archolos1) cachedVersion = "v1.2.11";
+			}
+		}
+		World* w = gothic->world();
+		if (w == nullptr) {
+			cachedWorldDisplay.clear();
+			return;
+		}
+		// GETWORLDNAME is only a display name (localized zone/level name);
+		// cachedWorld stays the technical world name used for loading and
+		// LegacyScene probing.
+		cachedWorldDisplay = script != nullptr ? script->dmaSaveWorldName(w->name()) : std::string(w->name());
+		if (cachedWorldDisplay.empty()) cachedWorldDisplay = std::string(w->name());
+	}
+
+	std::string menuStatusLine() const {
+		const std::string& worldLabel = cachedWorldDisplay.empty() ? cachedWorld : cachedWorldDisplay;
+		const std::string ver = contentVersionLabel();
+		std::string out = worldLabel.empty() ? "OpenGothic" : worldLabel;
+		if (!ver.empty()) {
+			if (!out.empty()) out += "  ";
+			out += ver;
+		}
+		return out;
+	}
+
 	void refreshWorldInfo() {
 		cachedWorld.clear();
+		cachedWorldDisplay.clear();
+		cachedVersion.clear();
 		cachedNpcs = 0;
 		cachedHero = false;
+		prevButtons = 0;
 		if (!gothic) return;
 		if (World* w = gothic->world()) {
 			cachedWorld = std::string(w->name());
+			updateWorldDisplayName();
 			cachedNpcs = w->npcCount();
 		}
 		cachedHero = gothic->player() != nullptr;
+	}
+
+	void openStartMenu() {
+		menu.close();
+		menuOpen = false;
+		menuMessage.clear();
+		lastSaveError.clear();
+		if (!startMenuLoaded) {
+			g3::Pak* pak = portUi ? portUi->pak() : nullptr;
+			if (pak != nullptr) startMenu.load(*pak, true);
+			startMenuLoaded = true;
+		}
+		refreshSaveSlots();
+		const bool canContinue =
+		    saveSlots[0].used && saveSlots[0].readable && saveSlotCompatible[0];
+		startMenu.open(canContinue);
+		startMenuActive = true;
+		videoReturnsToMenu = false;
+		startMenuToast.clear();
+		startMenuToastTime = 0.0f;
+		swallowMenuButtons = false;
+		prevButtons = 0;
+		OG_LOG("start menu: active items=%d script=%d background=%d frame=%d continue=%d",
+		       startMenu.count(), int(startMenu.fromScript()), int(startMenu.hasBackground()),
+		       int(startMenu.hasFrame()), int(canContinue));
+	}
+
+	void closeStartMenu() {
+		if (!startMenuActive) return;
+		startMenuActive = false;
+		videoReturnsToMenu = false;
+		menu.close();
+		menuOpen = false;
+		menuMessage.clear();
+		startMenu.close();
+		startMenu.release();
+		startMenuLoaded = false;
+		startMenuToast.clear();
+		startMenuToastTime = 0.0f;
+		swallowMenuButtons = true;
+#ifdef __3DS__
+		if (legacyMusic) legacyMusic->setSystemTheme(nullptr);
+#endif
+		OG_LOG("start menu: closed");
+	}
+
+	// ---- video playback / subtitles -----------------------------------
+	bool playVideosSetting() const {
+		return g3::og::parsePlayVideosSetting(Gothic::settingsGetS("GAME", "playVideos"));
+	}
+
+	void onVideoSignal(std::string_view name) {
+		if (!playVideosSetting()) {
+			OG_LOG("video skipped (GAME.playVideos=0): %.*s", int(name.size()), name.data());
+			return;
+		}
+		pendingVideoName = std::string(name);
+		pendingVideoPlay = true;
+	}
+
+	bool startVideoPlayback(const std::string& name) {
+		if (!playVideosSetting()) return false;
+#ifdef __3DS__
+		if (videoPlayer && videoPlayer->ready() && videoPlayer->has(name.c_str())) {
+			const float vol = std::clamp(float(std::max(settings.musicVolume, settings.voiceVolume)) / 10.0f,
+			                             0.0f, 1.0f);
+			videoPlayer->setVolume(vol);
+			if (videoPlayer->start(name.c_str())) {
+				videoPlaying = true;
+				videoHold = 0.5f;
+				videoFallbackMs = 0.0;
+				videoFallbackDurationMs = 0.0;
+				if (portUi) portUi->startVideoOverlay(name);
+				if (legacyMusic) legacyMusic->suspend(true);
+				OG_LOG("video start: %s", name.c_str());
+				return true;
+			}
+		}
+		OG_LOG("video unavailable: %s", name.c_str());
+		return false;
+#else
+		if (portUi) {
+			portUi->startVideoOverlay(name);
+			const uint32_t dur = portUi->videoSubtitleDurationMs();
+			if (dur > 0) {
+				videoPlaying = true;
+				videoHold = 0.5f;
+				videoFallbackMs = 0.0;
+				videoFallbackDurationMs = double(dur) + 500.0;
+				OG_LOG("video fallback overlay: %s", name.c_str());
+				return true;
+			}
+			portUi->stopVideoOverlay();
+		}
+		return false;
+#endif
+	}
+
+	void stopVideoPlayback() {
+		if (!videoPlaying) return;
+		videoPlaying = false;
+		videoHold = 0.0f;
+		videoFallbackMs = 0.0;
+		videoFallbackDurationMs = 0.0;
+#ifdef __3DS__
+		if (videoPlayer) videoPlayer->stop();
+		if (legacyMusic) legacyMusic->suspend(false);
+#endif
+		if (portUi) portUi->stopVideoOverlay();
+	}
+
+#ifdef __3DS__
+	void initVideoPlayer(const char* pakPath, const char* legacyPath) {
+		if (videoPlayer) {
+			videoPlayer->shutdown();
+			videoPlayer.reset();
+		}
+		std::string vpath = siblingPakPath(pakPath, "video.pak");
+		if (vpath.empty()) vpath = siblingPakPath(legacyPath, "video.pak");
+		if (vpath.empty()) {
+			OG_LOG("video: video.pak not found");
+			return;
+		}
+		auto vp = std::make_unique<g3::VideoPlayer>();
+		if (vp->init(vpath.c_str(), PortEngine::audioOut())) {
+			videoPlayer = std::move(vp);
+			OG_LOG("video: %s ok", vpath.c_str());
+		} else {
+			OG_LOG("video: %s init failed", vpath.c_str());
+		}
+	}
+
+	void initLegacyMusicBackend(const char* pakPath, const char* legacyPath) {
+		legacyMusic.reset();
+		musicZonePakA.reset();
+		musicZonePakB.reset();
+		legacyMusicWorld.clear();
+		lastMusicOverrideSerial = 0;
+		std::string mp = siblingPakPath(pakPath, "music.pak");
+		if (mp.empty()) mp = siblingPakPath(legacyPath, "music.pak");
+		if (mp.empty()) {
+			OG_LOG("music: music.pak not found");
+			return;
+		}
+		auto openPak = [](const char* path) -> std::unique_ptr<g3::Pak> {
+			if (path == nullptr || !*path) return nullptr;
+			auto p = std::make_unique<g3::Pak>();
+			if (p->open(path)) return p;
+			return nullptr;
+		};
+		musicZonePakA = openPak(pakPath);
+		if (legacyPath != nullptr && pakPath != nullptr && std::strcmp(legacyPath, pakPath) != 0)
+			musicZonePakB = openPak(legacyPath);
+		auto m = std::make_unique<g3::Music>();
+		if (m->init(mp.c_str(), nullptr, PortEngine::audioOut(), true)) {
+			m->setVolume(std::clamp(float(settings.musicVolume) / 10.0f, 0.0f, 1.0f));
+			legacyMusic = std::move(m);
+			OG_LOG("music: %s ok (legacy g3::Music backend)", mp.c_str());
+		} else {
+			OG_LOG("music: %s init failed", mp.c_str());
+		}
+	}
+
+	void updateLegacyMusic(float dt, Gothic& g) {
+		if (!legacyMusic) return;
+		const g3::og::MusicOverrideCommand ov = g3::og::musicOverrideSnapshot();
+		if (ov.serial != lastMusicOverrideSerial) {
+			lastMusicOverrideSerial = ov.serial;
+			if (ov.active) {
+				const std::string stem = g3::og::musicTrackStem(ov.trackFile, ov.trackName);
+				if (!stem.empty()) {
+					legacyMusic->setSystemTheme(stem.c_str());
+					OG_LOG("music override: %s (%s) -> %s", ov.trackName.c_str(), ov.trackFile.c_str(),
+					       stem.c_str());
+				} else {
+					legacyMusic->setSystemTheme(nullptr);
+					OG_LOG("music override unresolved: %s (%s)", ov.trackName.c_str(), ov.trackFile.c_str());
+				}
+			} else {
+				legacyMusic->setSystemTheme(nullptr);
+				OG_LOG("music override disabled");
+			}
+		}
+
+		GameSession* sess = g.gameSession();
+		World* w = g.world();
+		const std::string asset = legacyWorldAsset(w != nullptr ? std::string_view(w->name()) : std::string_view(cachedWorld));
+		if (!asset.empty() && asset != legacyMusicWorld) {
+			const std::string entry = "world/" + asset + "/music";
+			g3::Pak* use = nullptr;
+			if (musicZonePakA && musicZonePakA->find(entry.c_str())) use = musicZonePakA.get();
+			else if (musicZonePakB && musicZonePakB->find(entry.c_str())) use = musicZonePakB.get();
+			else if (musicZonePakA) use = musicZonePakA.get();
+			else if (musicZonePakB) use = musicZonePakB.get();
+			if (use) legacyMusic->enterWorld(*use, asset.c_str());
+			legacyMusicWorld = asset;
+		}
+
+		legacyMusic->setVolume(std::clamp(float(settings.musicVolume) / 10.0f, 0.0f, 1.0f));
+		float hours = 12.0f;
+		if (sess != nullptr) {
+			const gtime t = sess->time();
+			hours = float(t.hour()) + float(t.minute()) / 60.0f;
+		}
+		g3::Vec3 pos {};
+		if (Camera* cam = g.camera()) {
+			const Camera::ListenerPos lp = cam->listenerPosition();
+			pos.x = lp.pos.x;
+			pos.y = lp.pos.y;
+			pos.z = lp.pos.z;
+		}
+		legacyMusic->update(dt, pos, hours, g3::MUSIC_CALM);
+	}
+
+	void drawVideoFrame(g3::Ui& ui) {
+		const int W = 400, H = 240;
+		ui.rect(0, 0, W, H, 0x000000FFu);
+		if (!videoPlayer) return;
+		g3::gfx::Texture* t = videoPlayer->texture();
+		if (t == nullptr) return;
+		const int vw = int(videoPlayer->width());
+		const int vh = int(videoPlayer->height());
+		if (vw <= 0 || vh <= 0) return;
+		const float s = std::min(float(W) / float(vw), float(H) / float(vh));
+		const int dw = std::max(1, int(float(vw) * s));
+		const int dh = std::max(1, int(float(vh) * s));
+		const int x0 = (W - dw) / 2, y0 = (H - dh) / 2;
+		ui.picture(t, vw, vh, x0, y0, x0 + dw, y0 + dh, 0xFFFFFFFFu);
+	}
+#else
+	void drawVideoFrame(g3::Ui& ui) {
+		const int W = 400, H = 240;
+		ui.rect(0, 0, W, H, 0x000000FFu);
+	}
+#endif
+
+	// Draws the full-screen overlays that replace the world: the Legacy start
+	// menu (options/load pages above its startscreen) and videos. Mirrors the
+	// Legacy App::renderStartMenu/renderVideo path: a blank frame, no world.
+	bool renderOverlayOnly(uint8_t frameId) {
+		(void)frameId;
+		try {
+			if (!ui.ready()) return true;
+			g3::gfx::FrameDesc fd {};
+			fd.view = g3::viewLH(g3::Vec3 {0, 0, 0}, 0, 0);
+			fd.fovY = 1.0472f;
+			fd.zNear = 10.0f;
+			fd.zFar = 1000.0f;
+			fd.fogStart = 900.0f;
+			fd.fogEnd = 1000.0f;
+			fd.dayLight[0] = fd.dayLight[1] = fd.dayLight[2] = 1.0f;
+			const auto drawScreen = [&]() {
+				g3::gfx::setPass(g3::gfx::PASS_SKY);
+				if (!ui.ready()) return;
+				if (portUi && portUi->creditsActive()) {
+					if (gothic) portUi->drawTop(ui, *gothic);
+				} else if (videoPlaying) {
+					drawVideoFrame(ui);
+					if (portUi && gothic) portUi->drawTop(ui, *gothic);
+				} else if (startMenuActive) {
+					startMenu.drawBackground(ui);
+					if (menuOpen) {
+						fillSaveMenuView(saveMenuView);
+						menu.draw(ui, settings, nullptr,
+						          menuMessage.empty() ? nullptr : menuMessage.c_str(), &saveMenuView);
+						drawMenuOverlayLines(ui);
+					} else {
+						const std::string ver = contentVersionLabel();
+						startMenu.draw(ui, ver.empty() ? nullptr : ver.c_str());
+						if (startMenuToastTime > 0.0f && !startMenuToast.empty()) {
+							const int W = g3::gfx::SCREEN_W;
+							const int w = ui.measure(startMenuToast.c_str()) + 16;
+							const int h = g3::Ui::lineHeight(g3::ui::TEXT);
+							ui.rect(W / 2 - w / 2, 4, W / 2 + w / 2, 6 + h, 0x000000A0u);
+							ui.text(W / 2, 5, startMenuToast.c_str(), g3::ui::WHITE, g3::ui::TEXT, g3::ui::CENTER);
+						}
+					}
+				}
+				ui.flush();
+			};
+			g3::gfx::frameBegin(fd);
+			drawScreen();
+			if (g3::gfx::stereoActive()) {
+				g3::gfx::eyeBegin(fd);
+				drawScreen();
+			}
+			g3::gfx::frameEnd();
+			return true;
+		} catch (const std::exception& e) {
+			ogDiag("runtime overlay render exception: %s", e.what());
+			return false;
+		} catch (...) {
+			ogDiag("runtime overlay render exception: unknown");
+			return false;
+		}
 	}
 
 	std::string slotPath(std::string_view slot) const {
@@ -1160,6 +2048,159 @@ struct OpenGothicRuntime::Impl {
 		}
 		if (slot.find("..") != std::string_view::npos) return {};
 		return (std::filesystem::path(saveDir) / std::string(slot)).string();
+	}
+
+	static std::string slotFileName(int slot) {
+		if (slot == 0) return "save_slot_0.sav";
+		if (slot > 0 && slot <= g3::SAVE_SLOTS)
+			return "save_slot_" + std::to_string(slot) + ".sav";
+		return {};
+	}
+
+	void currentContentState(g3::og::ContentProfile& profile, int& gameVersion,
+	                         bool& hardcore, bool& initialHardcore) const {
+		profile = g3::og::ContentProfile::Unknown;
+		gameVersion = 0;
+		hardcore = initialHardcore = false;
+		const int game = gothic ? int(gothic->version().game) : 2;
+		GameScript* script = nullptr;
+		if (gothic) {
+			if (GameSession* sess = gothic->gameSession())
+				script = sess->script();
+		}
+		if (script != nullptr) {
+			auto& vm = script->getVm();
+			profile = g3::og::detectContentProfile(vm, game);
+			gameVersion = g3::og::vmSymbolInt(vm, "GAME_VERSION", 0);
+			hardcore = g3::og::vmSymbolInt(vm, "HARDCORE", 0) != 0;
+			initialHardcore = g3::og::vmSymbolInt(vm, "INITIALISHARDCORE", 0) != 0;
+		} else {
+			profile = game == 1 ? g3::og::ContentProfile::Gothic1 : g3::og::ContentProfile::Gothic2;
+		}
+	}
+
+	bool readSlotFile(const std::string& path, SaveGameHeader& hdr, bool& hasMeta,
+	                  g3::og::SaveContentMeta& meta, std::string& error) const {
+		try {
+			Tempest::RFile f(path);
+			Serialize s(f);
+			s.setEntry("header");
+			s.read(hdr);
+			if (hdr.version < Serialize::Version::MinVersion || hdr.version > Serialize::Version::Current) {
+				error = "unsupported save format";
+				return false;
+			}
+			if (hdr.world.empty()) {
+				error = "invalid save header";
+				return false;
+			}
+			hasMeta = g3::og::readSaveContentMeta(s, meta);
+			return true;
+		} catch (const std::exception&) {
+			error = "invalid save header";
+		} catch (...) {
+			error = "invalid save header";
+		}
+		return false;
+	}
+
+	void refreshSaveSlots() {
+		g3::og::ContentProfile curProfile;
+		int curGameVersion = 0;
+		bool curHardcore = false, curInitialHardcore = false;
+		currentContentState(curProfile, curGameVersion, curHardcore, curInitialHardcore);
+		std::error_code ec;
+		for (int i = 0; i < g3::SAVE_ALL; ++i) {
+			const size_t idx = size_t(i);
+			saveSlots[idx] = g3::SaveInfo {};
+			saveSlotReasons[idx].clear();
+			saveSlotCompatible[idx] = true;
+			if (i == g3::SAVE_AUTO) continue;
+			const std::string file = slotFileName(i);
+			const std::string path = slotPath(file);
+			if (path.empty()) continue;
+			if (!std::filesystem::exists(path, ec)) continue;
+			saveSlots[idx].used = true;
+			saveSlots[idx].readable = false;
+			SaveGameHeader hdr;
+			g3::og::SaveContentMeta meta;
+			bool hasMeta = false;
+			std::string err;
+			if (!readSlotFile(path, hdr, hasMeta, meta, err)) {
+				saveSlotCompatible[idx] = false;
+				saveSlotReasons[idx] = "incompatible: " + (err.empty() ? std::string("damaged save header") : err);
+				continue;
+			}
+			saveSlots[idx].readable = true;
+			const g3::og::SaveCompatResult chk = g3::og::checkSaveCompatibility(
+			    hasMeta, meta, int(hdr.isGothic2), hdr.version, curProfile, curGameVersion, curHardcore);
+			std::string title = hdr.name;
+			std::string world = (hasMeta && meta.displayWorld[0] != '\0') ? std::string(meta.displayWorld) : hdr.world;
+			if (!chk.compatible) {
+				saveSlotCompatible[idx] = false;
+				saveSlotReasons[idx] = chk.reason.empty() ? "incompatible" : chk.reason;
+				if (title.empty()) title = "(incompatible)";
+				else title += " (incompatible)";
+			}
+			g3::copySaveTitle(saveSlots[idx].title, sizeof(saveSlots[idx].title), title.c_str());
+			g3::copySaveTitle(saveSlots[idx].world, sizeof(saveSlots[idx].world), world.c_str());
+			saveSlots[idx].day = int32_t(hdr.wrldTime.day());
+			saveSlots[idx].timeOfDay = float(hdr.wrldTime.hour()) + float(hdr.wrldTime.minute()) / 60.0f;
+			const uint64_t playMs = hdr.playTime;
+			saveSlots[idx].playSeconds = uint32_t(std::min<uint64_t>(playMs / 1000u, 0xFFFFFFFFull));
+			if (hdr.pcTime.tm_year > 70) {
+				const std::time_t saved = std::mktime(&hdr.pcTime);
+				if (saved > 0) saveSlots[idx].savedAt = int64_t(saved);
+			}
+		}
+	}
+
+	void fillSaveMenuView(g3::SaveMenuView& view) {
+		view.slots = saveSlots.data();
+		view.picture = nullptr;
+		view.current = false;
+		view.now = g3::SaveInfo {};
+		if (menu.page() != g3::Menu::PAGE_SAVE) return;
+		const int slot = menu.saveSlot();
+		if (slot <= 0 || slot >= g3::SAVE_ALL) return;
+		const g3::SaveInfo& info = saveSlots[size_t(slot)];
+		if (info.used && info.readable) return;
+		view.current = true;
+		if (gothic) {
+			if (World* w = gothic->world()) {
+				const std::string label = cachedWorldDisplay.empty() ? std::string(w->name()) : cachedWorldDisplay;
+				g3::copySaveTitle(view.now.world, sizeof(view.now.world), label.c_str());
+			}
+			if (GameSession* sess = gothic->gameSession()) {
+				const gtime t = sess->time();
+				view.now.day = int32_t(t.day());
+				view.now.timeOfDay = float(t.hour()) + float(t.minute()) / 60.0f;
+				view.now.playSeconds = uint32_t(std::min<uint64_t>(sess->tickCount() / 1000u, 0xFFFFFFFFull));
+			}
+		}
+	}
+
+	void syncLegacyWorldToCurrent() {
+		if (!gothic || gothic->world() == nullptr) return;
+		std::string actual = std::string(gothic->world()->name());
+		std::string stem = actual;
+		const size_t slash = stem.find_last_of("/\\");
+		if (slash != std::string::npos) stem.erase(0, slash + 1);
+		const size_t dot = stem.find_last_of('.');
+		if (dot != std::string::npos) stem.erase(dot);
+		for (char& c : stem) c = char(std::tolower(static_cast<unsigned char>(c)));
+		if (legacy && legacy->worldName() == stem) return;
+		if (legacy) {
+			legacy->close();
+			legacy.reset();
+		}
+		const bool legacyPossible =
+		    legacyWanted && !legacyPak.empty() && !actual.empty() &&
+		    LegacyScene::probe(legacyPak.c_str(), actual, portUi ? portUi->pak() : nullptr);
+		PortEngine::setLegacyWorldEnabled(legacyPossible);
+		presenter.setLegacyWorld(legacyPossible);
+		OG_LOG("world change legacy=%d world=%s", int(legacyPossible), actual.c_str());
+		if (legacyPossible) openLegacyForWorld(actual);
 	}
 
 	void setLegacyPresenter(bool on) {
@@ -1173,9 +2214,40 @@ struct OpenGothicRuntime::Impl {
 #endif
 	}
 
+	void releasePhysicsForLegacy() {
+#ifdef __3DS__
+		// The collision caches can hold several MiB (blobs + sub-grids) from
+		// startup path/waypoint queries. LegacyScene::open and its preload
+		// need that room; the cache reloads chunks on demand after this.
+		if (gothic == nullptr) return;
+		GameSession* sess = gothic->gameSession();
+		if (sess == nullptr || sess->world() == nullptr || sess->world()->physic() == nullptr) return;
+		PortEngine::ogDiagMem("legacy pre-open");
+		sess->world()->physic()->releasePhysicsCaches();
+		PortEngine::ogDiagMem("legacy pre-open freed");
+#endif
+	}
+
+	void ensureLegacyPreloaded() {
+#ifdef __3DS__
+		if (!legacyPreloadPending) return;
+		legacyPreloadPending = false;
+		if (!legacy || !legacy->active()) return;
+		// The first tick can touch collision chunks across the whole world.
+		// Release that cache before preloading Legacy chunks so the two never
+		// compete for the small linear heap; collision reloads on demand.
+		releasePhysicsForLegacy();
+		if (Camera* lc = gothic ? gothic->camera() : nullptr) {
+			const Tempest::Vec3 le = lc->originLwc();
+			legacy->preload(le.x, le.y, le.z);
+		}
+		ogDiag("start: Legacy deferred preload done");
+#endif
+	}
+
 	bool openLegacyForWorld(std::string_view worldName) {
 #ifdef __3DS__
-		stopRenderThread();
+		if (!stopRenderThread()) return false;
 #endif
 		if (legacy) {
 			legacy->close();
@@ -1185,19 +2257,25 @@ struct OpenGothicRuntime::Impl {
 			setLegacyPresenter(false);
 			return false;
 		}
+		releasePhysicsForLegacy();
 		auto leg = std::make_unique<LegacyScene>();
 #ifdef __3DS__
 		const bool legacyConsole = true;
 #else
 		const bool legacyConsole = false;
 #endif
-		if (leg->open(legacyPak.c_str(), worldName, settings, legacyConsole)) {
+		const g3::Pak* sharedPak = portUi ? portUi->pak() : nullptr;
+		if (leg->open(legacyPak.c_str(), worldName, settings, legacyConsole, sharedPak)) {
 			legacy = std::move(leg);
 			setLegacyPresenter(true);
+#ifdef __3DS__
+			legacyPreloadPending = true;
+#else
 			if (Camera* lc = gothic ? gothic->camera() : nullptr) {
 				const Tempest::Vec3 le = lc->originLwc();
 				legacy->preload(le.x, le.y, le.z);
 			}
+#endif
 			OG_LOG("start: Legacy world ok world=%s", legacy->worldName().c_str());
 			return true;
 		}
@@ -1207,10 +2285,37 @@ struct OpenGothicRuntime::Impl {
 		return false;
 	}
 
+	bool scriptMenuBlocked(const char* name) const {
+		if (!gothic) return false;
+		GameSession* sess = gothic->gameSession();
+		if (sess == nullptr) return false;
+		GameScript* script = sess->script();
+		if (script == nullptr) return false;
+		auto& vm = script->getVm();
+		auto* sym = vm.find_symbol_by_name(name);
+		if (sym == nullptr || sym->type() != zenkit::DaedalusDataType::INT || sym->count() == 0)
+			return false;
+		try {
+			return sym->get_int() != 0;
+		} catch (...) {
+			return false;
+		}
+	}
+
 	bool saveSlot(std::string_view slot, std::string_view name) {
 		if (!active || !gothic) return false;
+		if (scriptMenuBlocked("DISABLESAVEMENU")) {
+			lastSaveError = "saving is disabled in cutscene";
+			OG_LOG("save blocked: cutscene");
+			return false;
+		}
 		GameSession* sess = gothic->gameSession();
 		if (sess == nullptr || sess->world() == nullptr) return false;
+		if (sess->script() != nullptr && sess->script()->dmaSaveDisabled()) {
+			lastSaveError = "Saving is disabled by scripts";
+			OG_LOG("save blocked: scripts (ENABLESAVEGAME)");
+			return false;
+		}
 		const std::string path = slotPath(slot);
 		if (path.empty()) return false;
 		std::error_code ec;
@@ -1220,7 +2325,7 @@ struct OpenGothicRuntime::Impl {
 		// the 3DS heap is very tight and a save needs transient memory; both
 		// rebuild on the next frame.
 #ifdef __3DS__
-		stopRenderThread();
+		if (!stopRenderThread()) return false;
 #endif
 		presenter.reset();
 #ifdef __3DS__
@@ -1236,29 +2341,33 @@ struct OpenGothicRuntime::Impl {
 			sess->world()->physic()->releasePhysicsCaches();
 #endif
 		bool saved = false;
+		lastSaveError.clear();
 		PortEngine::ogDiagMem("save begin");
 		try {
 			{
 				Tempest::WFile f(tmp);
-				Serialize s(f);
-				Tempest::Pixmap preview;
-				sess->save(s, name, preview);
-				f.flush();
+				{
+					Serialize s(f);
+					Tempest::Pixmap preview;
+					sess->save(s, name, preview);
+				}
+				if (!f.flush())
+					throw std::runtime_error("unable to flush save file");
 			}
-			std::filesystem::remove(path, ec);
-			ec.clear();
-			std::filesystem::rename(tmp, path, ec);
-			if (ec) {
-				OG_LOG("save: rename failed %s: %s", path.c_str(), ec.message().c_str());
-				}
-			else {
+			std::string replaceErr;
+			if (g3::og::replaceSaveFileAtomically(tmp, path, &replaceErr)) {
 				saved = true;
-				}
+			} else {
+				lastSaveError = replaceErr.empty() ? "save replace failed" : replaceErr;
+				OG_LOG("save replace failed %s: %s", path.c_str(), lastSaveError.c_str());
+			}
 		} catch (const std::exception& e) {
+			lastSaveError = e.what();
 			OG_LOG("save failed %s: %s", slot.data(), e.what());
 			PortEngine::ogDiagMem("save fail");
 			std::filesystem::remove(tmp, ec);
 		} catch (...) {
+			lastSaveError = "unknown error";
 			OG_LOG("save failed %s: unknown", slot.data());
 			PortEngine::ogDiagMem("save fail");
 			std::filesystem::remove(tmp, ec);
@@ -1270,35 +2379,61 @@ struct OpenGothicRuntime::Impl {
 		if (!saved)
 			return false;
 		OG_LOG("save ok %s (%s)", slot.data(), path.c_str());
+		if (menuOpen) refreshSaveSlots();
 		return true;
 	}
 
 	bool loadSlot(std::string_view slot) {
 		if (!active || !gothic) return false;
-		const std::string path = slotPath(slot);
-		std::error_code ec;
-		if (path.empty() || !std::filesystem::exists(path, ec)) {
-			OG_LOG("load missing %s", slot.data());
+		if (scriptMenuBlocked("DISABLEMENU")) {
+			lastSaveError = "loading is disabled in cutscene";
+			OG_LOG("load blocked: cutscene");
 			return false;
 		}
-		// Validate the save header before releasing the current session.
-		std::string loadedWorld;
-		try {
-			Tempest::RFile chk(path);
-			Serialize cs(chk);
-			SaveGameHeader hdr;
-			cs.setEntry("header");
-			cs.read(hdr);
-			loadedWorld = hdr.world;
-		} catch (const std::exception& e) {
-			OG_LOG("load invalid %s: %s", slot.data(), e.what());
+		if (GameSession* sess = gothic->gameSession(); sess != nullptr && sess->script() != nullptr &&
+		    sess->script()->dmaLoadDisabled()) {
+			lastSaveError = "Loading is disabled by scripts";
+			OG_LOG("load blocked: scripts (ENABLELOADGAME)");
 			return false;
-		} catch (...) {
-			OG_LOG("load invalid %s", slot.data());
+		}
+		stopVideoPlayback();
+		if (portUi && portUi->creditsActive()) portUi->closeCredits();
+		const std::string path = slotPath(slot);
+		std::error_code ec;
+		lastSaveError.clear();
+		if (path.empty() || !std::filesystem::exists(path, ec)) {
+			OG_LOG("load missing %s", slot.data());
+			lastSaveError = "save slot is empty";
+			return false;
+		}
+		// Validate the save header + content metadata before releasing the
+		// current session (clearGame).  An incompatible/corrupt slot must
+		// leave the running game untouched.
+		SaveGameHeader hdr;
+		g3::og::SaveContentMeta meta;
+		bool hasMeta = false;
+		std::string parseErr;
+		if (!readSlotFile(path, hdr, hasMeta, meta, parseErr)) {
+			lastSaveError = "incompatible: " + (parseErr.empty() ? std::string("invalid save header") : parseErr);
+			OG_LOG("load invalid %s: %s", slot.data(), lastSaveError.c_str());
+			return false;
+		}
+		const std::string loadedWorld = hdr.world;
+		g3::og::ContentProfile curProfile;
+		int curGameVersion = 0;
+		bool curHardcore = false, curInitialHardcore = false;
+		currentContentState(curProfile, curGameVersion, curHardcore, curInitialHardcore);
+		const g3::og::SaveCompatResult compat = g3::og::checkSaveCompatibility(
+		    hasMeta, meta, int(hdr.isGothic2), hdr.version, curProfile, curGameVersion, curHardcore);
+		if (!compat.compatible) {
+			lastSaveError = compat.reason.empty() ? "incompatible save" : compat.reason;
+			OG_LOG("load rejected %s: %s (meta=%d profile=%s version=%d hardcore=%d)",
+			       slot.data(), lastSaveError.c_str(), int(hasMeta),
+			       g3::og::contentProfileName(curProfile), curGameVersion, int(curHardcore));
 			return false;
 		}
 #ifdef __3DS__
-		stopRenderThread();
+		if (!stopRenderThread()) return false;
 #endif
 		presenter.reset();
 		if (legacy) {
@@ -1306,10 +2441,6 @@ struct OpenGothicRuntime::Impl {
 			legacy.reset();
 		}
 		setLegacyPresenter(false);
-		const bool legacyPossible =
-		    legacyWanted && !legacyPak.empty() && !loadedWorld.empty() && LegacyScene::probe(legacyPak.c_str(), loadedWorld);
-		PortEngine::setLegacyWorldEnabled(legacyPossible);
-		presenter.setLegacyWorld(legacyPossible);
 #ifdef __3DS__
 		npcAnimVisible.clear();
 		animatedInteractives.clear();
@@ -1341,7 +2472,19 @@ struct OpenGothicRuntime::Impl {
 			setLegacyPresenter(false);
 			return false;
 		}
-		if (legacyPossible) openLegacyForWorld(loadedWorld);
+		// The save header world is the display name (GETWORLDNAME, e.g.
+		// "Archolos") under the DMA layer; the technical world name needed by
+		// the Legacy renderer lives in the session/game world.
+		std::string actualWorld = hdr.world;
+		if (gothic->world() != nullptr) actualWorld = std::string(gothic->world()->name());
+		const bool legacyPossible =
+		    legacyWanted && !legacyPak.empty() && !actualWorld.empty() &&
+		    LegacyScene::probe(legacyPak.c_str(), actualWorld, portUi ? portUi->pak() : nullptr);
+		PortEngine::setLegacyWorldEnabled(legacyPossible);
+		presenter.setLegacyWorld(legacyPossible);
+		OG_LOG("load legacy possible=%d world=%s (header=%s)", int(legacyPossible), actualWorld.c_str(),
+		       loadedWorld.c_str());
+		if (legacyPossible) openLegacyForWorld(actualWorld);
 		if (portUi) portUi->reset();
 		if (inventory) inventory->onWorldChanged();
 		if (dialogs) dialogs->onWorldChanged();
@@ -1351,17 +2494,53 @@ struct OpenGothicRuntime::Impl {
 		menu.open(g3::Menu::PAGE_MAIN);
 		menu.close();
 		menuOpen = false;
+		closeStartMenu();
+		// A loaded game forgets the startup intro, as Legacy Game::restore does.
+		pendingVideoPlay = false;
+		pendingVideoName.clear();
+		g3::og::clearVideoRequests();
 		OG_LOG("load ok %s (%s) world=%s npcs=%u", slot.data(), path.c_str(),
 		       cachedWorld.c_str(), unsigned(cachedNpcs));
 		PortEngine::ogDiagMem("load complete");
 		return true;
 	}
 
+	int processPendingIo() {
+		if (hasPendingLoad) {
+			std::string slot = std::move(pendingLoadSlot);
+			pendingLoadSlot.clear();
+			hasPendingLoad = false;
+			if (slot.empty()) return 1;
+			const bool ok = loadSlot(slot);
+			(void)ok;
+			OG_LOG("pending load %s: %s", slot.c_str(), ok ? "ok" : (lastSaveError.empty() ? "failed" : lastSaveError.c_str()));
+			return 1;
+		}
+		if (hasPendingSave) {
+			std::string slot = std::move(pendingSaveSlot);
+			std::string name = std::move(pendingSaveName);
+			pendingSaveSlot.clear();
+			pendingSaveName.clear();
+			hasPendingSave = false;
+			if (slot.empty()) return 1;
+			const bool ok = saveSlot(slot, name);
+			(void)ok;
+			OG_LOG("pending save %s: %s", slot.c_str(), ok ? "ok" : (lastSaveError.empty() ? "failed" : lastSaveError.c_str()));
+			return 1;
+		}
+		return 0;
+	}
+
 	void onSaveGameSignal(std::string_view slot, std::string_view name) {
-		saveSlot(slot, name);
+		// Signals can arrive while the Daedalus VM is executing a script
+		// function; serialize on the next safe frame boundary instead.
+		pendingSaveSlot = std::string(slot);
+		pendingSaveName = std::string(name);
+		hasPendingSave = true;
 	}
 	void onLoadGameSignal(std::string_view slot) {
-		loadSlot(slot);
+		pendingLoadSlot = std::string(slot);
+		hasPendingLoad = true;
 	}
 
 #ifdef __3DS__
@@ -1370,83 +2549,181 @@ struct OpenGothicRuntime::Impl {
 	}
 
 	bool startRenderThread() {
-		std::lock_guard<std::mutex> lk(renderMutex);
-		if (renderThreadRunning) return true;
+		LightLock_Lock(&renderLock);
+		if (renderThreadRunning) { LightLock_Unlock(&renderLock); return true; }
+		if (renderThreadDisabled || renderThreadHung) { LightLock_Unlock(&renderLock); return false; }
+		if (!parallelProbeOk) {
+			renderThreadDisabled = true;
+			LightLock_Unlock(&renderLock);
+			ogDiag("render: core probe not parallel; staying synchronous");
+			return false;
+		}
 		renderQuit = false;
 		renderReady = false;
 		renderFailed = false;
 		renderSeq = 0;
 		renderDone = 0;
-		renderThread = threadCreate(&Impl::renderThreadTrampoline, this, 0x30000, 0x30, 2, false);
-		if (renderThread == nullptr)
-			renderThread = threadCreate(&Impl::renderThreadTrampoline, this, 0x30000, 0x30, -2, false);
-		if (renderThread == nullptr) {
-			ogDiag("render: render thread create failed; synchronous fallback");
-			return false;
+		renderPendingSeq = 0;
+		renderPendingIdx = 0;
+		renderPendingFrameId = 0;
+		renderLastFrameMs = 0.f;
+		renderStage = "starting";
+		renderBeat++;
+		bool isNew = false;
+		const Result aptRes = APT_CheckNew3DS(&isNew);
+		s32 mainPrio = 0x30;
+		(void)svcGetThreadPriority(&mainPrio, CUR_THREAD_HANDLE);
+		if (mainPrio < 0x18 || mainPrio > 0x3F) mainPrio = 0x30;
+		if (isNew) {
+			renderThread = threadCreate(&Impl::renderThreadTrampoline, this, 0x30000, mainPrio, 2, false);
+			if (renderThread != nullptr) {
+				renderThreadRunning = true;
+				LightLock_Unlock(&renderLock);
+				ogDiag("render: parallel render thread started core=2 prio=0x%02x stack=%u", unsigned(mainPrio), 0x30000u);
+				return true;
+			}
+			logThreadCreateFailure("render: render thread threadCreate(core2)", 2, mainPrio, 0x30000);
+		} else {
+			ogDiag("render: New3DS not detected for render thread (new3ds=0 apt=%08x)", unsigned(aptRes));
 		}
-		ogDiag("render: parallel render thread started");
-		renderThreadRunning = true;
+		// Core 1 is the system core, but one thread is allowed after
+		// APT_SetAppCpuTimeLimit. It is still a real second core, unlike core 0.
+		const Result limitRes = APT_SetAppCpuTimeLimit(50);
+		if (R_SUCCEEDED(limitRes)) {
+			const s32 p1 = mainPrio < 0x3F ? mainPrio + 1 : 0x3F;
+			renderThread = threadCreate(&Impl::renderThreadTrampoline, this, 0x30000, p1, 1, false);
+			if (renderThread != nullptr) {
+				renderThreadRunning = true;
+				LightLock_Unlock(&renderLock);
+				ogDiag("render: render thread fallback started core=1 prio=0x%02x stack=%u", unsigned(p1), 0x30000u);
+				return true;
+			}
+			logThreadCreateFailure("render: render thread threadCreate(core1)", 1, p1, 0x30000);
+		} else {
+			ogDiag("render: APT_SetAppCpuTimeLimit failed for core1 fallback (%08x)", unsigned(limitRes));
+		}
+		// A render thread on core 0 would only time-slice with the main thread:
+		// buildSnapshot and renderFrameNow are serialized by renderAsync anyway,
+		// so it would add latency instead of overlapping logic and rendering.
+		renderThreadDisabled = true;
+		renderStage = "sync";
+		LightLock_Unlock(&renderLock);
+		ogDiag("render: no separate core available; staying synchronous (core0 worker would only time-slice main)");
+		return false;
+	}
+
+	bool stopRenderThread() {
+		Thread th = nullptr;
+		LightLock_Lock(&renderLock);
+		if (!renderThreadRunning) {
+			renderThreadHung = false;
+			LightLock_Unlock(&renderLock);
+			return true;
+		}
+		renderQuit = true;
+		th = renderThread;
+		const uint64_t t0 = uint64_t(g3::sys::timeMs());
+		LightLock_Unlock(&renderLock);
+		ogTrace("render: stop requested stage=%s beat=%u done=%llu seq=%llu",
+		        renderStage, unsigned(renderBeat), (unsigned long long)renderDone, (unsigned long long)renderSeq);
+		if (th != nullptr) {
+			const Result jr = threadJoin(th, 3000000000ULL); // 3 s timeout
+			if (R_FAILED(jr)) {
+				const unsigned long long waited = uint64_t(g3::sys::timeMs() - double(t0));
+				ogDiag("render: stop TIMEOUT res=%08x waited_ms=%llu stage=%s beat=%u done=%llu seq=%llu ready=%d failed=%d",
+				       unsigned(jr), waited, renderStage, unsigned(renderBeat),
+				       (unsigned long long)renderDone, (unsigned long long)renderSeq,
+				       int(renderReady), int(renderFailed));
+				LightLock_Lock(&renderLock);
+				renderThreadHung = true;
+				renderThreadDisabled = true;
+				LightLock_Unlock(&renderLock);
+				return false; // leave the handle alone: the thread may still touch this state
+			}
+			threadFree(th);
+		}
+		LightLock_Lock(&renderLock);
+		renderThread = nullptr;
+		renderThreadRunning = false;
+		renderThreadDisabled = false;
+		renderQuit = false;
+		renderReady = false;
+		renderFailed = false;
+		renderSeq = 0;
+		renderDone = 0;
+		renderPendingSeq = 0;
+		renderPendingIdx = 0;
+		renderPendingFrameId = 0;
+		renderStage = "stopped";
+		renderBeat++;
+		LightLock_Unlock(&renderLock);
+		ogTrace("render: stop joined waited_ms=%llu", (unsigned long long)(g3::sys::timeMs() - double(t0)));
 		return true;
 	}
 
-	void stopRenderThread() {
-		Thread th = nullptr;
-		{
-			std::lock_guard<std::mutex> lk(renderMutex);
-			if (!renderThreadRunning) return;
-			renderQuit = true;
-			renderCv.notify_all();
-			th = renderThread;
-			renderThread = nullptr;
-		}
-		if (th != nullptr) {
-			threadJoin(th, U64_MAX);
-			threadFree(th);
-		}
-		std::lock_guard<std::mutex> lk(renderMutex);
-		renderThreadRunning = false;
-		renderQuit = false;
-		renderReady = false;
-		renderFailed = false;
-		renderSeq = 0;
-		renderDone = 0;
-	}
-
 	void renderThreadMain() {
+		ogTrace("render: thread enter");
 		for (;;) {
 			int idx = 0;
 			uint64_t seq = 0;
 			uint8_t fid = 0;
-			{
-				std::unique_lock<std::mutex> lk(renderMutex);
-				renderCv.wait(lk, [this] { return renderQuit || renderReady; });
-				if (renderQuit) break;
-				idx = renderPendingIdx;
-				seq = renderPendingSeq;
-				fid = renderPendingFrameId;
-				renderReady = false;
+			for (;;) {
+				LightLock_Lock(&renderLock);
+				if (renderQuit) {
+					renderStage = "quit";
+					LightLock_Unlock(&renderLock);
+					ogTrace("render: quit");
+					return;
+				}
+				if (renderReady) {
+					idx = renderPendingIdx;
+					seq = renderPendingSeq;
+					fid = renderPendingFrameId;
+					renderReady = false;
+					renderStage = "wake";
+					renderBeat++;
+					LightLock_Unlock(&renderLock);
+					break;
+				}
+				LightLock_Unlock(&renderLock);
+				svcSleepThread(100000); // 0.1 ms poll; sleeps instead of busy-spinning
 			}
+			ogTrace("render: frame %llu begin idx=%d", (unsigned long long)seq, idx);
 			const bool ok = renderFrameNow(renderFrames[idx], renderUi[idx], fid);
-			{
-				std::lock_guard<std::mutex> lk(renderMutex);
-				if (!ok) renderFailed = true;
-				renderDone = seq + 1;
-				renderCv.notify_all();
+			LightLock_Lock(&renderLock);
+			if (!ok) renderFailed = true;
+			renderDone = seq + 1;
+			renderStage = "wait";
+			renderBeat++;
+			LightLock_Unlock(&renderLock);
+			ogTrace("render: frame %llu end ok=%d done=%llu",
+			        (unsigned long long)seq, int(ok), (unsigned long long)(seq + 1));
+			if (!ok) {
+				ogTrace("render: thread exit ok=0");
+				return;
 			}
-			if (!ok) break;
 		}
 	}
 
 	bool renderFrameNow(LegacyFrameSnapshot& f, g3::Ui& ui, uint8_t frameId) {
 		if (!legacy || !legacy->active()) return false;
+		static uint32_t rfTraceCount = 0;
+		const bool rfTrace = rfTraceCount < 3;
+		if (rfTrace) { ++rfTraceCount; ogDiag("render: rf %u enter", unsigned(frameId)); }
+		renderStage = "apiLock";
+		renderBeat++;
 		struct FrameApiGuard final {
 			FrameApiGuard() { g3::gfx::apiLock(); }
 			~FrameApiGuard() { g3::gfx::apiUnlock(); }
 			} apiGuard;
+		if (rfTrace) ogDiag("render: rf %u apiLocked", unsigned(frameId));
 		try {
+			renderStage = "resetRecycled";
 			const double rpT0 = g3::sys::timeMs();
+			ogTrace("rtrace: render begin frameId=%u", unsigned(frameId));
 			const uint8_t fId = uint8_t(frameId % Resources::MaxFramesInFlight);
 			Resources::resetRecycled(fId);
+			renderStage = "frameBegin";
 			const Tempest::Matrix4x4 view(f.view);
 			const Tempest::Matrix4x4 proj(f.proj);
 			const Tempest::Vec3 eye {f.eye[0], f.eye[1], f.eye[2]};
@@ -1470,30 +2747,46 @@ struct OpenGothicRuntime::Impl {
 			}
 			g3::gfx::frameBegin(fd);
 			double rpBegin = g3::sys::timeMs() - rpT0;
+			renderStage = "update";
+			ogTrace("rtrace: render frameBegin=%.1f", rpBegin);
+			if (rfTrace) ogDiag("render: rf %u frameBegin %.1f", unsigned(frameId), rpBegin);
 
 			legacy->update(f.eye, f.settings, f.nowMs);
 			double rpUpd = g3::sys::timeMs() - rpT0 - rpBegin;
+			if (rfTrace) ogDiag("render: rf %u update %.1f", unsigned(frameId), rpUpd);
 			const bool indoor = legacy->indoor();
 			g3::gfx::setSunShadow((!indoor && f.settings.sunShadows) ? 0.75f : 0.0f);
 			legacy->setWaterFrame(hour, f.settings.waterGlint(), indoor);
 			double rpSky = 0, rpOpq = 0, rpChars = 0, rpObjs = 0, rpBlend = 0, rpUi = 0;
+			renderStage = "drawSky";
+			ogTrace("rtrace: render update=%.1f indoor=%d", rpUpd, int(indoor));
 			if (!indoor) {
 				const double rp2 = g3::sys::timeMs();
 				g3::gfx::setPass(g3::gfx::PASS_SKY);
 				legacy->drawSky(eye.x, eye.y, eye.z, fd.zFar * 0.5f, hour, f.nowMs);
 				rpSky = g3::sys::timeMs() - rp2;
 			}
+			renderStage = "drawOpaque";
 			const double rp3 = g3::sys::timeMs();
 			legacy->drawOpaque(legacyVp, eye.x, eye.y, eye.z, f.nowMs);
 			const double rp4 = g3::sys::timeMs();
 			rpOpq = rp4 - rp3;
+			renderStage = "drawCharacters";
+			ogTrace("rtrace: render opaque=%.1f", rpOpq);
+			if (rfTrace) ogDiag("render: rf %u opaque %.1f", unsigned(frameId), rpOpq);
 			float charLight[3] = {1, 1, 1};
 			if (!indoor) for (int k = 0; k < 3; ++k) charLight[k] = f.dayLight[k];
 			legacy->drawCharacters(f, charLight, &eye.x, legacyVp, f.nowMs);
 			const double rp5 = g3::sys::timeMs();
 			rpChars = rp5 - rp4;
+			renderStage = "drawObjects";
+			ogTrace("rtrace: render chars=%.1f", rpChars);
+			if (rfTrace) ogDiag("render: rf %u chars %.1f", unsigned(frameId), rpChars);
 			legacy->drawObjects(f, charLight, &eye.x, legacyVp, f.nowMs);
 			rpObjs = g3::sys::timeMs() - rp5;
+			renderStage = "drawShowcase";
+			ogTrace("rtrace: render objects=%.1f", rpObjs);
+			if (rfTrace) ogDiag("render: rf %u objects %.1f", unsigned(frameId), rpObjs);
 			if (!f.showcaseVisual.empty()) {
 				const float r[3] = {legacyView.at(0, 0), legacyView.at(0, 1), legacyView.at(0, 2)};
 				const float u[3] = {legacyView.at(1, 0), legacyView.at(1, 1), legacyView.at(1, 2)};
@@ -1502,16 +2795,25 @@ struct OpenGothicRuntime::Impl {
 				legacy->drawItemShowcase(f.showcaseVisual, e, fr, r, u, fd.fovY, int(width), int(height),
 				                         112, 392, 148, 222, 92, float(f.nowMs) * 0.0009f);
 			}
+			renderStage = "drawBlended";
 			const double rpb0 = g3::sys::timeMs();
 			legacy->drawBlended();
 			rpBlend = g3::sys::timeMs() - rpb0;
+			renderStage = "uiReplay";
+			ogTrace("rtrace: render blend=%.1f", rpBlend);
+			if (rfTrace) ogDiag("render: rf %u blend %.1f", unsigned(frameId), rpBlend);
 			const double rpu0 = g3::sys::timeMs();
 			if (ui.ready()) ui.replay();
 			rpUi = g3::sys::timeMs() - rpu0;
+			renderStage = "frameEnd";
+			ogTrace("rtrace: render ui=%.1f", rpUi);
 			const double rpe0 = g3::sys::timeMs();
 			g3::gfx::frameEnd();
 			const double rpEnd = g3::sys::timeMs() - rpe0;
 			const double total = g3::sys::timeMs() - rpT0;
+			renderStage = "stats";
+			ogTrace("rtrace: render frameEnd=%.1f total=%.1f", rpEnd, total);
+			if (rfTrace) ogDiag("render: rf %u frameEnd %.1f total %.1f", unsigned(frameId), rpEnd, total);
 
 			const LegacyStats ls = legacy->stats();
 			RenderStats rs {};
@@ -1543,8 +2845,12 @@ struct OpenGothicRuntime::Impl {
 				}
 			}
 			const float frameMs = g3::gfx::frameStats().frameMs;
-			std::lock_guard<std::mutex> lk(renderMutex);
+			LightLock_Lock(&renderLock);
 			renderLastFrameMs = frameMs;
+			LightLock_Unlock(&renderLock);
+			renderStage = "frameDone";
+			renderBeat++;
+			ogTrace("rtrace: render end frameMs=%.1f", double(frameMs));
 			return true;
 		} catch (const std::exception& e) {
 			ogDiag("runtime render exception: %s", e.what());
@@ -1556,6 +2862,9 @@ struct OpenGothicRuntime::Impl {
 	}
 
 	void buildSnapshot(int idx, uint8_t frameId, Gothic& g, World& w, Camera& cam, GameSession& session) {
+		static uint32_t bsTraceCount = 0;
+		const bool bsTrace = bsTraceCount < 2;
+		if (bsTrace) { ++bsTraceCount; ogDiag("render: bs %u enter", unsigned(frameId)); }
 		LegacyFrameSnapshot& f = renderFrames[idx];
 		f.settings = settings;
 		const Tempest::Matrix4x4 view = cam.view();
@@ -1583,7 +2892,7 @@ struct OpenGothicRuntime::Impl {
 		f.showFps = settings.showFps != 0;
 		if (settings.showFps) {
 			float fm = 0.f;
-			{ std::lock_guard<std::mutex> lk(renderMutex); fm = renderLastFrameMs; }
+			{ LightLock_Lock(&renderLock); fm = renderLastFrameMs; LightLock_Unlock(&renderLock); }
 			if (fm > 0.f) {
 				fpsElapsed += fm;
 				++fpsFrames;
@@ -1595,7 +2904,7 @@ struct OpenGothicRuntime::Impl {
 			}
 		}
 		f.displayedFps = displayedFps;
-		f.status = cachedWorld.empty() ? "OpenGothic" : cachedWorld;
+		f.status = menuStatusLine();
 		f.menuMessage = menuMessage;
 		f.showcaseVisual.clear();
 		if (portUi) {
@@ -1603,11 +2912,18 @@ struct OpenGothicRuntime::Impl {
 			if (portUi->showcaseVisual(sv)) f.showcaseVisual.assign(sv);
 		}
 		if (legacy) legacy->capture(w, f.eye, settings, f);
+		if (bsTrace) ogDiag("render: bs %u captured", unsigned(frameId));
 		g3::Ui& ui = renderUi[idx];
+		ogTrace("main: buildSnapshot idx=%d frameId=%u capture_done", idx, unsigned(frameId));
 		if (ui.ready()) {
 			ui.beginDeferred();
-			if (menuOpen) {
-				menu.draw(ui, settings, f.status.c_str(), menuMessage.empty() ? nullptr : menuMessage.c_str(), nullptr);
+			if (videoPlaying) {
+				drawVideoFrame(ui);
+				if (portUi) portUi->drawTop(ui, g);
+			} else if (menuOpen) {
+				fillSaveMenuView(saveMenuView);
+				menu.draw(ui, settings, f.status.c_str(), menuMessage.empty() ? nullptr : menuMessage.c_str(), &saveMenuView);
+				drawMenuOverlayLines(ui);
 			} else {
 				if (portUi) portUi->drawTop(ui, g);
 				if (settings.showFps) {
@@ -1618,12 +2934,14 @@ struct OpenGothicRuntime::Impl {
 			}
 			ui.flush();
 		}
+		if (bsTrace) ogDiag("render: bs %u done", unsigned(frameId));
 		(void)frameId;
 		(void)session;
 	}
 
 	bool renderAsync(uint8_t frameId) {
 		if (!active || !gothic || !legacy || !legacy->active()) return false;
+		if (!gOgDiagInit) ogDiagInitFlags();
 		Gothic& g = *gothic;
 		const Gothic::LoadState load = g.checkLoading();
 		if (load != Gothic::LoadState::Idle) return true;
@@ -1636,44 +2954,110 @@ struct OpenGothicRuntime::Impl {
 			       int(w != nullptr), int(wview != nullptr), int(cam != nullptr), int(session != nullptr));
 			return false;
 		}
+		const bool parallelAllowed = !renderThreadDisabled && !renderThreadHung &&
+		    (gOgForceParallelRender || (!gOgForceSyncRender && kOgDefaultParallelRender));
 		if (!renderThreadRunning) {
+			if (!parallelAllowed) {
+				static bool loggedSync = false;
+				if (!loggedSync) {
+					loggedSync = true;
+					ogDiag("render: synchronous render mode (syncflag=%d probe=%d disabled=%d defaultParallel=%d)",
+					       int(gOgForceSyncRender), int(parallelProbeOk), int(renderThreadDisabled),
+					       int(kOgDefaultParallelRender));
+				}
+				ogTrace("main: sync render frameId=%u", unsigned(frameId));
+				buildSnapshot(0, frameId, g, *w, *cam, *session);
+				return renderFrameNow(renderFrames[0], renderUi[0], frameId);
+			}
 			if (!startRenderThread()) {
+				ogDiag("render: render thread start failed; using synchronous mode");
 				buildSnapshot(0, frameId, g, *w, *cam, *session);
 				return renderFrameNow(renderFrames[0], renderUi[0], frameId);
 			}
 		}
 		uint64_t N = 0;
-		{
-			std::lock_guard<std::mutex> lk(renderMutex);
-			if (renderFailed) return false;
-			N = renderSeq;
-		}
+		LightLock_Lock(&renderLock);
+		if (renderFailed) { LightLock_Unlock(&renderLock); return false; }
+		N = renderSeq;
+		LightLock_Unlock(&renderLock);
 		const int idx = int(N & 1);
+		ogTrace("main: renderAsync frameId=%u N=%llu idx=%d", unsigned(frameId), (unsigned long long)N, idx);
+		ogDiag("render: async frameId=%u N=%llu snapshot begin", unsigned(frameId), (unsigned long long)N);
 		buildSnapshot(idx, frameId, g, *w, *cam, *session);
-		{
-			std::unique_lock<std::mutex> lk(renderMutex);
-			renderCv.wait(lk, [&] { return renderDone >= N || renderFailed; });
-			if (renderFailed) return false;
-			renderPendingIdx = idx;
-			renderPendingSeq = N;
-			renderPendingFrameId = frameId;
-			renderReady = true;
-			renderSeq = N + 1;
-			renderCv.notify_all();
+		ogDiag("render: async frameId=%u N=%llu snapshot done", unsigned(frameId), (unsigned long long)N);
+		const double wt0 = g3::sys::timeMs();
+		const double limitMs = (N == 0 ? 15000.0 : 8000.0);
+		bool reportedWait = false;
+		double nextHeartbeat = 1000.0;
+		for (;;) {
+			bool done = false, failed = false;
+			uint64_t doneVal = 0;
+			LightLock_Lock(&renderLock);
+			doneVal = renderDone;
+			done = doneVal >= N;
+			failed = renderFailed;
+			LightLock_Unlock(&renderLock);
+			if (done || failed) break;
+			const double waited = g3::sys::timeMs() - wt0;
+			if (gOgTraceEnabled && !reportedWait) {
+				reportedWait = true;
+				ogTrace("main: wait start N=%llu done=%llu rstage=%s rbeat=%u",
+				        (unsigned long long)N, (unsigned long long)doneVal, renderStage, unsigned(renderBeat));
+			}
+			if (gOgTraceEnabled && waited >= nextHeartbeat) {
+				nextHeartbeat += 1000.0;
+				ogTrace("main: wait N=%llu waited=%.0fms done=%llu rstage=%s rbeat=%u",
+				        (unsigned long long)N, waited, (unsigned long long)doneVal,
+				        renderStage, unsigned(renderBeat));
+			}
+			if (waited > limitMs) {
+				ogTrace("render: wait TIMEOUT N=%llu waited=%.0fms done=%llu ready=%d failed=%d rstage=%s rbeat=%u",
+				        (unsigned long long)N, waited, (unsigned long long)renderDone,
+				        int(renderReady), int(renderFailed), renderStage, unsigned(renderBeat));
+				ogDiag("render: parallel wait TIMEOUT N=%llu waited=%.0fms stage=%s; disabling parallel",
+				       (unsigned long long)N, waited, renderStage);
+				LightLock_Lock(&renderLock);
+				renderFailed = true;
+				renderThreadDisabled = true;
+				LightLock_Unlock(&renderLock);
+				return false;
+			}
+			svcSleepThread(100000); // 0.1 ms
 		}
+		const double waited = g3::sys::timeMs() - wt0;
+		if (reportedWait && gOgTraceEnabled)
+			ogTrace("main: wait done N=%llu waited_ms=%.1f", (unsigned long long)N, waited);
+		LightLock_Lock(&renderLock);
+		if (renderFailed) { LightLock_Unlock(&renderLock); return false; }
+		renderPendingIdx = idx;
+		renderPendingSeq = N;
+		renderPendingFrameId = frameId;
+		renderReady = true;
+		renderSeq = N + 1;
+		renderBeat++;
+		LightLock_Unlock(&renderLock);
+		ogTrace("main: submitted N=%llu idx=%d seq=%llu rstage=%s",
+		        (unsigned long long)N, idx, (unsigned long long)(N + 1), renderStage);
+		ogDiag("render: async frameId=%u N=%llu submitted", unsigned(frameId), (unsigned long long)N);
 		return true;
 	}
 #endif
 
 	void resetObjects() {
 #ifdef __3DS__
-		stopRenderThread();
+		if (!stopRenderThread()) {
+			ogTrace("render: hung at teardown; leaving objects allocated");
+			return;
+		}
 		renderUi[0].release();
 		renderUi[1].release();
 #endif
 		presenter.reset();
 		if (legacy) legacy->close();
 		legacy.reset();
+#ifdef __3DS__
+		legacyPreloadPending = false;
+#endif
 		PortEngine::setLegacyWorldEnabled(false);
 		presenter.setLegacyWorld(false);
 		presenter.setLegacyCharacters(false);
@@ -1684,6 +3068,15 @@ struct OpenGothicRuntime::Impl {
 		animWorld = nullptr;
 #endif
 		menuOpen = false;
+		startMenuActive = false;
+		startMenuLoaded = false;
+		swallowMenuButtons = false;
+		creditsFromStartMenu = false;
+		videoReturnsToMenu = false;
+		startMenu.close();
+		startMenu.release();
+		startMenuToast.clear();
+		startMenuToastTime = 0.0f;
 		if (portUi && gothic) portUi->unbindGothic(*gothic);
 		if (portUi) portUi->reset();
 		ui.release();
@@ -1696,10 +3089,24 @@ struct OpenGothicRuntime::Impl {
 		clearControlState();
 		// GameSession lives inside Gothic (Gothic::setGame): release it while
 		// Gothic::instance is still valid (session/world destructors use it).
+		stopVideoPlayback();
+		if (pendingVideoPlay) { pendingVideoPlay = false; pendingVideoName.clear(); }
+#ifdef __3DS__
+		if (legacyMusic) legacyMusic->shutdown();
+		legacyMusic.reset();
+		musicZonePakA.reset();
+		musicZonePakB.reset();
+		if (videoPlayer) videoPlayer->shutdown();
+		videoPlayer.reset();
+#endif
 		music.reset();
+		g3::og::clearCreditsRequests();
+		g3::og::clearVideoRequests();
+		g3::og::resetMusicOverrideState();
 		if (gothic) {
 			gothic->onSaveGame.ubind(this, &Impl::onSaveGameSignal);
 			gothic->onLoadGame.ubind(this, &Impl::onLoadGameSignal);
+			gothic->onVideo.ubind(this, &Impl::onVideoSignal);
 			gothic->clearGame();
 		}
 		gothic.reset();
@@ -1710,7 +3117,24 @@ struct OpenGothicRuntime::Impl {
 	}
 };
 
-OpenGothicRuntime::OpenGothicRuntime() : impl_(new Impl()) {}
+OpenGothicRuntime::OpenGothicRuntime() : impl_(new Impl()) {
+	g3::og::setOcnpcItemFlagHook([](const std::shared_ptr<zenkit::INpc>& npcRef, bool addArmorFlag) {
+		if (!npcRef || npcRef->user_ptr == nullptr) return;
+		Npc* npc = static_cast<Npc*>(npcRef->user_ptr);
+		constexpr uint32_t kItemKatArmor = 16u;
+		for (auto it = npc->inventory().iterator(Inventory::T_Inventory); it.isValid(); ++it) {
+			Item& item = const_cast<Item&>(*it);
+			auto& h = item.handle();
+			uint32_t flags = uint32_t(h.flags);
+			if (addArmorFlag) {
+				flags |= kItemKatArmor;
+			} else if (int32_t(h.main_flag) != int32_t(kItemKatArmor)) {
+				flags &= ~kItemKatArmor;
+			}
+			h.flags = zenkit::ItemFlag(flags);
+		}
+	});
+}
 OpenGothicRuntime::~OpenGothicRuntime() {
 	stop();
 	delete impl_;
@@ -1725,7 +3149,13 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	};
 	if (impl_->active) stop();
 #ifdef __3DS__
-	impl_->stopRenderThread();
+	ogDiagInitFlags();
+	if (!impl_->stopRenderThread()) {
+		if (error) *error = "render thread did not stop";
+		return false;
+	}
+	impl_->renderThreadDisabled = false;
+	impl_->renderThreadHung = false;
 	impl_->renderUi[0].release();
 	impl_->renderUi[1].release();
 #endif
@@ -1742,6 +3172,15 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	impl_->menu.close();
 	impl_->menuOpen = false;
 	impl_->menuMessage.clear();
+	impl_->startMenu.close();
+	impl_->startMenu.release();
+	impl_->startMenuActive = false;
+	impl_->startMenuLoaded = false;
+	impl_->swallowMenuButtons = false;
+	impl_->creditsFromStartMenu = false;
+	impl_->videoReturnsToMenu = false;
+	impl_->startMenuToast.clear();
+	impl_->startMenuToastTime = 0.0f;
 	impl_->settings = g3::Settings {};
 	impl_->settingsPath.clear();
 	impl_->tempDir.clear();
@@ -1755,6 +3194,24 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	impl_->shaders.reset();
 	impl_->gothic.reset();
 	impl_->music.reset();
+	impl_->videoPlaying = false;
+	impl_->videoReturnsToMenu = false;
+	impl_->pendingVideoPlay = false;
+	impl_->pendingVideoName.clear();
+	impl_->videoHold = 0.0f;
+#ifdef __3DS__
+	if (impl_->legacyMusic) impl_->legacyMusic->shutdown();
+	impl_->legacyMusic.reset();
+	impl_->musicZonePakA.reset();
+	impl_->musicZonePakB.reset();
+	impl_->legacyMusicWorld.clear();
+	if (impl_->videoPlayer) impl_->videoPlayer->shutdown();
+	impl_->videoPlayer.reset();
+#endif
+	g3::og::clearCreditsRequests();
+	g3::og::clearVideoRequests();
+	g3::og::resetMusicOverrideState();
+	impl_->lastMusicOverrideSerial = 0;
 	impl_->keyCodec.reset();
 	impl_->inventory.reset();
 	impl_->dialogs.reset();
@@ -1762,9 +3219,15 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 	impl_->portUi.reset();
 	impl_->actionSwallowed = false;
 	impl_->prevButtons = 0;
+	impl_->hasPendingSave = false;
+	impl_->hasPendingLoad = false;
+	impl_->pendingSaveSlot.clear();
+	impl_->pendingSaveName.clear();
+	impl_->pendingLoadSlot.clear();
 	impl_->clearControlState();
 	impl_->active = false;
 	impl_->cachedWorld.clear();
+	impl_->cachedWorldDisplay.clear();
 	impl_->cachedNpcs = 0;
 	impl_->cachedHero = false;
 	impl_->width = std::max(1u, cfg.width);
@@ -1876,6 +3339,8 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 			return fail("OpenGothic runtime needs a data.pak or a materialized VFS root");
 		}
 
+		const size_t extraAudio = linkExternalAudioArchives(root, cfg.pakPath);
+		OG_LOG("start: external audio archives=%u", unsigned(extraAudio));
 		PortEngine::setTextureCacheDir(root + "/etc");
 		OG_LOG("start: texture cache %s", (root + "/etc").c_str());
 
@@ -1915,6 +3380,7 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		impl_->gothic = std::make_unique<Gothic>();
 		impl_->gothic->onSaveGame.bind(impl_, &Impl::onSaveGameSignal);
 		impl_->gothic->onLoadGame.bind(impl_, &Impl::onLoadGameSignal);
+		impl_->gothic->onVideo.bind(impl_, &Impl::onVideoSignal);
 		OG_LOG("start: game=%d patch=%d world=%s player=%s dat=%s ou=%s",
 		       int(impl_->gothic->version().game), int(impl_->gothic->version().patch),
 		       std::string(impl_->gothic->defaultWorld()).c_str(), std::string(impl_->gothic->defaultPlayer()).c_str(),
@@ -1940,7 +3406,12 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		                                                           : std::string(impl_->gothic->defaultWorld());
 		const char* legacyPak = cfg.legacyPakPath != nullptr && *cfg.legacyPakPath ? cfg.legacyPakPath : cfg.pakPath;
 		if (legacyPak != nullptr && *legacyPak) impl_->legacyPak = legacyPak;
-		const bool legacyPossible = impl_->legacyWanted && LegacyScene::probe(legacyPak, worldName);
+#ifdef __3DS__
+		impl_->initVideoPlayer(cfg.pakPath, legacyPak);
+		impl_->initLegacyMusicBackend(cfg.pakPath, legacyPak);
+#endif
+		const g3::Pak* sharedPak = impl_->portUi ? impl_->portUi->pak() : nullptr;
+		const bool legacyPossible = impl_->legacyWanted && LegacyScene::probe(legacyPak, worldName, sharedPak);
 		PortEngine::setLegacyWorldEnabled(legacyPossible);
 		impl_->presenter.setLegacyWorld(legacyPossible);
 		OG_LOG("start: Legacy renderer %s (pak=%s)", legacyPossible ? "requested" : "unavailable",
@@ -1956,24 +3427,28 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		impl_->gothic->setGame(std::move(session));
 
 		if (legacyPossible && !impl_->legacyPak.empty()) {
+			impl_->releasePhysicsForLegacy();
 			auto leg = std::make_unique<LegacyScene>();
 #ifdef __3DS__
 			const bool legacyConsole = true;
 #else
 			const bool legacyConsole = false;
 #endif
-			if (leg->open(impl_->legacyPak.c_str(), worldName, impl_->settings, legacyConsole)) {
+			if (leg->open(impl_->legacyPak.c_str(), worldName, impl_->settings, legacyConsole, sharedPak)) {
 				impl_->legacy = std::move(leg);
 				impl_->presenter.setLegacyWorld(true);
 				impl_->presenter.setLegacyCharacters(true);
 #ifdef __3DS__
 				impl_->presenter.setLegacyVobs(true);
+				impl_->legacyPreloadPending = true;
 #endif
 				PortEngine::setLegacyWorldEnabled(true);
+#ifndef __3DS__
 				if (Camera* lc = impl_->gothic->camera()) {
 					const Tempest::Vec3 le = lc->originLwc();
 					impl_->legacy->preload(le.x, le.y, le.z);
 				}
+#endif
 				OG_LOG("start: Legacy world ok world=%s", impl_->legacy->worldName().c_str());
 			} else {
 				impl_->presenter.setLegacyWorld(false);
@@ -1997,12 +3472,15 @@ bool OpenGothicRuntime::start(const OpenGothicConfig& cfg, std::string* error) {
 		impl_->renderUi[1].init();
 		if (!impl_->parallelProbeDone) {
 			impl_->parallelProbeDone = true;
-			impl_->parallelSupported = impl_->probeParallelCores();
+			impl_->parallelProbeOk = impl_->probeParallelCores();
+			if (!impl_->parallelProbeOk)
+				ogDiag("render: core probe result parallel=0; render thread will stay synchronous");
 		}
 #endif
 		applySettings();
 		impl_->refreshWorldInfo();
 		impl_->active = true;
+		if (cfg.startMenu) impl_->openStartMenu();
 		return true;
 	} catch (const std::exception& e) {
 		OG_LOG("start failed: %s", e.what());
@@ -2030,8 +3508,15 @@ void OpenGothicRuntime::stop() {
 bool OpenGothicRuntime::active() const { return impl_ && impl_->active && impl_->gothic != nullptr; }
 
 bool OpenGothicRuntime::updateBottomScreen() {
+	ogTrace("main: bottom enter");
 	try {
-		return active() && impl_->gothic->gameSession() && impl_->portUi && impl_->portUi->drawBottom();
+		static uint32_t bottomTrace = 0;
+		const bool bt = bottomTrace < 2;
+		if (bt) { ++bottomTrace; ogDiag("render: bottom enter"); }
+		const bool drawn = active() && impl_->gothic->gameSession() && impl_->portUi && impl_->portUi->drawBottom();
+		if (bt) ogDiag("render: bottom ret=%d", int(drawn));
+		ogTrace("main: bottom ret=%d", int(drawn));
+		return drawn;
 	} catch (const std::exception& e) {
 		ogDiag("runtime bottom exception: %s", e.what());
 		return false;
@@ -2098,6 +3583,9 @@ bool OpenGothicRuntime::quickLoad() {
 void OpenGothicRuntime::trimMemory() {
 #ifdef __3DS__
 	if (!impl_) return;
+	// The render thread may be inside legacy->update/draw or hold gApiLock;
+	// stop it at the frame boundary before releasing renderer caches/physics.
+	if (!impl_->stopRenderThread()) return;
 	impl_->presenter.reset();
 	if (impl_->gothic) {
 		if (GameSession* sess = impl_->gothic->gameSession()) {
@@ -2113,19 +3601,76 @@ bool OpenGothicRuntime::menuOpen() const { return impl_ && impl_->menuOpen; }
 
 void OpenGothicRuntime::openMenu() {
 	if (!impl_) return;
+	if (impl_->portUi && impl_->portUi->creditsActive()) {
+		// In the credits screen B/START exits; START arrives here from main().
+		impl_->portUi->closeCredits();
+		impl_->prevButtons = 0;
+		return;
+	}
+	if (impl_->videoPlaying) {
+		// B/START skips an active video instead of opening the menu.
+		impl_->stopVideoPlayback();
+		impl_->prevButtons = 0;
+		return;
+	}
+	if (impl_->gothic && impl_->gothic->world() != nullptr &&
+	    impl_->gothic->world()->script().dmaCutsceneMenuBlocked()) {
+		impl_->prevButtons = 0;
+		return;
+	}
+	impl_->updateWorldDisplayName();
+	impl_->refreshSaveSlots();
 	impl_->menu.open(g3::Menu::PAGE_MAIN);
 	impl_->menuOpen = true;
 	impl_->menuMessage.clear();
+	impl_->lastSaveError.clear();
+	impl_->prevButtons = 0;
+}
+
+bool OpenGothicRuntime::openCredits() {
+	if (!impl_ || !impl_->portUi) return false;
+	if (impl_->videoPlaying) impl_->stopVideoPlayback();
+	if (impl_->menuOpen) {
+		impl_->menu.close();
+		impl_->menuOpen = false;
+	}
+	impl_->prevButtons = 0;
+	return impl_->portUi->openStartCredits();
+}
+
+bool OpenGothicRuntime::creditsActive() const {
+	return impl_ && impl_->portUi && impl_->portUi->creditsActive();
 }
 
 void OpenGothicRuntime::closeMenu() {
 	if (!impl_) return;
 	impl_->menu.close();
 	impl_->menuOpen = false;
+	impl_->prevButtons = 0;
 }
 
 OpenGothicMenuResult OpenGothicRuntime::menuInput(const OpenGothicMenuInput& in) {
 	if (!impl_ || !impl_->menuOpen) return OpenGothicMenuResult::None;
+	if (in.rename && impl_->menu.page() == g3::Menu::PAGE_MAIN && impl_->portUi &&
+	    impl_->portUi->hasCreditsAssets()) {
+		impl_->menu.close();
+		impl_->menuOpen = false;
+		impl_->prevButtons = 0;
+		impl_->portUi->openStartCredits();
+		return OpenGothicMenuResult::Closed;
+	}
+	if (in.rename && impl_->menu.page() == g3::Menu::PAGE_GAME && impl_->isArcholos2Session()) {
+		// Archolos 2.0 Hardcore selector: the pause-menu "Игра" page cycles
+		// Normal / Expert / Master / Madness / Custom.  The selection is
+		// stored in Gothic.ini [HARDCORE] and applied on the next new game.
+		const g3::og::HardcoreMode cur = g3::og::readHardcoreModeFromSettings();
+		const g3::og::HardcoreMode next = g3::og::nextHardcoreMode(cur);
+		if (g3::og::writeHardcoreModeToSettings(next)) Gothic::flushSettings();
+		char msg[96];
+		std::snprintf(msg, sizeof(msg), "Hardcore: %s (next new game)", g3::og::hardcoreModeName(next));
+		impl_->menuMessage = msg;
+		return OpenGothicMenuResult::Changed;
+	}
 	g3::MenuInput mi;
 	mi.up = in.up;
 	mi.down = in.down;
@@ -2138,6 +3683,7 @@ OpenGothicMenuResult OpenGothicRuntime::menuInput(const OpenGothicMenuInput& in)
 	const g3::MenuAction act = impl_->menu.update(mi, impl_->settings);
 	if (act == g3::MENU_CLOSED) {
 		impl_->menuOpen = false;
+		impl_->prevButtons = 0;
 		return OpenGothicMenuResult::Closed;
 	}
 	if (act == g3::MENU_CHANGED || act == g3::MENU_RESET_GRAPHICS) {
@@ -2148,6 +3694,7 @@ OpenGothicMenuResult OpenGothicRuntime::menuInput(const OpenGothicMenuInput& in)
 	}
 	if (act == g3::MENU_EXIT) {
 		impl_->menuOpen = false;
+		impl_->prevButtons = 0;
 		return OpenGothicMenuResult::Exit;
 	}
 	if (act == g3::MENU_SAVE_SLOT || act == g3::MENU_LOAD_SLOT ||
@@ -2168,20 +3715,216 @@ OpenGothicMenuResult OpenGothicRuntime::menuInput(const OpenGothicMenuInput& in)
 			return OpenGothicMenuResult::None;
 		}
 		if (loading) {
+			if (slot >= 0 && slot < g3::SAVE_ALL &&
+			    impl_->saveSlots[size_t(slot)].used &&
+			    !impl_->saveSlotCompatible[size_t(slot)]) {
+				impl_->menuMessage = impl_->saveSlotReasons[size_t(slot)].empty()
+				    ? "incompatible save" : impl_->saveSlotReasons[size_t(slot)];
+				return OpenGothicMenuResult::None;
+			}
 			if (impl_->loadSlot(file)) return OpenGothicMenuResult::Closed;
-			impl_->menuMessage = "Load failed";
+			impl_->menuMessage = impl_->lastSaveError.empty() ? "Load failed" : impl_->lastSaveError;
+			impl_->refreshSaveSlots();
 		} else {
 			const bool ok = impl_->saveSlot(file, "OpenGothic save");
-			impl_->menuMessage = ok ? "Game saved" : "Save failed";
+			if (ok) {
+				impl_->menuMessage = "Game saved";
+				impl_->refreshSaveSlots();
+			} else {
+				impl_->menuMessage = impl_->lastSaveError.empty() ? "Save failed" : impl_->lastSaveError;
+			}
 		}
 		return OpenGothicMenuResult::None;
+	}
+	if (g3::Menu::savePage(impl_->menu.page())) {
+		const int slot = impl_->menu.saveSlot();
+		if (slot >= 0 && slot < g3::SAVE_ALL &&
+		    !impl_->saveSlotReasons[size_t(slot)].empty())
+			impl_->menuMessage = impl_->saveSlotReasons[size_t(slot)];
+		else if (impl_->menuMessage.rfind("incompatible", 0) == 0)
+			impl_->menuMessage.clear();
 	}
 	return OpenGothicMenuResult::None;
 }
 
+bool OpenGothicRuntime::startMenuActive() const { return impl_ && impl_->startMenuActive; }
+
+bool OpenGothicRuntime::videoActive() const { return impl_ && impl_->videoPlaying; }
+
+void OpenGothicRuntime::openStartMenu() {
+	if (impl_) impl_->openStartMenu();
+}
+
+OpenGothicStartMenuResult OpenGothicRuntime::startMenuInput(const OpenGothicMenuInput& in) {
+	if (!impl_ || !impl_->startMenuActive) return OpenGothicStartMenuResult::None;
+	if (impl_->menuOpen) {
+		// The options and load pages opened from the start screen are the
+		// port's own g3::Menu pages over STARTSCREEN; B returns to the menu.
+		const OpenGothicMenuResult mr = menuInput(in);
+		if (mr == OpenGothicMenuResult::Exit) return OpenGothicStartMenuResult::Exit;
+		if (mr == OpenGothicMenuResult::Changed) return OpenGothicStartMenuResult::Changed;
+		if (mr == OpenGothicMenuResult::Closed) {
+			impl_->prevButtons = 0;
+			return OpenGothicStartMenuResult::None;
+		}
+		return OpenGothicStartMenuResult::None;
+	}
+	if (in.up || in.down || in.left || in.right || in.confirm || in.back || in.close) {
+		OG_LOG("start menu: input up=%d down=%d left=%d right=%d confirm=%d back=%d close=%d sel=%d",
+		       int(in.up), int(in.down), int(in.left), int(in.right), int(in.confirm), int(in.back),
+		       int(in.close), impl_->startMenu.selected());
+	}
+	g3::MenuInput mi;
+	mi.up = in.up;
+	mi.down = in.down;
+	mi.left = in.left;
+	mi.right = in.right;
+	mi.confirm = in.confirm;
+	mi.back = in.back;
+	mi.close = in.close;
+	bool moved = false;
+	const g3::StartAction a = impl_->startMenu.update(mi, &moved);
+	if (a != g3::START_NONE) {
+		OG_LOG("start menu: action=%d", int(a));
+	}
+	switch (a) {
+	case g3::START_NEW_GAME:
+		impl_->closeStartMenu();
+		return OpenGothicStartMenuResult::Closed;
+	case g3::START_CONTINUE:
+		if (impl_->loadSlot("save_slot_0.sav")) return OpenGothicStartMenuResult::Closed;
+		impl_->startMenuToast = impl_->lastSaveError.empty() ? "Unable to load save" : impl_->lastSaveError;
+		impl_->startMenuToastTime = 2.5f;
+		return OpenGothicStartMenuResult::None;
+	case g3::START_LOAD:
+		impl_->refreshSaveSlots();
+		impl_->menu.open(g3::Menu::PAGE_LOAD);
+		impl_->menuOpen = true;
+		impl_->menuMessage.clear();
+		impl_->lastSaveError.clear();
+		impl_->prevButtons = 0;
+		return OpenGothicStartMenuResult::None;
+	case g3::START_OPTIONS:
+		impl_->menu.open(g3::Menu::PAGE_OPTIONS);
+		impl_->menuOpen = true;
+		impl_->menuMessage.clear();
+		impl_->lastSaveError.clear();
+		impl_->prevButtons = 0;
+		return OpenGothicStartMenuResult::None;
+	case g3::START_INTRO:
+		if (!impl_->playVideosSetting()) {
+			impl_->startMenuToast = "Videos are disabled in Gothic.ini";
+			impl_->startMenuToastTime = 2.5f;
+			return OpenGothicStartMenuResult::None;
+		}
+		if (!impl_->startVideoPlayback("IntroKm.bik")) {
+			impl_->startMenuToast = "Intro video is not installed (video.pak)";
+			impl_->startMenuToastTime = 2.5f;
+			return OpenGothicStartMenuResult::None;
+		}
+		impl_->videoReturnsToMenu = true;
+		impl_->prevButtons = 0;
+		OG_LOG("start menu: playing intro");
+		return OpenGothicStartMenuResult::None;
+	case g3::START_CREDITS:
+		if (impl_->portUi && impl_->portUi->openStartCredits()) {
+			impl_->creditsFromStartMenu = true;
+			impl_->closeStartMenu();
+			OG_LOG("start menu: playing credits");
+			return OpenGothicStartMenuResult::Closed;
+		}
+		impl_->startMenuToast = "Credits are not installed";
+		impl_->startMenuToastTime = 2.5f;
+		return OpenGothicStartMenuResult::None;
+	case g3::START_EXIT:
+		return OpenGothicStartMenuResult::Exit;
+	default:
+		break;
+	}
+	return OpenGothicStartMenuResult::None;
+}
+
 void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	if (!active()) return;
+	ogTrace("main: tick enter dt=%u", unsigned(dtMs));
 	try {
+	if (impl_->swallowMenuButtons) {
+		// The button that closed the start menu is not the game's first press.
+		impl_->prevButtons = input.buttons;
+		impl_->swallowMenuButtons = false;
+	}
+	uint64_t dt = dtMs;
+	if (dt > 50) dt = 50;
+	const float dtF = float(dt) / 1000.0f;
+
+	// Videos run before the world and the start screen: the menu's "Intro"
+	// item and New Game's startup intro both pause everything until done.
+	if (impl_->videoPlaying) {
+		if (impl_->videoHold > 0.0f) impl_->videoHold -= dtF;
+		const bool skip = impl_->videoHold <= 0.0f &&
+		                  (input.panel.confirm || input.panel.back || input.panel.select);
+		if (skip) {
+			impl_->stopVideoPlayback();
+			impl_->prevButtons = input.buttons;
+			if (!impl_->startMenuActive) {
+				impl_->videoReturnsToMenu = false;
+				return;
+			}
+		}
+#ifdef __3DS__
+		if (impl_->videoPlayer && impl_->videoPlaying) {
+			impl_->videoPlayer->update(dtF);
+			if (!impl_->videoPlayer->active()) {
+				impl_->stopVideoPlayback();
+			} else if (impl_->portUi) {
+				impl_->portUi->updateVideoOverlay(uint32_t(dt),
+				                                  double(impl_->videoPlayer->seconds()) * 1000.0, true);
+			}
+		} else if (impl_->videoPlaying) {
+			impl_->stopVideoPlayback();
+		}
+#else
+		if (impl_->videoPlaying) {
+			impl_->videoFallbackMs += double(dt);
+			if (impl_->portUi)
+				impl_->portUi->updateVideoOverlay(uint32_t(dt), impl_->videoFallbackMs, true);
+			if (impl_->videoFallbackMs >= impl_->videoFallbackDurationMs)
+				impl_->stopVideoPlayback();
+		}
+#endif
+		impl_->prevButtons = input.buttons;
+		if (impl_->videoPlaying) return;
+		impl_->videoReturnsToMenu = false;
+	}
+	if (impl_->creditsFromStartMenu && impl_->portUi && !impl_->portUi->creditsActive()) {
+		// The credits from the main menu are over: back to the start screen.
+		impl_->creditsFromStartMenu = false;
+		impl_->prevButtons = input.buttons;
+		impl_->openStartMenu();
+		return;
+	}
+	if (impl_->startMenuActive) {
+		// The world waits on the Legacy start menu. Keep its menu theme
+		// running when music.pak is installed; the world has not begun yet.
+		if (impl_->startMenuToastTime > 0.0f) {
+			impl_->startMenuToastTime = std::max(0.0f, impl_->startMenuToastTime - dtF);
+			if (impl_->startMenuToastTime <= 0.0f) impl_->startMenuToast.clear();
+		}
+#ifdef __3DS__
+		if (impl_->legacyMusic) {
+			impl_->legacyMusic->setVolume(std::clamp(float(impl_->settings.musicVolume) / 10.0f, 0.0f, 1.0f));
+			impl_->legacyMusic->setSystemTheme("SYS_MENU");
+			g3::Vec3 pos {};
+			impl_->legacyMusic->update(dtF, pos, 12.0f, g3::MUSIC_CALM);
+		}
+#endif
+		impl_->prevButtons = input.buttons;
+		return;
+	}
+	// Run script-requested save/load outside the VM call that produced the
+	// signal; return so the next frame starts from the new/unchanged session.
+	if (impl_->processPendingIo() != 0)
+		return;
 	if (impl_->menuOpen) return;
 	Gothic& g = *impl_->gothic;
 
@@ -2191,21 +3934,46 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	if (load == Gothic::LoadState::Finalize || load == Gothic::LoadState::FailedLoad ||
 	    load == Gothic::LoadState::FailedSave) {
 #ifdef __3DS__
-		impl_->stopRenderThread();
+		if (!impl_->stopRenderThread()) {
+			impl_->active = false;
+			return;
+		}
 #endif
 		g.finishLoading();
 		impl_->refreshWorldInfo();
+		if (load == Gothic::LoadState::Finalize) {
+			impl_->syncLegacyWorldToCurrent();
+			if (impl_->portUi) impl_->portUi->reset();
+			if (impl_->inventory) impl_->inventory->onWorldChanged();
+			if (impl_->dialogs) impl_->dialogs->onWorldChanged();
+			if (impl_->playerControl) impl_->playerControl->clearInput();
+			impl_->clearControlState();
+		}
 	} else if (load != Gothic::LoadState::Idle) {
 		return;
 	}
-	if (impl_->portUi && load == Gothic::LoadState::Finalize) impl_->portUi->reset();
 
 #ifdef __3DS__
 	double rtG = 0, rtAnim = 0, rtUi = 0, rtTail = 0, rtCamPre = 0, rtCamTick = 0, rtLst = 0;
 #endif
-	uint64_t dt = dtMs;
-	if (dt > 50) dt = 50;
-	const float dtF = float(dt) / 1000.0f;
+
+	// Queue video requests from scripts (PLAYVIDEO / STARTFINALBOARDSCREDITS).
+	{
+		if (!impl_->pendingVideoPlay && !impl_->videoPlaying) {
+			std::string vreq;
+			if (g3::og::takeVideoRequest(vreq)) {
+				impl_->pendingVideoName = std::move(vreq);
+				impl_->pendingVideoPlay = true;
+			}
+		}
+		if (impl_->pendingVideoPlay && !impl_->videoPlaying) {
+			impl_->pendingVideoPlay = false;
+			const std::string name = std::move(impl_->pendingVideoName);
+			impl_->pendingVideoName.clear();
+			impl_->startVideoPlayback(name);
+		}
+	}
+	if (impl_->videoPlaying) return;
 
 	auto mapButton = [](uint32_t bit, KeyCodec::Action& action) -> bool {
 		switch (bit) {
@@ -2230,13 +3998,38 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	};
 
 	bool uiCapture = false;
-	if (impl_->portUi) impl_->portUi->preTick(g, uint32_t(dt), dtF, input.panel, uiCapture);
+	if (impl_->portUi)
+		impl_->portUi->preTick(g, uint32_t(dt), dtF, input.panel, uiCapture, input.buttons);
+	if (impl_->creditsFromStartMenu && impl_->portUi && !impl_->portUi->creditsActive()) {
+		impl_->creditsFromStartMenu = false;
+		impl_->prevButtons = input.buttons;
+		impl_->openStartMenu();
+		return;
+	}
+	if (impl_->portUi && impl_->portUi->creditsActive()) {
+		// Credits pause the world (STARTMENUS pauses oCGame in the original).
+#ifdef __3DS__
+		if (impl_->legacyMusic) impl_->updateLegacyMusic(dtF, g);
+#endif
+		impl_->prevButtons = input.buttons;
+		return;
+	}
 	if (g.world() && g.world()->isCutsceneLock()) uiCapture = true;
 
+#ifdef G3DS_RG52
+	const bool consoleScheme = false;
+#else
 	const bool consoleScheme = impl_->settings.scheme == g3::CONTROLS_CONSOLE;
+#endif
 	const bool g1Controls = g.version().game == 1 || Gothic::settingsGetI("GAME", "USEGOTHIC1CONTROLS") != 0;
 	const uint32_t cur = input.buttons;
 	const uint32_t changed = cur ^ impl_->prevButtons;
+	impl_->updateArcholosKeyState(g, cur, !g.isPause() && !uiCapture);
+	if (GameSession* keySess = g.gameSession(); keySess != nullptr && keySess->script() != nullptr) {
+		int dx = 0, dy = 0, wheel = 0;
+		keySess->script()->dmaMouse(dx, dy, wheel,
+		                            (cur & OGButton_Action) != 0, false, (cur & OGButton_Parade) != 0);
+	}
 
 	if (!g.isPause() && impl_->playerControl) {
 		auto pressKey = [&](KeyCodec::Action a, KeyCodec::Mapping m = KeyCodec::Mapping::Primary) {
@@ -2344,12 +4137,28 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 #ifdef __3DS__
 		const double rtG0 = g3::sys::timeMs();
 #endif
+		g3::og::archolosSyncGameState(g.gameSession() != nullptr ? g.gameSession()->script() : nullptr,
+		                              g.isPause(), g.checkLoading() != Gothic::LoadState::Idle,
+		                              g.checkLoading() == Gothic::LoadState::Saving, false);
+#ifdef G3DS_RG52
+		{ rgtime::Timer timer(rgtime::Simulation); g.tick(dt); }
+#else
 		g.tick(dt);
+#endif
 		if (g.gameSession() == nullptr) return;
 #ifdef __3DS__
 		rtG = g3::sys::timeMs() - rtG0;
+		{
+			static bool loggedFirstTick = false;
+			if (!loggedFirstTick) {
+				loggedFirstTick = true;
+				PortEngine::ogDiagMem("legacy after tick 1");
+			}
+		}
 #endif
 		impl_->playerControl->tickFocus();
+		if (g.world() != nullptr && g.player() != nullptr)
+			g.world()->script().dmaFocus(*g.player(), impl_->playerControl->focus());
 		if (!uiCapture && impl_->pendingFocusToggle) {
 			impl_->pendingFocusToggle = false;
 			impl_->toggleTargetLock(g);
@@ -2377,6 +4186,11 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 				if (!consoleScheme) {
 					if (input.moveY > 0.35f) fwd = 1.0f;
 					else if (input.moveY < -0.35f) fwd = -1.0f;
+#ifdef G3DS_RG52
+					strafeL = input.moveX < -0.35f;
+					strafeR = input.moveX >  0.35f;
+					turnDeg = -input.lookX * (75.f + 21.f * st.cameraSpeed) * dtF;
+#else
 					if (impl_->lockedTarget != nullptr) {
 						if (std::fabs(input.moveX) > 0.5f && std::fabs(input.moveX) > std::fabs(input.moveY)) {
 							fwd = 0.0f;
@@ -2387,6 +4201,7 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 						// Legacy classic: 95 deg/s from the left stick, 180 deg/s from the C-stick.
 						turnDeg = -(input.moveX * 95.0f + input.lookX * 180.0f) * dtF;
 					}
+#endif
 					if (cam != nullptr && input.lookY != 0.0f) {
 						const float tilt = inv * input.lookY;
 						cam->onRotateMouse({-tilt * 60.0f * dtF, 0.0f});
@@ -2542,9 +4357,19 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		rtAnim = g3::sys::timeMs() - rtA0;
 		}
 #else
+#ifdef G3DS_RG52
+		rgtime::Timer timer(rgtime::Anim);
+#endif
 		g.updateAnimation(dt);
 #endif
 	}
+#ifdef G3DS_RG52
+	if (impl_->portUi) {
+		rgtime::Timer timer(rgtime::Ui);
+		impl_->portUi->postTick(g, uint32_t(dt), dtF);
+	}
+	rgtime::frame();
+#endif
 #ifdef __3DS__
 	if (impl_->portUi) {
 		const double rtU0 = g3::sys::timeMs();
@@ -2553,6 +4378,10 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	}
 	{
 	const double rtT0 = g3::sys::timeMs();
+#endif
+
+#ifdef __3DS__
+	if (impl_->legacyMusic) impl_->updateLegacyMusic(dtF, g);
 #endif
 
 	Camera* cam = g.camera();
@@ -2582,7 +4411,8 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 	}
 	if (cam->isToggleEnabled() && !cam->isCutscene()) {
 		Camera::Mode mode = Camera::Normal;
-		if (!cam->isFree() && impl_->portUi && impl_->portUi->dialogActive()) {
+		if (!cam->isFree() && impl_->portUi && impl_->portUi->dialogActive() &&
+		    !(g.world() != nullptr && g.world()->script().dmaDialogCameraOff())) {
 			mode = Camera::Dialog;
 		} else if (!cam->isFree() && cam->isFirstPerson()) {
 			mode = Camera::FirstPerson;
@@ -2676,6 +4506,7 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 		}
 	}
 #endif
+	ogTrace("main: tick done dt=%u", unsigned(dtMs));
 	} catch (const std::exception& e) {
 		ogDiag("runtime tick exception: %s", e.what());
 		impl_->active = false;
@@ -2689,10 +4520,23 @@ void OpenGothicRuntime::tick(uint32_t dtMs, const OpenGothicInput& input) {
 
 bool OpenGothicRuntime::render(uint8_t frameId) {
 	if (!active()) return false;
+	const bool creditsOn = impl_->portUi && impl_->portUi->creditsActive();
 #ifdef __3DS__
-	if (impl_->legacy && impl_->legacy->active() && impl_->parallelSupported)
+	if (impl_->startMenuActive || impl_->videoPlaying || creditsOn) {
+		if (impl_->renderThreadRunning) {
+			if (!impl_->stopRenderThread()) return false;
+		}
+		return impl_->renderOverlayOnly(frameId);
+	}
+	impl_->ensureLegacyPreloaded();
+	if (impl_->legacy && impl_->legacy->active())
 		return impl_->renderAsync(frameId);
-	if (impl_->renderThreadRunning) impl_->stopRenderThread();
+	if (impl_->renderThreadRunning) {
+		if (!impl_->stopRenderThread()) return false;
+	}
+#else
+	if (impl_->startMenuActive || impl_->videoPlaying || creditsOn)
+		return impl_->renderOverlayOnly(frameId);
 #endif
 	try {
 	World* w = impl_->gothic->world();
@@ -2722,6 +4566,12 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 	Resources::resetRecycled(fId);
 #else
 	wview->preFrameUpdate(*cam, w->tickCount(), fId);
+#ifdef G3DS_RG52
+	// Legacy consumes poses directly. Keep the world effects clock above,
+	// but skip copying desktop instance/mesh buffers into the CPU adapter.
+	if (legacyOn) Resources::resetRecycled(fId);
+	else
+#endif
 	{
 		Tempest::Device& dev = *impl_->device;
 		Tempest::CommandBuffer cb = dev.commandBuffer();
@@ -2862,11 +4712,16 @@ bool OpenGothicRuntime::render(uint8_t frameId) {
 	const double rpu0 = g3::sys::timeMs();
 #endif
 	if (impl_->ui.ready()) {
-		if (impl_->menuOpen) {
-			char status[96];
-			std::snprintf(status, sizeof(status), "%s", impl_->cachedWorld.empty() ? "OpenGothic" : impl_->cachedWorld.c_str());
-			impl_->menu.draw(impl_->ui, impl_->settings, status,
-			                 impl_->menuMessage.empty() ? nullptr : impl_->menuMessage.c_str(), nullptr);
+		if (impl_->videoPlaying) {
+			impl_->drawVideoFrame(impl_->ui);
+			if (impl_->portUi) impl_->portUi->drawTop(impl_->ui, *impl_->gothic);
+		} else if (impl_->menuOpen) {
+			const std::string status = impl_->menuStatusLine();
+			impl_->fillSaveMenuView(impl_->saveMenuView);
+			impl_->menu.draw(impl_->ui, impl_->settings, status.c_str(),
+			                 impl_->menuMessage.empty() ? nullptr : impl_->menuMessage.c_str(),
+			                 &impl_->saveMenuView);
+			impl_->drawMenuOverlayLines(impl_->ui);
 		} else {
 			if (impl_->portUi) impl_->portUi->drawTop(impl_->ui, *impl_->gothic);
 			if (impl_->settings.showFps) {

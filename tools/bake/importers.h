@@ -111,6 +111,10 @@ size_t zenExtractFiles(const ZenGame& game, const std::vector<std::string>& exts
                        std::vector<std::string>& notes);
 // Every .ZEN file of the mounted archives with its size, the biggest first.
 std::vector<std::pair<std::string, size_t>> zenGameWorlds(const ZenGame& game);
+// Every .bik video of the mounted archives (full VFS paths, sorted).
+std::vector<std::string> zenGameVideos(const ZenGame& game);
+// Streams one file of the mounted archives to `dest` (for ffmpeg); false with the reason in `why`.
+bool zenGameExtractFile(const ZenGame& game, const std::string& name, const std::string& dest, std::string& why);
 // Its size in bytes (the file the mounted archives show), 0 if there is none.
 size_t zenGameFileSize(const ZenGame& game, const std::string& name);
 void importZenWorld(std::shared_ptr<const ZenGame> game, const ZenImportOptions& opt, SrcScene& scene);
@@ -190,6 +194,14 @@ bool importZenMenuScript(std::shared_ptr<const ZenGame> game, SrcScript& script,
 // False, with a line in `notes`, if they are not in the archives.
 struct SrcFonts;
 bool importZenFonts(std::shared_ptr<const ZenGame> game, SrcFonts& fonts, std::vector<std::string>& notes);
+
+// Credits STXT / video SRT and their fonts/textures (Archolos 2.0: KM_Credits.mod,
+// KM_Videos.mod, KM_Textures.mod). Returns false, without any note, when the
+// archives have none (Gothic 1/2, Archolos 1.2.11).
+struct SrcMedia;
+bool importZenMedia(std::shared_ptr<const ZenGame> game, SrcMedia& media, std::vector<std::string>& notes);
+// Texture lookup of the mounted archives for the media baker (`media_bake.h`).
+std::function<bool(const std::string&, SrcImage&)> zenTextureLoader(std::shared_ptr<const ZenGame> game);
 
 // The words people say (OU.BIN). Returns false, with a line in `notes`, if the
 // game has none.

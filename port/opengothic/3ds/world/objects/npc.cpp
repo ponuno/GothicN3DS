@@ -1,5 +1,7 @@
 #include "npc.h"
 
+#include <cctype>
+#include <cstdio>
 #include <Tempest/Matrix4x4>
 #include <Tempest/Log>
 
@@ -20,6 +22,7 @@
 #include "resources.h"
 #include "og_legacy.h"
 #include "og_npc_schedule.h"
+#include "og_archolos.h"
 #ifdef __3DS__
 #include "og_diag.h"
 #include "sys.h"
@@ -88,7 +91,55 @@ struct OgProfCtx final {
 
 using namespace Tempest;
 
+// Archolos 2.0 content detection without session-spanning state.  These
+// symbols exist only in the 2.0 DAT (old 1.2.11 has SPL_MASTEROFDISASTER=60
+// instead of SPL_TRFVOLKERDOG and no SPELL_LOGIC_TRFDOGGO).
+static bool isArcholos2Script(GameScript& script) {
+  return script.hasSymbolName("ARCHOLOSPATCHESAPPLIED") &&
+         script.hasSymbolName("SPL_TRFVOLKERDOG") &&
+         script.hasSymbolName("SPELL_LOGIC_TRFDOGGO");
+  }
+
 static std::string_view humansTorchOverlay = "_TORCH.MDS";
+
+// Archolos 2.0 oCNPC::PutInInv hook: runs an item's custom MAGIC function when
+// the item enters an NPC inventory.  The hook body reads the item through ESI
+// and the global ITEM handle; both are supplied here.
+static void archolosNotifyItemPutInInv(GameScript& script,
+                                       const std::shared_ptr<zenkit::INpc>& self,
+                                       Item* it, bool isPlayer) {
+  if(it == nullptr)
+    return;
+  // Archolos 2.0 oCNPCInventory::Insert hook: for non-player owners call
+  // B_ONITEMTAKEN (quest item pickup logic), except while unpacking.
+  if(!isPlayer) {
+    auto& vm = script.getVm();
+    auto* inside = vm.find_symbol_by_name("INSIDEUNPACKITEMS");
+    const bool unpacking = inside != nullptr && inside->get_int() != 0;
+    auto* fn = vm.find_symbol_by_name("B_ONITEMTAKEN");
+    if(!unpacking && fn != nullptr && fn->type() == zenkit::DaedalusDataType::FUNCTION) {
+      auto itemRef = std::shared_ptr<zenkit::IItem>(
+        std::shared_ptr<zenkit::DaedalusInstance>(), &it->handle());
+      try {
+        vm.call_function<void>(fn, itemRef);
+      } catch (...) {
+      }
+    }
+  }
+  if(it->handle().magic <= 0)
+    return;
+  if(!g3::og::archolosHasEngineHook(&script, "OCNPC__PUTININV_HOOK"))
+    return;
+  g3::og::EngineHookCall call;
+  call.self = self;
+  call.item = std::shared_ptr<zenkit::IItem>(
+    std::shared_ptr<zenkit::DaedalusInstance>(), &it->handle());
+  const int32_t ptr = g3::og::archolosInstancePtr(&script, call.item);
+  if(ptr == 0)
+    return;
+  call.esi = ptr;
+  g3::og::archolosInvokeEngineHook(&script, "OCNPC__PUTININV_HOOK", call);
+}
 
 std::string_view Npc::Routine::wayPointName() const {
   return point!=nullptr ? point->name : fallbackName;
@@ -377,6 +428,8 @@ void Npc::load(Serialize &fin, size_t id, std::string_view directory) {
   if(fin.version()>44)
     fin.read(manaInvested,aiExpectedInvest);
   fin.read(spellInfo);
+  if(castLevel==CS_NoCast || currentSpellCast==size_t(-1))
+    clearPendingTransform(); // stale pending transform without an active cast
   loadTrState(fin);
   loadAiState(fin);
 
@@ -681,7 +734,10 @@ bool Npc::resetPositionToTA() {
   const bool isDragon = (g2 && guild()==GIL_DRAGON);
   const bool isDead   = this->isDead();
 
-  if(isDead && !invent.hasMissionItems() && !isDragon)
+  // Archolos 2.0 (ZARCHOLOS.PATCH section 38): dead dragons follow the same
+  // removal rules as other dead NPCs (mission items are still preserved).
+  const bool keepDeadDragon = isDragon && !isArcholos2Script(owner.script());
+  if(isDead && !invent.hasMissionItems() && !keepDeadDragon)
     return false;
 
   invent.clearSlot(*this,"",currentInteract!=nullptr);
@@ -782,6 +838,17 @@ void Npc::checkHealth(bool allowUnconscious, HitSound sndMask) {
 
 void Npc::onNoHealth(bool death, HitSound sndMask) {
   ticket.wake();
+  clearPendingTransform();
+  {
+    g3::og::EngineHookCall hookCall;
+    hookCall.self = handlePtr();
+    if (lastHit != nullptr)
+      hookCall.other = lastHit->handlePtr();
+    hookCall.esi = g3::og::archolosInstancePtr(&owner.script(), hookCall.self);
+    if(hookCall.esi.value_or(0) != 0)
+      g3::og::archolosInvokeEngineHook(&owner.script(),
+        death ? "OCNPC__DODIE_HOOK" : "OCNPC__DROPUNCONSCIOUS_HOOK", hookCall);
+  }
   invent.switchActiveWeapon(*this,Item::NSLOT);
   visual.dropWeapon(*this);
   visual.dropShield(*this);
@@ -1194,7 +1261,10 @@ const Animation::Sequence* Npc::setAnimAngGet(Anim a) {
 const Animation::Sequence* Npc::setAnimAngGet(Anim a, uint8_t comb) {
   auto st  = weaponState();
   auto wlk = walkMode();
-  return visual.startAnimAndGet(*this,a,comb,st,wlk);
+  const Animation::Sequence* sq = visual.startAnimAndGet(*this,a,comb,st,wlk);
+  if(sq!=nullptr && a!=Anim::MoveBack)
+    stepBackUntil = 0;
+  return sq;
   }
 
 void Npc::setAnimRotate(int rot) {
@@ -1396,6 +1466,23 @@ bool Npc::changeAttribute(Attribute a, int32_t val) {
     return false;
 
   if(val<0 && a==ATR_HITPOINTS) {
+    g3::og::EngineHookCall hookCall;
+    hookCall.self = handlePtr();
+    hookCall.ecx = g3::og::archolosInstancePtr(&owner.script(), hookCall.self);
+    if(hookCall.ecx.value_or(0) != 0) {
+      hookCall.stackArgs = { int32_t(a), val };
+      if(g3::og::archolosInvokeEngineHook(&owner.script(), "OCNPC__CHANGEATTRIBUTE_HOOK", hookCall) &&
+         hookCall.stackArgs.size() >= 2) {
+        if(hookCall.stackArgs[1] != val) {
+          PortEngine::ogDiag("archolos hook: CHANGEATTRIBUTE adjusted npc=%d val=%d->%d",
+                             int(hnpc->id), int(val), int(hookCall.stackArgs[1]));
+          }
+        val = hookCall.stackArgs[1];
+        }
+    }
+  }
+
+  if(val<0 && a==ATR_HITPOINTS) {
     if(isPlayer() && Gothic::inst().isGodMode())
       return false;
     if(isPlayer() && owner.currentCs()!=nullptr)
@@ -1580,6 +1667,12 @@ bool Npc::implTurnToFai(const Npc& oth, uint64_t dt) {
   if(&oth==this || oth.isDown())
     return false;
 
+  // Archolos 2.0 GAME:StepBackTurnToEnemy (default enabled): when disabled,
+  // do not turn to the enemy while a step/jump-back animation is active.
+  if(!isPlayer() && isStepBackTurnActive(owner.tickCount()) &&
+     !g3::og::stepBackTurnToEnemyEnabled())
+    return false;
+
   auto ws = weaponState();
   if(ws==WeaponState::NoWeapon)
     return false;
@@ -1753,6 +1846,15 @@ bool Npc::implGoTo(uint64_t dt, float destDist) {
 bool Npc::implAttack(uint64_t dt) {
   if(currentTarget==nullptr || isPlayer() || isTalk())
     return false;
+
+  // Archolos 2.0 (ZARCHOLOS.PATCH section 17): monsters drop the target when
+  // the hero is in a transformation form, so they do not keep attacking it.
+  if(currentTarget->isTransformedPlayer() && isArcholos2Script(owner.script())) {
+    fghAlgo.onClearTarget();
+    setTarget(nullptr);
+    nearestEnemy = nullptr;
+    return false;
+    }
 
   if(currentTarget->isDown()){
     // NOTE: don't clear internal target, to make scripts happy
@@ -1964,6 +2066,10 @@ bool Npc::implAttack(uint64_t dt) {
     }
 
   if(act==FightAlgo::MV_JUMPBACK || (act==FightAlgo::MV_WAIT && jmp) || (act==FightAlgo::MV_TURN && jmp)) {
+    if(!g3::og::archolosCanParadeJump(&owner.script(), *this, currentTarget)) {
+      fghAlgo.consumeAction();
+      return true;
+      }
     if(isSwim()) {
       fghAlgo.consumeAction();
       return true;
@@ -1979,7 +2085,9 @@ bool Npc::implAttack(uint64_t dt) {
       return true;
       }
     if(setAnim(Npc::Anim::MoveBack)) {
-      implFaiWait(visual.pose().animationTotalTime());
+      const uint64_t t = visual.pose().animationTotalTime();
+      stepBackUntil = owner.tickCount()+t;
+      implFaiWait(t);
       fghAlgo.consumeAction();
       }
     return true;
@@ -2233,6 +2341,16 @@ void Npc::commitDamage() {
 void Npc::takeDamage(Npc &other, const Bullet* b) {
   if(isDown())
     return;
+  if(b!=nullptr && isArcholos2Script(owner.script()) &&
+     g3::og::archolosHasEngineHook(&owner.script(), "ARROWCOLLISION_HOOK") &&
+     zenkit::INpc::aivar_count > 72) {
+    // Port-native ARROWCOLLISION_HOOK: no arrow damage to summon groups
+    // (AIVAR[72] 5..10) or to party members hit by the player.
+    const int tg = handle().aivar[72];
+    if((tg >= 5 && tg <= 10) ||
+       (handle().aivar[15] != 0 && other.isPlayer()))
+      return;
+  }
 
   assert(b==nullptr || !b->isSpell());
   const auto& pose    = visual.pose();
@@ -2280,7 +2398,7 @@ void Npc::takeDamage(Npc& other, const Bullet* b, const CollideMask bMask, int32
   DamageCalculator::Damage dmg={};
   DamageCalculator::Val    hitResult;
   SpellCategory            splCat     = SpellCategory::SPELL_BAD;
-  const bool               dontKill   = ((b==nullptr && splId==0) || (bMask & COLL_DONTKILL)) && !isSwim() &&
+  bool                     dontKill   = ((b==nullptr && splId==0) || (bMask & COLL_DONTKILL)) && !isSwim() &&
                                          owner.script().canNpcDropUnconscious(*this,other);
   int32_t                  damageType = DamageCalculator::damageTypeMask(other);
 
@@ -2294,6 +2412,48 @@ void Npc::takeDamage(Npc& other, const Bullet* b, const CollideMask bMask, int32
     }
 
   hitResult = DamageCalculator::damageValue(other,*this,b,isSpell,dmg,bMask);
+  int32_t osd = 0;
+  int32_t osdVictimPtr = 0;
+  if(g3::og::archolosHasEngineHook(&owner.script(), "ONDAMAGE_HOOK") ||
+     g3::og::archolosHasEngineHook(&owner.script(), "ONDAMAGESCRIPT_HOOK")) {
+    osdVictimPtr = g3::og::archolosInstancePtr(&owner.script(), handlePtr());
+    const int32_t attackerPtr = g3::og::archolosInstancePtr(&owner.script(), other.handlePtr());
+    if(osdVictimPtr != 0 && attackerPtr != 0) {
+      osd = g3::og::archolosHookMemAlloc(144);
+      if(osd != 0) {
+        g3::og::archolosHookMemWriteInt(osd, 8, attackerPtr);
+        g3::og::archolosHookMemWriteInt(osd, 16, 0);
+        g3::og::archolosHookMemWriteInt(osd, 20, 0);
+        g3::og::archolosHookMemWriteInt(osd, 24, isSpell ? splId : 0);
+        g3::og::archolosHookMemWriteInt(osd, 28, int32_t(splCat));
+        g3::og::archolosHookMemWriteInt(osd, 32, isSpell ? 1 : 0);
+        g3::og::archolosHookMemWriteInt(osd, 36, 0);
+        const auto ws = other.weaponState();
+        int32_t enumWeapon = 0;
+        if(ws==WeaponState::Bow || ws==WeaponState::CBow) enumWeapon = 4;
+        else if(ws!=WeaponState::NoWeapon) enumWeapon = 2;
+        g3::og::archolosHookMemWriteInt(osd, 40, enumWeapon);
+        for(size_t i=0; i<zenkit::DamageType::NUM && i<8; ++i)
+          g3::og::archolosHookMemWriteInt(osd, 44 + uint32_t(i*4), dmg[i]);
+        g3::og::archolosHookMemWriteFloat(osd, 76, float(hitResult.value));
+        g3::og::archolosHookMemWriteFloat(osd, 80, 1.0f);
+        g3::og::archolosHookMemWriteInt(osd, 140, dontKill ? 1 : 0);
+
+        g3::og::EngineHookCall hookCall;
+        hookCall.self  = handlePtr();
+        hookCall.other = other.handlePtr();
+        hookCall.ecx   = osdVictimPtr;
+        hookCall.stackArgs = { osd };
+        if(g3::og::archolosInvokeEngineHook(&owner.script(), "ONDAMAGE_HOOK", hookCall)) {
+          const float total = g3::og::archolosHookMemReadFloat(osd, 76);
+          if(total >= 0.f && total < 1000000.f)
+            hitResult.value = int32_t(total);
+          if(g3::og::archolosHookMemReadInt(osd, 140) != 0)
+            dontKill = true;
+        }
+      }
+    }
+  }
   if(!isSpell && !isDown() && hitResult.hasHit)
     owner.addWeaponHitEffect(other,b,*this);
 
@@ -2321,6 +2481,14 @@ void Npc::takeDamage(Npc& other, const Bullet* b, const CollideMask bMask, int32
   if(hitResult.value>0) {
     currentOther = &other;
     changeHitpoints(-hitResult.value,dontKill);
+    if(osd != 0 && g3::og::archolosHasEngineHook(&owner.script(), "ONDAMAGESCRIPT_HOOK")) {
+      g3::og::EngineHookCall hookCall;
+      hookCall.self  = handlePtr();
+      hookCall.other = other.handlePtr();
+      hookCall.ecx   = osdVictimPtr;
+      hookCall.stackArgs = { osd };
+      g3::og::archolosInvokeEngineHook(&owner.script(), "ONDAMAGESCRIPT_HOOK", hookCall);
+    }
 
     if(bMask&(COLL_APPLYVICTIMSTATE|COLL_DOEVERYTHING)) {
       owner.sendPassivePerc(*this,other,*this,PERC_ASSESSOTHERSDAMAGE);
@@ -2344,9 +2512,18 @@ void Npc::takeDamage(Npc& other, const Bullet* b, const CollideMask bMask, int32
     implFaiWait(0);
     checkHealth(false,HS_NoSound);
     }
+  if(osd != 0)
+    g3::og::archolosHookMemFree(osd);
   }
 
 void Npc::takeFallDamage(const Vec3& fallSpeed) {
+  {
+    g3::og::EngineHookCall hookCall;
+    hookCall.self = handlePtr();
+    hookCall.ecx = g3::og::archolosInstancePtr(&owner.script(), hookCall.self);
+    if(hookCall.ecx.value_or(0) != 0)
+      g3::og::archolosInvokeEngineHook(&owner.script(), "CREATEFALLDAMAGE_HOOK", hookCall);
+  }
   if(bodyStateMasked()==BS_FALL) {
     if(!isFallingDeep()) {
       // small fall
@@ -2378,7 +2555,9 @@ Npc *Npc::updateNearestEnemy() {
   Npc*  ret  = nullptr;
   float dist = std::numeric_limits<float>::max();
   if(nearestEnemy!=nullptr &&
-     (!nearestEnemy->isDown() && canSenseNpc(*nearestEnemy,true)!=SensesBit::SENSE_NONE)) {
+     (!nearestEnemy->isDown() &&
+      !(nearestEnemy->isTransformedPlayer() && isArcholos2Script(owner.script())) &&
+      canSenseNpc(*nearestEnemy,true)!=SensesBit::SENSE_NONE)) {
     ret  = nearestEnemy;
     dist = qDistTo(*ret);
     }
@@ -2386,6 +2565,21 @@ Npc *Npc::updateNearestEnemy() {
   owner.detectNpcNear([this,&ret,&dist](Npc& n){
     if(!isEnemy(n) || n.isDown() || &n==this)
       return;
+    if(n.isTransformedPlayer() && isArcholos2Script(owner.script()))
+      return;
+
+    if(isArcholos2Script(owner.script()) &&
+       zenkit::INpc::aivar_count > 72) {
+      // Port-native fast path for OCNPC__GETNEXTENEMY_REPLACEHOOK: do not
+      // select enemies from the same script group (AIVAR[72] 5..10) or
+      // another party member (AIVAR[15]).
+      const int gSelf = handle().aivar[72];
+      const int gOth  = n.handle().aivar[72];
+      if(gSelf >= 5 && gSelf <= 10 && gSelf == gOth)
+        return;
+      if(handle().aivar[15] != 0 && n.handle().aivar[15] != 0)
+        return;
+    }
 
     float d = qDistTo(n);
     if(d<dist && canSenseNpc(n,true)!=SensesBit::SENSE_NONE) {
@@ -2767,6 +2961,15 @@ void Npc::tickDeferred(TickWork work) {
 
 Npc::TickWork Npc::tick(uint64_t dt) {
   ticket.wake();
+  if(isPlayer() && transformSpl!=nullptr && !isDead()) {
+    // Archolos 2.0 C_FORCEUNTRANSFORM: one-shot script request checked from
+    // CheckActiveSpells in the original engine.  C_CANUNTRANSFORM gates the
+    // effect-ends-early path; manual K_ENTER still calls transformBack()
+    // directly from PlayerControl.
+    GameScript* script = &owner.script();
+    if(g3::og::archolosCanUntransform(script) && g3::og::archolosForceUntransform(script))
+      transformBack();
+    }
   if(restoreCsWalk && isPlayer() && owner.currentCs()==nullptr && isAiQueueEmpty()) {
     setWalkMode(beforeCsWalk);
     PortEngine::ogDiag("runtime.cs restored walk=%u", unsigned(wlkMode));
@@ -2915,7 +3118,14 @@ Npc::TickWork Npc::tick(uint64_t dt) {
   // Check only after animation, overlays and casts: they can cancel a wait.
   if(tickNow<=blockedThrough) {
     if(!isPlayer() && go2.flag!=GT_Flee && faiWaitTime<tickNow && currentTarget!=nullptr) {
-      implTurnToFai(*currentTarget,dt);
+      if(currentTarget->isTransformedPlayer() && isArcholos2Script(owner.script())) {
+        fghAlgo.onClearTarget();
+        setTarget(nullptr);
+        nearestEnemy = nullptr;
+        } else {
+        if(!(isStepBackTurnActive(tickNow) && !g3::og::stepBackTurnToEnemyEnabled()))
+          implTurnToFai(*currentTarget,dt);
+        }
       }
 #ifdef __3DS__
     ++gOgNpcCounters[26];
@@ -3034,6 +3244,42 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
     if(queue.size()==0)
       return;
     act = queue.pop();
+    }
+  if(act.act==AI_SndPlay) {
+    if(!act.s0.empty())
+      Gothic::inst().emitGlobalSound(act.s0);
+    return;
+    }
+  if(act.act==AI_SndPlay3D) {
+    if(act.s0.empty())
+      return;
+    std::string file {act.s0};
+    for(auto& c:file)
+      c = char(std::toupper(static_cast<unsigned char>(c)));
+    Npc* origin = act.target!=nullptr ? act.target : this;
+    owner.addSound(WorldSound::T_3D, file, origin->centerPosition(), 0.f, false);
+    return;
+    }
+  if(act.act==AI_ShootAt) {
+    if(act.target==nullptr || isDown())
+      return;
+    setTarget(act.target);
+    const auto ws = weaponState();
+    if(ws==WeaponState::Bow || ws==WeaponState::CBow) {
+      if(shootBow()) {
+        uint64_t t = visual.pose().animationTotalTime();
+        if(t==0)
+          t = 600;
+        implAniWait(t);
+        implFaiWait(t);
+        }
+      }
+    else if(ws==WeaponState::Mage && castLevel==CS_NoCast) {
+      const auto cast = beginCastSpell();
+      if(cast==BeginCastResult::BC_No && bodyStateMasked()!=BS_STAND && setAnim(Npc::Anim::Idle))
+        queue.pushFront(std::move(act));
+      }
+    return;
     }
 #ifdef __3DS__
   NpcStageTimer actionTimer(act.act,int(hnpc->id),act.s0);
@@ -3407,6 +3653,7 @@ void Npc::nextAiAction(AiQueue& queue, uint64_t dt) {
       break;
     case AI_Dodge:
       if(auto sq = setAnimAngGet(Anim::MoveBack)) {
+        stepBackUntil = owner.tickCount()+uint64_t(sq->totalTime());
         visual.setAnimRotate(*this,0);
         implAniWait(uint64_t(sq->totalTime()));
         } else {
@@ -3860,6 +4107,10 @@ void Npc::stopEffect(const VisualFx& vfx) {
   visual.stopEffect(vfx);
   }
 
+bool Npc::isAnimActive(std::string_view name) const {
+  return visual.pose().isInAnim(name);
+  }
+
 void Npc::runEffect(Effect&& e) {
   visual.startEffect(owner, std::move(e), 0, true);
   }
@@ -3952,13 +4203,29 @@ void Npc::commitSpell() {
       }
     }
 
-  if(spellInfo!=0 && transformSpl==nullptr) {
-    transformSpl.reset(new TransformBack(*this));
-    invent.updateView(*this);
+  if(spellInfo!=0) {
+    if(transformSpl==nullptr) {
+      transformSpl.reset(new TransformBack(*this));
+      invent.updateView(*this);
 
-    owner.script().initializeInstanceNpc(hnpc, size_t(spellInfo));
-    spellInfo  = 0;
-    hnpc->level = transformSpl->hnpc->level;
+      owner.script().initializeInstanceNpc(hnpc, size_t(spellInfo));
+      hnpc->level = transformSpl->hnpc->level;
+      if(isPlayer() && isArcholos2Script(owner.script())) {
+        // Drop stale monster targets immediately instead of waiting for the
+        // next AI tick; transformBack() makes the hero targetable again.
+        owner.detectNpcNear([this](Npc& n){
+          if(&n==this || n.isPlayer())
+            return;
+          if(n.nearestEnemy==this)
+            n.clearNearestEnemy();
+          if(n.currentTarget==this) {
+            n.fghAlgo.onClearTarget();
+            n.setTarget(nullptr);
+            }
+          });
+        }
+      }
+    spellInfo = 0;
     }
   }
 
@@ -4114,11 +4381,15 @@ void Npc::resumeAiRoutine() {
   }
 
 Item* Npc::addItem(const size_t item, size_t count) {
-  return invent.addItem(item,count,owner);
+  Item* it = invent.addItem(item,count,owner);
+  archolosNotifyItemPutInInv(owner.script(), handlePtr(), it, isPlayer());
+  return it;
   }
 
 Item* Npc::addItem(std::unique_ptr<Item>&& i) {
-  return invent.addItem(std::move(i));
+  Item* it = invent.addItem(std::move(i));
+  archolosNotifyItemPutInInv(owner.script(), handlePtr(), it, isPlayer());
+  return it;
   }
 
 Item* Npc::takeItem(Item& item) {
@@ -4133,7 +4404,12 @@ Item* Npc::takeItem(Item& item) {
     }
 
   const auto  dpos = item.midPosition()-centerPosition();
-  const auto* sq   = setAnimAngGet(Npc::Anim::ItmGet, Pose::calcAniCombVert(dpos));
+  GameScript& pickScript = owner.script();
+  const bool  archolosPickup = isPlayer() && isArcholos2Script(pickScript) &&
+                               g3::og::archolosHasEngineHook(&pickScript, "OCNPC__EV_TAKEVOB_HOOK");
+  const auto  pickAnim = (archolosPickup && (isDive() || isSwim()))
+                           ? Npc::Anim::WaterTakeItem : Npc::Anim::ItmGet;
+  const auto* sq   = setAnimAngGet(pickAnim, Pose::calcAniCombVert(dpos));
   if(sq==nullptr)
     return nullptr;
 
@@ -4152,8 +4428,16 @@ Item* Npc::takeItem(Item& item) {
     return nullptr;
 
   it = addItem(std::move(ptr));
-  if(isPlayer() && it!=nullptr)
+  if(isPlayer() && it!=nullptr) {
     owner.sendPassivePerc(*this,*this,*it,PERC_ASSESSTHEFT);
+    if(archolosPickup) {
+      PortEngine::ogDiag("archolos hook: EV_TAKEVOB pickup");
+      char msg[192];
+      const std::string nm(it->displayName());
+      std::snprintf(msg, sizeof(msg), "%s received", nm.c_str());
+      Gothic::inst().onPrint(msg);
+    }
+  }
 
   implAniWait(uint64_t(sq->totalTime()));
   return it;
@@ -4166,10 +4450,12 @@ void Npc::onWldItemRemoved(const Item& itm) {
 
 void Npc::addItem(size_t id, Interactive &chest, size_t count) {
   Inventory::transfer(invent,chest.inventory(),nullptr,id,count,owner);
+  archolosNotifyItemPutInInv(owner.script(), handlePtr(), invent.getItem(id), isPlayer());
   }
 
 void Npc::addItem(size_t id, Npc &from, size_t count) {
   Inventory::transfer(invent,from.invent,&from,id,count,owner);
+  archolosNotifyItemPutInInv(owner.script(), handlePtr(), invent.getItem(id), isPlayer());
   }
 
 void Npc::moveItem(size_t id, Interactive &to, size_t count) {
@@ -4213,21 +4499,18 @@ void Npc::dropItem(size_t id, size_t count) {
     return;
 
   auto sk = visual.visualSkeleton();
-  if(sk==nullptr)
-    return;
+  size_t rightHand = (sk!=nullptr) ? sk->findNode("ZS_RIGHTHAND") : size_t(-1);
 
-  size_t rightHand = sk->findNode("ZS_RIGHTHAND");
-  if(rightHand==size_t(-1))
-    return;
-
-  if(!setAnim(Anim::ItmDrop))
-    return;
+  if(sk!=nullptr)
+    setAnim(Anim::ItmDrop);
 
   auto mat = visual.transform();
   if(rightHand<visual.pose().boneCount())
     mat = visual.pose().bone(rightHand);
 
   auto it = owner.addItemDyn(id,mat,hnpc->symbol_index());
+  if(it==nullptr)
+    return;
   it->setCount(count);
   invent.delItem(id,count,*this);
   }
@@ -4350,6 +4633,7 @@ bool Npc::closeWeapon(bool noAnim) {
   castLevel        = CS_NoCast;
   currentSpellCast = size_t(-1);
   castNextTime     = 0;
+  clearPendingTransform();
   if(isPlayer())
     owner.sendPassivePerc(*this,*this,PERC_ASSESSREMOVEWEAPON);
   return true;
@@ -4442,6 +4726,8 @@ bool Npc::drawMage(uint8_t slot) {
 bool Npc::drawSpell(int32_t spell) {
   if(mvAlgo.isFalling() || mvAlgo.isSwim() || bodyStateMasked()==BS_CASTING)
     return false;
+  if(castLevel==CS_NoCast)
+    clearPendingTransform();
   auto weaponSt=weaponState();
   if(weaponSt!=WeaponState::NoWeapon && weaponSt!=WeaponState::Mage) {
     closeWeapon(false);
@@ -4507,6 +4793,8 @@ bool Npc::blockFist() {
   auto weaponSt=weaponState();
   if(weaponSt!=WeaponState::Fist)
     return false;
+  if(!g3::og::archolosCanParadeBlock(&owner.script(), *this, currentTarget))
+    return false;
   visual.setAnimRotate(*this,0);
   return setAnim(Anim::AttackBlock);
   }
@@ -4514,6 +4802,14 @@ bool Npc::blockFist() {
 bool Npc::finishingMove() {
   if(currentTarget==nullptr || !canFinish(*currentTarget))
     return false;
+
+  {
+    g3::og::EngineHookCall hookCall;
+    hookCall.self = handlePtr();
+    hookCall.ecx = g3::og::archolosInstancePtr(&owner.script(), hookCall.self);
+    if(hookCall.ecx.value_or(0) != 0)
+      g3::og::archolosInvokeEngineHook(&owner.script(), "EV_FINISHINGMOVE_HOOK", hookCall);
+  }
 
   if(doAttack(Anim::AttackFinish,BS_HIT)) {
     currentTarget->hnpc->attribute[ATR_HITPOINTS] = 0;
@@ -4549,6 +4845,8 @@ bool Npc::blockSword() {
   auto active=invent.activeWeapon();
   if(active==nullptr)
     return false;
+  if(!g3::og::archolosCanParadeBlock(&owner.script(), *this, currentTarget))
+    return false;
   return doAttack(Anim::AttackBlock,BS_PARADE);
   // return setAnimAngGet(Anim::AttackBlock,calcAniComb())!=nullptr;
   }
@@ -4579,6 +4877,7 @@ Npc::BeginCastResult Npc::beginCastSpell() {
   manaInvested     = 0;
 
   const SpellCode code = SpellCode(owner.script().invokeMana(*this,currentTarget,manaInvested));
+  g3::og::archolosSyncPicklockSpell(*this, active->spellId());
   switch(code) {
     case SPL_SENDSTOP:
     case SPL_DONTINVEST:
@@ -4586,6 +4885,7 @@ Npc::BeginCastResult Npc::beginCastSpell() {
       castLevel        = CS_NoCast;
       currentSpellCast = size_t(-1);
       castNextTime     = 0;
+      clearPendingTransform();
       return BeginCastResult::BC_NoMana;
     case SPL_STATUS_CANINVEST_NO_MANADEC:
     case SPL_RECEIVEINVEST:
@@ -4604,6 +4904,7 @@ Npc::BeginCastResult Npc::beginCastSpell() {
     default:
       Log::d("unexpected Spell_ProcessMana result: '",int(code),"' for spell '",currentSpellCast,"'");
       endCastSpell();
+      clearPendingTransform();
       return BeginCastResult::BC_No;
     }
 
@@ -4622,6 +4923,7 @@ bool Npc::tickCast(uint64_t dt) {
       castLevel        = CS_NoCast;
       currentSpellCast = size_t(-1);
       castNextTime     = 0;
+      clearPendingTransform();
       return true;
       }
 
@@ -4667,6 +4969,8 @@ bool Npc::tickCast(uint64_t dt) {
     return true;
 
   const SpellCode code = SpellCode(owner.script().invokeMana(*this,currentTarget,manaInvested));
+  if(active!=nullptr)
+    g3::og::archolosSyncPicklockSpell(*this, active->spellId());
 
   if(owner.version().game==1) {
     changeAttribute(ATR_MANA,-1);
@@ -4704,6 +5008,7 @@ bool Npc::tickCast(uint64_t dt) {
       }
     default:
       Log::d("unexpected Spell_ProcessMana result: '",int(code),"' for spell '",currentSpellCast,"'");
+      clearPendingTransform();
       return false;
     }
   return true;
@@ -4719,9 +5024,15 @@ void Npc::endCastSpell(bool playerCtrl) {
     return;
     }
   SpellCode code = SpellCode(owner.script().invokeManaRelease(*this,currentTarget,manaInvested));
+  if(currentSpellCast!=size_t(-1)) {
+    if(auto* active = invent.getItem(currentSpellCast); active!=nullptr)
+      g3::og::archolosSyncPicklockSpell(*this, active->spellId());
+    }
   if(code==SpellCode::SPL_SENDCAST)
-    castLevel = CastState(castLvl+CS_Cast_0); else
+    castLevel = CastState(castLvl+CS_Cast_0); else {
     castLevel = CS_Finalize;
+    clearPendingTransform();
+    }
   }
 
 void Npc::setActiveSpellInfo(int32_t info) {
@@ -4755,6 +5066,32 @@ bool Npc::shootBow(Interactive* focOverride) {
   auto active=invent.activeWeapon();
   if(active==nullptr)
     return false;
+
+  // Archolos 2.0 DOSHOOTARROW_HOOK: crossbows with C_ITEM.RANGE > 1 use the
+  // skill-tier "NoReload" overlay; regular crossbows remove it.
+  if(isArcholos2Script(owner.script()) &&
+     g3::og::archolosHasEngineHook(&owner.script(), "DOSHOOTARROW_HOOK")) {
+    auto rgn = currentRangedWeapon();
+    if(rgn!=nullptr && rgn->isCrossbow()) {
+      static const char* const kNoReload[3] = {
+        "HUMANS_CBOWT0_NoReload.MDS",
+        "HUMANS_CBOWT1_NoReload.MDS",
+        "HUMANS_CBOWT2_NoReload.MDS",
+        };
+      const int skill = hnpc->hitchance[TALENT_CROSSBOW];
+      const int tier  = skill>=60 ? 2 : (skill>=30 ? 1 : 0);
+      PortEngine::ogDiag("archolos hook: DOSHOOTARROW range=%d tier=%d", int(rgn->handle().range), tier);
+      if(rgn->handle().range > 1) {
+        for(int i=0;i<3;++i)
+          if(i!=tier)
+            delOverlay(kNoReload[i]);
+        addOverlay(kNoReload[tier],0);
+        } else {
+        for(int i=0;i<3;++i)
+          delOverlay(kNoReload[i]);
+        }
+      }
+  }
 
   auto bs = bodyStateMasked();
   if(bs!=BS_STAND && bs!=BS_AIMNEAR && bs!=BS_AIMFAR && bs!=BS_HIT) {
@@ -5173,6 +5510,7 @@ void Npc::startDive() {
 void Npc::transformBack() {
   if(transformSpl==nullptr)
     return;
+  clearPendingTransform();
   transformSpl->undo(*this);
   setVisual(transformSpl->skeleton);
   setVisualBody(vHead,vTeeth,vColor,bdColor,body,head);
@@ -5206,6 +5544,7 @@ void Npc::clearAiQueue() {
 
   aiQueue.clear();
   aiQueueOverlay.clear();
+  stepBackUntil = 0;
   aniWaitTime = 0;
   waitTime    = 0;
   scheduleWait();

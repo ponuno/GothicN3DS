@@ -331,9 +331,22 @@ void Ui::beginDeferred() {
 	_deferred = true;
 }
 
+#ifdef G3DS_RG52
+void Ui::triangle(gfx::Texture* tex, const gfx::UiTriangle& triangle) {
+	flush();
+	if (!_deferred) return gfx::uiTriangle(tex, triangle);
+	if (_opCount == MAX_OPS) { ++_dropped; return; }
+	_triangles[_opCount] = triangle;
+	_ops[_opCount++] = Op{tex, 0, 0}; // Empty quad range denotes a triangle.
+}
+#endif
+
 void Ui::replay() {
 	for (u32 i = 0; i < _opCount; ++i) {
 		const Op& op = _ops[i];
+#ifdef G3DS_RG52
+		if (!op.count) gfx::uiTriangle(op.tex, _triangles[i]);
+#endif
 		if (op.tex && op.count && op.first + op.count <= _count)
 			gfx::uiDraw(op.tex, _quads + op.first, op.count);
 	}

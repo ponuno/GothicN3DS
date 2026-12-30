@@ -1,5 +1,6 @@
 #include "resources.h"
 #include "port_engine.h"
+#include "og_legacy.h"
 #include "og_loadstats.h"
 #include "og_diag.h"
 #ifdef __3DS__
@@ -10,8 +11,10 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include <Tempest/MemReader>
 #include <Tempest/Pixmap>
@@ -82,11 +85,35 @@ struct CiEq {
 
 std::mutex                                                     gVfsCacheSync;
 std::unordered_map<std::string,const zenkit::VfsNode*,CiHash,CiEq> gVfsCache;
+std::unordered_map<std::string_view,const zenkit::VfsNode*,CiHash,CiEq> gVfsNameIndex;
+bool gVfsNameIndexBuilt = false;
+
+void buildVfsNameIndex() {
+	if(gVfsNameIndexBuilt) return;
+	gVfsNameIndexBuilt = true;
+	gVfsNameIndex.clear();
+	std::vector<const zenkit::VfsNode*> stack;
+	stack.push_back(&Resources::vdfsIndex().root());
+	while(!stack.empty()) {
+		const zenkit::VfsNode* node = stack.back();
+		stack.pop_back();
+		if(node->type()==zenkit::VfsNodeType::FILE) {
+			gVfsNameIndex.emplace(node->name(),node);
+			continue;
+			}
+		for(const auto& ch : node->children()) {
+			gVfsNameIndex.emplace(ch.name(),&ch);
+			if(ch.type()==zenkit::VfsNodeType::DIRECTORY)
+				stack.push_back(&ch);
+			}
+		}
 }
 
 void ogClearVfsCache() {
 	std::lock_guard<std::mutex> g(gVfsCacheSync);
 	gVfsCache.clear();
+	gVfsNameIndex.clear();
+	gVfsNameIndexBuilt = false;
 }
 
 const zenkit::VfsNode* ogFindVfs(std::string_view name) {
@@ -100,7 +127,11 @@ const zenkit::VfsNode* ogFindVfs(std::string_view name) {
 		st.vfsFind.ms += PortEngine::ogTimeMs() - t0;
 		return it->second;
 		}
-	const zenkit::VfsNode* node = Resources::vdfsIndex().find(name);
+	buildVfsNameIndex();
+	const zenkit::VfsNode* node = nullptr;
+	auto idx = gVfsNameIndex.find(name);
+	if(idx!=gVfsNameIndex.end())
+		node = idx->second;
 	gVfsCache.emplace(std::string(name),node);
 	st.vfsFind.ms += PortEngine::ogTimeMs() - t0;
 	return node;
@@ -1305,6 +1336,16 @@ Material Resources::loadMaterial(const zenkit::Material& src, bool enableAlphaTe
 const ProtoMesh* Resources::loadMesh(std::string_view name) {
   if(name.size()==0)
     return nullptr;
+#ifdef __3DS__
+  // The Legacy renderer draws movers and other visual VOBs from the baked
+  // G3 pak. Full OpenGothic meshes/views are only dead weight there; keep
+  // lightweight metadata (skeleton/attachments/scheme) instead.
+  if(PortEngine::legacyWorldEnabled()) {
+    if(FileExt::hasExt(name,"MDS") || FileExt::hasExt(name,"MDL") || FileExt::hasExt(name,"ASC"))
+      return Resources::loadLegacyModel(name);
+    return Resources::loadLegacyMesh(name, Tempest::Vec3(0,0,0), Tempest::Vec3(0,0,0));
+    }
+#endif
   std::lock_guard<std::recursive_mutex> g(inst->sync);
   return inst->implLoadMesh(name);
   }
@@ -1324,9 +1365,38 @@ const ProtoMesh* Resources::loadLegacyModel(std::string_view name) {
   const double t0 = PortEngine::ogTimeMs();
   std::unique_ptr<ProtoMesh> t;
   if(FileExt::hasExt(name,"MDS")) {
-    const Skeleton* sk = Resources::loadSkeleton(name);
-    if(sk!=nullptr)
-      t.reset(new ProtoMesh(*sk,name));
+    // The Legacy renderer only needs skeleton metadata for interactive
+    // objects. Try the matching MDH/MDL hierarchy directly so the full MDS
+    // animation (and a second Skeleton copy) is not retained.
+    std::string mdhName(name);
+    FileExt::assignExt(mdhName,"MDH");
+    if(const auto* entryMdh = PortEngine::ogFindVfs(mdhName)) {
+      zenkit::ModelHierarchy mdh;
+      auto reader = entryMdh->open_read();
+      mdh.load(reader.get());
+      if(mdh.nodes.size()>0) {
+        std::unique_ptr<Skeleton> sk {new Skeleton(mdh,nullptr,mdhName)};
+        t.reset(new ProtoMesh(std::move(sk),name));
+        }
+      }
+    if(t==nullptr) {
+      std::string mdlName(name);
+      FileExt::exchangeExt(mdlName,"MDS","MDL");
+      if(const auto* entryMdl = PortEngine::ogFindVfs(mdlName)) {
+        zenkit::Model mdm;
+        auto reader = entryMdl->open_read();
+        mdm.load(reader.get());
+        if(mdm.hierarchy.nodes.size()>0) {
+          std::unique_ptr<Skeleton> sk {new Skeleton(mdm.hierarchy,nullptr,mdlName)};
+          t.reset(new ProtoMesh(std::move(sk),name));
+          }
+        }
+      }
+    if(t==nullptr) {
+      const Skeleton* sk = Resources::loadSkeleton(name);
+      if(sk!=nullptr)
+        t.reset(new ProtoMesh(*sk,name));
+      }
     } else
   if(FileExt::hasExt(name,"MDL") || FileExt::hasExt(name,"ASC")) {
     std::string mdl(name);

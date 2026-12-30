@@ -2488,10 +2488,14 @@ DynamicWorld::BulletBody* DynamicWorld::bulletObj(BulletCallback* cb) {
   }
 
 DynamicWorld::BBoxBody DynamicWorld::bboxObj(BBoxCallback* cb, const zenkit::AxisAlignedBoundingBox& bbox) {
+  if(!(bbox.max.x > bbox.min.x && bbox.max.y > bbox.min.y && bbox.max.z > bbox.min.z))
+    return BBoxBody(); // degenerate trigger/camera bounds cannot be hit
   return BBoxBody(this,cb,bbox);
   }
 
 DynamicWorld::BBoxBody DynamicWorld::bboxObj(BBoxCallback* cb, const Tempest::Vec3& pos, float R) {
+  if(!(R > 0.f))
+    return BBoxBody();
   return BBoxBody(this,cb,pos,R);
   }
 

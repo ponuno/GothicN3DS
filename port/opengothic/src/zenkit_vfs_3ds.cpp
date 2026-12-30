@@ -69,8 +69,13 @@ namespace zenkit {
 		std::uint64_t pos = 0;
 		bool         posValid = false;
 		bool         tiny = false;
+		std::uint64_t lastUse = 0;
 		std::mutex   sync;
 	};
+
+	// Keep the pool below newlib's 20-file limit: the game also holds the log,
+	// mesh store, Legacy pak and collision caches open at the same time.
+	static constexpr std::size_t kMaxPooledFiles = 6;
 
 	static std::mutex& hostFilePoolMutex() {
 		static std::mutex m;
@@ -91,10 +96,26 @@ namespace zenkit {
 		} else {
 			key = path;
 		}
+		static std::uint64_t poolClock = 0;
 		std::lock_guard<std::mutex> guard(hostFilePoolMutex());
 		auto& pool = hostFilePool();
 		auto it = pool.find(key);
-		if (it != pool.end()) return it->second;
+		if (it != pool.end()) {
+			it->second->lastUse = ++poolClock;
+			return it->second;
+		}
+		if (pool.size() >= kMaxPooledFiles) {
+			auto evict = pool.end();
+			for (auto i = pool.begin(); i != pool.end(); ++i) {
+				if (i->second.use_count() != 1) continue;
+				if (evict == pool.end() || i->second->lastUse < evict->second->lastUse) evict = i;
+			}
+			if (evict == pool.end()) {
+				for (auto i = pool.begin(); i != pool.end(); ++i)
+					if (evict == pool.end() || i->second->lastUse < evict->second->lastUse) evict = i;
+			}
+			if (evict != pool.end()) pool.erase(evict);
+		}
 		auto pf = std::make_shared<PooledFile>();
 		pf->file = std::fopen(path.c_str(), "rb");
 		if (pf->file == nullptr) return nullptr;
@@ -107,6 +128,7 @@ namespace zenkit {
 			pf->stdioBuf.resize(kHostChunk);
 			std::setvbuf(pf->file, pf->stdioBuf.data(), _IOFBF, pf->stdioBuf.size());
 		}
+		pf->lastUse = ++poolClock;
 		pool.emplace(std::move(key), pf);
 		return pf;
 	}

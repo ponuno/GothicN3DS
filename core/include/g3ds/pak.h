@@ -3,6 +3,7 @@
 // Everything is little-endian; each blob is stored raw or as one LZ4 block.
 #pragma once
 #include "g3ds/base.h"
+#include <memory>
 #include <stdio.h>
 
 namespace g3 {
@@ -63,7 +64,14 @@ public:
 	Pak& operator=(const Pak&) = delete;
 
 	bool open(const char* path);
+	// Opens a second handle to the same archive, reusing the immutable entry
+	// table and name table already loaded by `other` instead of allocating a
+	// duplicate copy. The new handle has its own FILE and scratch buffer, so
+	// the two may be read from different threads. Falls back to open(path) if
+	// `other` is closed or was opened from another path.
+	bool openFrom(const char* path, const Pak& other);
 	void close();
+	void releaseScratch();
 	bool isOpen() const { return _file != nullptr; }
 	// The file this archive was opened from (to open it a second time).
 	const char* path() const { return _path; }
@@ -91,7 +99,9 @@ public:
 	u64 bytesRead() const { return _bytesRead; }
 
 private:
+	struct Shared;
 	bool readCard(const PakEntry& e, void* dst); // from the card, whatever the hooks have
+	std::shared_ptr<Shared> _shared;
 	FILE* _file = nullptr;
 	PakHeader _hdr {};
 	PakEntry* _table = nullptr;

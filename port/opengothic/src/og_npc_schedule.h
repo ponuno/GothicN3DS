@@ -108,14 +108,21 @@ namespace PortEngine::NpcSchedule {
 
     // Keep VM layout unchanged. Probe a bounded cluster and compare full
     // addresses, including across holes left by earlier wakeups.
-    static inline Ticket*     watches[4096] = {};
-    static inline const void* addresses[4096] = {};
+#ifdef G3DS_RG52
+    // Two or three watches per actor on the mainland.
+    static constexpr unsigned watchBits = 14;
+#else
+    static constexpr unsigned watchBits = 12;
+#endif
+    static constexpr uint16_t limit = 1u << watchBits;
+    static inline Ticket*     watches[limit] = {};
+    static inline const void* addresses[limit] = {};
     static inline uint8_t     watchFilter[2048] = {};
     static uint32_t hashPtr(const void* ptr) {
       return uint32_t(reinterpret_cast<uintptr_t>(ptr) >> 3) * 2654435761u;
       }
     static uint16_t key(const void* ptr) {
-      return uint16_t(hashPtr(ptr) >> 20);
+      return uint16_t(hashPtr(ptr) >> (32-watchBits));
       }
     static uint32_t filterBit(const void* ptr) {
       return (hashPtr(ptr) >> 18) & 16383u;
@@ -126,12 +133,12 @@ namespace PortEngine::NpcSchedule {
       }
     static uint16_t find(const void* ptr) {
       const auto base = key(ptr);
-      uint16_t   free = 4096;
+      uint16_t   free = limit;
       for(unsigned j=0; j<8; ++j) {
-        const auto k = uint16_t((base + j) & 4095u);
+        const auto k = uint16_t((base + j) & (limit-1u));
         if(addresses[k] == ptr)
           return k;
-        if(!watches[k] && free == 4096)
+        if(!watches[k] && free == limit)
           free = k;
         }
       return free;
@@ -142,7 +149,7 @@ namespace PortEngine::NpcSchedule {
         return;
       const auto base = key(ptr);
       for(unsigned j=0; j<8; ++j) {
-        const auto k = uint16_t((base + j) & 4095u);
+        const auto k = uint16_t((base + j) & (limit-1u));
         if(addresses[k]==ptr && watches[k]) {
           watches[k]->wake();
           return;
@@ -153,13 +160,13 @@ namespace PortEngine::NpcSchedule {
       if(set || watched)
         return false;
       scriptKey = find(script);
-      if(scriptKey == 4096 || watches[scriptKey])
+      if(scriptKey == limit || watches[scriptKey])
         return false;
       watches[scriptKey]   = this;
       addresses[scriptKey] = script;
       filterAdd(script);
       poseKey = find(pose);
-      if(poseKey == 4096 || watches[poseKey]) {
+      if(poseKey == limit || watches[poseKey]) {
         watches[scriptKey]   = nullptr;
         addresses[scriptKey] = nullptr;
         scriptKey = poseKey = otherKey = 0;
@@ -170,7 +177,7 @@ namespace PortEngine::NpcSchedule {
       filterAdd(pose);
       if(other != nullptr) {
         otherKey = find(other);
-        if(otherKey == 4096 || watches[otherKey]) {
+        if(otherKey == limit || watches[otherKey]) {
           watches[scriptKey]   = nullptr;
           addresses[scriptKey] = nullptr;
           watches[poseKey]     = nullptr;
@@ -183,45 +190,23 @@ namespace PortEngine::NpcSchedule {
         filterAdd(other);
         }
       else {
-        otherKey = 4096;
+        otherKey = limit;
         }
       watched = true;
       return true;
       }
     bool park(Dormant& queue, size_t i, uint64_t time, const void* script, const void* pose, const void* other = nullptr) {
-      if(i >= Dormant::capacity || set || (work != Work::Loop && work != Work::Barrier) || time <= queue.now)
+      if(i >= Dormant::capacity || set || watched || time <= queue.now)
         return false;
-      scriptKey = find(script);
-      if(scriptKey == 4096 || watches[scriptKey])
+      if(work != Work::Loop && work != Work::Barrier
+#ifdef G3DS_RG52
+         && work != Work::FarSleep
+#endif
+         )
         return false;
-      watches[scriptKey]   = this;
-      addresses[scriptKey] = script;
-      filterAdd(script);
-      poseKey              = find(pose);
-      if(poseKey==4096 || watches[poseKey]) {
-        watches[scriptKey]   = nullptr;
-        addresses[scriptKey] = nullptr;
+      if(!watch(script,pose,other))
         return false;
-        }
-      watches[poseKey]   = this;
-      addresses[poseKey] = pose;
-      filterAdd(pose);
-      if(other != nullptr) {
-        otherKey = find(other);
-        if(otherKey == 4096 || watches[otherKey]) {
-          watches[scriptKey]   = nullptr;
-          addresses[scriptKey] = nullptr;
-          watches[poseKey]     = nullptr;
-          addresses[poseKey]   = nullptr;
-          return false;
-          }
-        watches[otherKey]   = this;
-        addresses[otherKey] = other;
-        filterAdd(other);
-        }
-      else {
-        otherKey = 4096;
-        }
+      watched = false; // set now owns the registrations.
       slot               = uint16_t(i);
       set                = &queue;
       queue.add(i, time);
@@ -236,7 +221,7 @@ namespace PortEngine::NpcSchedule {
         set->bits[slot/32] &= ~(1u<<(slot%32));
         watches[scriptKey] = watches[poseKey] = nullptr;
         addresses[scriptKey] = addresses[poseKey] = nullptr;
-        if(otherKey < 4096) {
+        if(otherKey < limit) {
           watches[otherKey]   = nullptr;
           addresses[otherKey] = nullptr;
           }
@@ -245,7 +230,7 @@ namespace PortEngine::NpcSchedule {
       else if(watched) {
         watches[scriptKey] = watches[poseKey] = nullptr;
         addresses[scriptKey] = addresses[poseKey] = nullptr;
-        if(otherKey < 4096) {
+        if(otherKey < limit) {
           watches[otherKey]   = nullptr;
           addresses[otherKey] = nullptr;
           }

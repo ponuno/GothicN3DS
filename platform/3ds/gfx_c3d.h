@@ -63,6 +63,8 @@ void c3dSetSupersample(bool on);
 void c3dSetSupersampleMode(int mode);
 bool c3dSupersampleLight();
 bool c3dSupersample();
+// Serialized GSPGPU_FlushDataCache for the platform layer (bottom panel).
+void gspFlushDataCache(const void* addr, u32 size);
 // Stereo 3D: the scene is drawn twice a frame, once for each eye (gfx::stereoSet switches it on and off while the
 // game runs, with the 3D slider). Call before init(): the right eye's target and bigger command buffers are made there.
 // Not together with the smoothing (gfx::stereoAvailable() says whether it is there).

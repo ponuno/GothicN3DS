@@ -3,10 +3,13 @@
 #include <Tempest/Log>
 #include <Tempest/SoundEffect>
 
+#include <algorithm>
 #include <cctype>
+#include <limits>
 
 #include "game/compatibility/directmemory.h"
 #include "game/definitions/spelldefinitions.h"
+#include "og_archolos.h"
 #include "game/serialize.h"
 #include "utils/string_frm.h"
 #include "world/objects/npc.h"
@@ -58,10 +61,22 @@ void fastFloatToInt(zenkit::DaedalusVm& vm) {
   vm.push_int(static_cast<std::int32_t>(vm.pop_float()));
   }
 
+bool asciiStrEqualCI(std::string_view a, std::string_view b) {
+  if(a.size()!=b.size())
+    return false;
+  const auto fold = [](unsigned char c) -> unsigned char {
+    return (c>='a' && c<='z') ? static_cast<unsigned char>(c-32) : c;
+    };
+  for(size_t i=0; i<a.size(); ++i)
+    if(fold(static_cast<unsigned char>(a[i]))!=fold(static_cast<unsigned char>(b[i])))
+      return false;
+  return true;
+  }
+
 void fastHlpStrCmp(zenkit::DaedalusVm& vm) {
   const std::string_view b = vm.pop_string_view_fast();
   const std::string_view a = vm.pop_string_view_fast();
-  vm.push_int(a == b ? 1 : 0);
+  vm.push_int(asciiStrEqualCI(a, b) ? 1 : 0);
   }
 
 void fastPopStringNoop(zenkit::DaedalusVm& vm) {
@@ -224,6 +239,9 @@ GameScript::GameScript(GameSession &owner)
   vm.register_exception_handler(zenkit::lenient_vm_exception_handler);
   Gothic::inst().setupCommonScriptClasses(vm);
   Gothic::inst().setupVmCommonApi(vm);
+  // Unresolved externals (old/G1/G2 mods and Archolos 2.0 extras) pop their
+  // parameters and return the type-appropriate zero while being logged once.
+  g3::og::installSafeDefaultExternal(vm);
 
   // Fast paths for the hottest script externals: the generic wrappers spend
   // most of their time in std::function/tuple/string temporaries.
@@ -242,11 +260,13 @@ GameScript::GameScript(GameSession &owner)
 
   aiDefaultPipe.reset(new GlobalOutput(*this));
   initCommon();
+  g3::og::archolosBindSession(*this, dma.get());
   initSettings();
   Gothic::inst().onSettingsChanged.bind(this,&GameScript::initSettings);
   }
 
 GameScript::~GameScript() {
+  g3::og::archolosUnbindSession(*this);
   gWpNameCache.clear();
   Gothic::inst().onSettingsChanged.ubind(this,&GameScript::initSettings);
   }
@@ -555,8 +575,22 @@ void GameScript::initCommon() {
     [this](std::shared_ptr<zenkit::INpc> selfRef, std::shared_ptr<zenkit::INpc> otherRef) {
       auto self  = findNpc(selfRef);
       auto other = findNpc(otherRef);
-      if(self!=nullptr && other!=nullptr && self!=other)
+      if(self!=nullptr && other!=nullptr && self!=other) {
+#ifdef __3DS__
         self->aiWaitTillEnd(*other);
+#else
+        if(other->isAiBusy()) {
+          static int32_t fenceId = 0;
+          AiQueue::AiAction fence, wait;
+          fence.i0    = ++fenceId;
+          wait.i0     = fence.i0;
+          wait.i1     = 1;
+          wait.target = other;
+          other->aiPush(std::move(fence));
+          self->aiPush(std::move(wait));
+          }
+#endif
+        }
       }));
   vm.register_external("ai_dropitem", std::function<void(std::shared_ptr<zenkit::INpc>,int)>(
     [this](std::shared_ptr<zenkit::INpc> npcRef, int itemId) {
@@ -570,8 +604,10 @@ void GameScript::initCommon() {
     [this](std::shared_ptr<zenkit::INpc> npcRef, std::shared_ptr<zenkit::INpc> otherRef) {
       auto npc   = findNpc(npcRef);
       auto other = findNpc(otherRef);
-      if(npc!=nullptr && other!=nullptr)
+      if(npc!=nullptr && other!=nullptr) {
         npc->setTarget(other);
+        npc->aiPush(AiQueue::aiTurnToNpc(other));
+        }
       }));
   vm.register_external("ai_stopaim", std::function<void(std::shared_ptr<zenkit::INpc>)>(
     [this](std::shared_ptr<zenkit::INpc>) {}));
@@ -580,9 +616,23 @@ void GameScript::initCommon() {
       auto npc   = findNpc(npcRef);
       auto other = findNpc(otherRef);
       if(npc!=nullptr && other!=nullptr) {
-        npc->setTarget(other);
-        npc->shootBow(nullptr);
+        npc->aiPush(AiQueue::aiTurnToNpc(other));
+        npc->aiPush(AiQueue::aiShootAt(other));
         }
+      }));
+  vm.register_external("ai_snd_play", std::function<void(std::shared_ptr<zenkit::INpc>,std::string_view)>(
+    [this](std::shared_ptr<zenkit::INpc> npcRef, std::string_view sound) {
+      auto npc = findNpc(npcRef);
+      if(npc!=nullptr && !sound.empty())
+        npc->aiPush(AiQueue::aiSndPlay(sound));
+      }));
+  vm.register_external("ai_snd_play3d", std::function<void(std::shared_ptr<zenkit::INpc>,std::shared_ptr<zenkit::INpc>,std::string_view)>(
+    [this](std::shared_ptr<zenkit::INpc> npcRef, std::shared_ptr<zenkit::INpc> originRef, std::string_view sound) {
+      auto npc    = findNpc(npcRef);
+      auto origin = findNpc(originRef);
+      if(npc==nullptr || sound.empty())
+        return;
+      npc->aiPush(AiQueue::aiSndPlay3D(origin!=nullptr ? origin : npc, sound));
       }));
   vm.register_external("ai_asktext", std::function<void(std::shared_ptr<zenkit::INpc>,int,int,std::string_view,std::string_view)>(
     [this](std::shared_ptr<zenkit::INpc>, int, int, std::string_view, std::string_view) {}));
@@ -592,12 +642,26 @@ void GameScript::initCommon() {
       }));
   vm.register_external("wld_removeitem", std::function<int(std::shared_ptr<zenkit::IItem>)>(
     [this](std::shared_ptr<zenkit::IItem> itemRef) {
-      auto itm = findItem(itemRef.get());
-      if(itm==nullptr)
+      if(itemRef==nullptr)
         return 0;
-      world().removeItem(*itm);
-      return 1;
+      const size_t inst = itemRef->symbol_index();
+      auto* itm = findItem(itemRef.get());
+      for(size_t n=0;;++n) {
+        auto* wi = world().findItemByInstance(inst,n);
+        if(wi==nullptr)
+          break;
+        if(wi==itm)
+          return world().takeItem(*wi)!=nullptr ? 1 : 0;
+        }
+      // Scripts also pass an item definition symbol (or a handle of an
+      // inventory item with the same instance): remove the first remaining
+      // world placement. Repeated calls remove duplicate placements in turn.
+      if(auto* wi = world().findItemByInstance(inst))
+        return world().takeItem(*wi)!=nullptr ? 1 : 0;
+      return 0;
       }));
+  vm.register_external("wld_insertobject", std::function<void(std::string_view,std::string_view)>(
+    [](std::string_view, std::string_view) {}));
   vm.register_external("ta_beginoverlay", std::function<void(std::shared_ptr<zenkit::INpc>)>(
     [this](std::shared_ptr<zenkit::INpc>) {}));
   vm.register_external("ta_endoverlay", std::function<void(std::shared_ptr<zenkit::INpc>)>(
@@ -724,6 +788,8 @@ void GameScript::initSettings() {
     //vm     = createVm(Gothic::inst());
     initDialogs();
     }
+  if(dma!=nullptr)
+    dma->eventApplySettings();
   }
 
 void GameScript::initDialogs() {
@@ -838,6 +904,10 @@ void GameScript::initializeInstanceItem(const std::shared_ptr<zenkit::IItem>& it
   vm.init_instance(item, sym);
   st.itemInit.ms += PortEngine::ogTimeMs() - t0;
   ++st.itemInit.count;
+
+  // Archolos 2.0 oCItem::InitByScript hook (OCITEM__INITBYSCRIPT_HOOK)
+  if(dma!=nullptr)
+    dma->eventItemDescription(item,true);
   }
 
 void GameScript::saveQuests(Serialize &fout) {
@@ -864,10 +934,24 @@ void GameScript::loadQuests(Serialize& fin) {
 
 void GameScript::saveVar(Serialize &fout) {
   auto& dat = vm.symbols();
-  fout.write(uint32_t(dat.size()));
+  auto serializable = [](const zenkit::DaedalusSymbol& s) -> bool {
+    return g3::og::isVmVarSerializedBySaveVar(s);
+    };
+  // Skip VOID placeholder records for generated/const/member symbols.  The
+  // count is the number of serialized records, not the symbol table size;
+  // loadVar (old and new) iterates records by name, so old saves and PC
+  // OpenGothic readers stay compatible while 2.0 saves get much smaller.
+  uint32_t count = 0;
   for(unsigned i = 0; i < dat.size(); ++i){
     auto* sym = vm.find_symbol_by_index(i); // never returns nullptr
-    saveSym(fout,*sym);
+    if(sym!=nullptr && serializable(*sym))
+      ++count;
+    }
+  fout.write(count);
+  for(unsigned i = 0; i < dat.size(); ++i){
+    auto* sym = vm.find_symbol_by_index(i); // never returns nullptr
+    if(sym!=nullptr && serializable(*sym))
+      saveSym(fout,*sym);
     }
   }
 
@@ -886,12 +970,16 @@ void GameScript::loadVar(Serialize &fin) {
         uint32_t size;
         fin.read(size);
 
-        int v = 0;
-        for(unsigned j = 0; j < size; ++j) {
-          fin.read(v);
+        constexpr unsigned kBlock = 64;
+        int vals[kBlock];
+        for(unsigned j = 0; j < size; ){
+          const unsigned n = std::min<unsigned>(size-j, kBlock);
+          fin.readBytes(vals, size_t(n)*sizeof(int));
           if (s != nullptr && !s->is_member() && !s->is_const() && !s->is_generated()) {
-            s->set_int(v, uint16_t(j));
+            for(unsigned k = 0; k < n; ++k)
+              s->set_int(vals[k], uint16_t(j+k));
             }
+          j += n;
           }
 
         break;
@@ -903,12 +991,16 @@ void GameScript::loadVar(Serialize &fin) {
         uint32_t size;
         fin.read(size);
 
-        float v = 0;
-        for (unsigned j = 0; j < size; ++j) {
-          fin.read(v);
+        constexpr unsigned kBlock = 64;
+        float vals[kBlock];
+        for(unsigned j = 0; j < size; ){
+          const unsigned n = std::min<unsigned>(size-j, kBlock);
+          fin.readBytes(vals, size_t(n)*sizeof(float));
           if (s != nullptr && !s->is_member() && !s->is_const() && !s->is_generated()) {
-            s->set_float(v, uint16_t(j));
+            for(unsigned k = 0; k < n; ++k)
+              s->set_float(vals[k], uint16_t(j+k));
             }
+          j += n;
           }
 
         break;
@@ -1007,8 +1099,18 @@ void GameScript::saveSym(Serialize &fout, zenkit::DaedalusSymbol& i) {
       if(i.count()>0 && !i.is_member() && !i.is_const()){
         fout.write(i.type(), i.name(), i.count());
 
-        for (unsigned j = 0; j < i.count(); ++j)
-          fout.write(i.get_int(uint16_t(j)));
+        // Arrays are written as contiguous 4-byte values (same wire format as
+        // the old per-element writes), in small stack blocks to cut 3DS calls.
+        constexpr unsigned kBlock = 64;
+        int32_t vals[kBlock];
+        const unsigned cnt = i.count();
+        for(unsigned j = 0; j < cnt; ){
+          const unsigned n = std::min(cnt-j, kBlock);
+          for(unsigned k = 0; k < n; ++k)
+            vals[k] = i.get_int(uint16_t(j+k));
+          fout.writeBytes(vals, size_t(n)*sizeof(int32_t));
+          j += n;
+          }
         return;
         }
       break;
@@ -1016,8 +1118,16 @@ void GameScript::saveSym(Serialize &fout, zenkit::DaedalusSymbol& i) {
       if(i.count()>0 && !i.is_member() && !i.is_const()){
         fout.write(i.type(), i.name(), i.count());
 
-        for (unsigned j = 0; j < i.count(); ++j)
-          fout.write(i.get_float(uint16_t(j)));
+        constexpr unsigned kBlock = 64;
+        float vals[kBlock];
+        const unsigned cnt = i.count();
+        for(unsigned j = 0; j < cnt; ){
+          const unsigned n = std::min(cnt-j, kBlock);
+          for(unsigned k = 0; k < n; ++k)
+            vals[k] = i.get_float(uint16_t(j+k));
+          fout.writeBytes(vals, size_t(n)*sizeof(float));
+          j += n;
+          }
         return;
         }
       break;
@@ -1165,7 +1275,7 @@ void GameScript::fixNpcPosition(Npc& npc, float angle0, float distBias) {
 
 void GameScript::eventPlayAni(Npc& npc, std::string_view ani) {
   if(dma!=nullptr)
-    dma->eventPlayAni(ani);
+    dma->eventPlayAni(npc,ani);
   }
 
 const World &GameScript::world() const {
@@ -1829,11 +1939,23 @@ BodyState GameScript::schemeToBodystate(std::string_view sc) {
   }
 
 void GameScript::onWldItemRemoved(const Item& itm) {
-  onWldInstanceRemoved(&itm.handle());
+  if(auto* sym = vm.find_symbol_by_instance(itm.handle())) {
+    // Several world placements can share one item instance symbol (for
+    // example repeated WLD_REMOVEITEM(ITMIS_WOODPACK) calls). Keep the
+    // symbol pointing to a remaining world item so the next call finds it.
+    Item* next = world().findItemByInstance(itm.handle().symbol_index());
+    if(next!=nullptr && next!=&itm)
+      sym->set_instance(next->handlePtr());
+    else
+      sym->set_instance(nullptr);
+    }
   }
 
 void GameScript::onWldInstanceRemoved(const zenkit::DaedalusInstance* obj) {
-  vm.find_symbol_by_instance(*obj)->set_instance(nullptr);
+  if(obj==nullptr)
+    return;
+  if(auto* sym = vm.find_symbol_by_instance(*obj))
+    sym->set_instance(nullptr);
   }
 
 void GameScript::makeCurrent(Item* w) {
@@ -1867,7 +1989,11 @@ zenkit::DaedalusVm GameScript::createVm(Gothic& gothic) {
   const auto& syms = script.symbols();
   size_t nameBytes = 0, longNames = 0;
   for (const auto& sym : syms) {
+#ifdef __3DS__
+    const size_t sz = sym.name_view().size();
+#else
     const size_t sz = sym.name().size();
+#endif
     nameBytes += sz;
     if (sz >= 16) ++longNames;
   }
@@ -1916,7 +2042,9 @@ void GameScript::tick(uint64_t dt) {
 #ifdef __3DS__
   const double st2 = g3::sys::timeMs();
   gOgProfDmaMs = st2 - st1;
+#ifdef G3DS_OG_VERBOSE_PROFILE
   ogVmProfTick();
+#endif
   static double stSpeech = 0, stDma = 0, stTotal = 0;
   static uint32_t stN = 0;
   stSpeech += st1-st0;
@@ -1933,13 +2061,11 @@ void GameScript::tick(uint64_t dt) {
   }
 
 void GameScript::setUiSize(int w, int h) {
-  if(dma != nullptr)
-    dma->setUiSize(w, h);
+  (void)w; (void)h;
   }
 
 void GameScript::drawUi(Painter& p, const Rect& area, float scale) {
-  if(dma != nullptr)
-    dma->tickUi(p, area, scale);
+  (void)p; (void)area; (void)scale;
   }
 
 uint32_t GameScript::rand(uint32_t max) {
@@ -1947,7 +2073,7 @@ uint32_t GameScript::rand(uint32_t max) {
   }
 
 Npc* GameScript::findNpc(zenkit::DaedalusSymbol* s) {
-  if(s->is_instance_of<zenkit::INpc>()) {
+  if(s!=nullptr && s->is_instance_of<zenkit::INpc>()) {
     auto cNpc = reinterpret_cast<zenkit::INpc*>(s->get_instance().get());
     return findNpc(cNpc);
     }
@@ -1955,16 +2081,14 @@ Npc* GameScript::findNpc(zenkit::DaedalusSymbol* s) {
   }
 
 Npc* GameScript::findNpc(zenkit::INpc *handle) {
-  if(handle==nullptr)
+  if(handle==nullptr || handle->user_ptr==nullptr)
     return nullptr;
-  assert(handle->user_ptr); // engine bug, if null
   return reinterpret_cast<Npc*>(handle->user_ptr);
   }
 
 Npc* GameScript::findNpc(const std::shared_ptr<zenkit::INpc>& handle) {
-  if(handle==nullptr)
+  if(handle==nullptr || handle->user_ptr==nullptr)
     return nullptr;
-  assert(handle->user_ptr); // engine bug, if null
   return reinterpret_cast<Npc*>(handle->user_ptr);
   }
 
@@ -1972,18 +2096,17 @@ Npc* GameScript::findNpcById(const std::shared_ptr<zenkit::DaedalusInstance>& ha
   if(handle==nullptr)
     return nullptr;
   if(auto npc = dynamic_cast<const zenkit::INpc*>(handle.get())) {
-    assert(npc->user_ptr); // engine bug, if null
+    if(npc->user_ptr==nullptr)
+      return nullptr;
     return reinterpret_cast<Npc*>(npc->user_ptr);
     }
   return findNpcById(handle->symbol_index());
   }
 
 Item *GameScript::findItem(zenkit::IItem* handle) {
-  if(handle==nullptr)
+  if(handle==nullptr || handle->user_ptr==nullptr)
     return nullptr;
-  auto& itData = *handle;
-  assert(itData.user_ptr); // engine bug, if null
-  return reinterpret_cast<Item*>(itData.user_ptr);
+  return reinterpret_cast<Item*>(handle->user_ptr);
   }
 
 Item *GameScript::findItemById(size_t id) {
@@ -1998,7 +2121,8 @@ Item* GameScript::findItemById(const std::shared_ptr<zenkit::DaedalusInstance>& 
   if(handle==nullptr)
     return nullptr;
   if(auto itm = dynamic_cast<const zenkit::IItem*>(handle.get())) {
-    assert(itm->user_ptr); // engine bug, if null
+    if(itm->user_ptr==nullptr)
+      return nullptr;
     return reinterpret_cast<Item*>(itm->user_ptr);
     }
   return findItemById(handle->symbol_index());
@@ -2415,8 +2539,19 @@ void GameScript::mdl_setmodelscale(std::shared_ptr<zenkit::INpc> npcRef, float x
   }
 
 void GameScript::mdl_startfaceani(std::shared_ptr<zenkit::INpc> npcRef, std::string_view ani, float intensity, float time) {
-  if(npcRef!=nullptr)
-    findNpc(npcRef.get())->startFaceAnim(ani,intensity,uint64_t(time*1000.f));
+  auto npc = findNpc(npcRef);
+  if(npc==nullptr)
+    return;
+
+  uint64_t duration = 0;
+  if(time<0.f)
+    duration = uint64_t(-1); // negative duration: keep the face animation until replaced
+  else if(time>0.f) {
+    const double ms = double(time)*1000.0;
+    const double lim = double(std::numeric_limits<uint64_t>::max()-1);
+    duration = ms>=lim ? uint64_t(-1) : uint64_t(ms);
+    }
+  npc->startFaceAnim(ani,intensity,duration);
   }
 
 void GameScript::mdl_applyrandomani(std::shared_ptr<zenkit::INpc> npcRef, std::string_view s1, std::string_view s0) {
@@ -2455,6 +2590,8 @@ void GameScript::wld_insertnpc(int npcInstance, std::string_view spawnpoint) {
   }
 
 void GameScript::wld_removenpc(int npcInstance) {
+  if(npcInstance<0)
+    return;
   if(auto npc = findNpcById(size_t(npcInstance)))
     world().removeNpc(*npc);
   }

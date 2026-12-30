@@ -59,6 +59,8 @@ void ObjVisual::cleanup() {
     case M_Bundle:
       delete static_cast<VobBundle*>(ptr);
       break;
+    case M_Legacy:
+      break;
     }
   ptr  = nullptr;
   type = M_None;
@@ -83,6 +85,9 @@ void ObjVisual::setType(Type t) {
     case M_Bundle:
       ptr = new VobBundle();
       break;
+    case M_Legacy:
+      ptr = nullptr;
+      break;
     }
   type = t;
   }
@@ -106,6 +111,34 @@ void ObjVisual::setVisual(const zenkit::VirtualObject& vob, World& world, bool s
   std::string_view visName         = vob.visual->name;  // *.PFX; *.TGA; *.3DS; *.MDS; *.ASC; *.MMS
 #ifdef __3DS__
   const bool       legacyVisual    = PortEngine::legacyWorldEnabled();
+  if(legacyVisual) {
+    // The Legacy renderer draws static VOBs from the baked pak.  Keep only
+    // the lightweight metadata ProtoMesh (scheme, ZS_POS attachments and the
+    // skeleton for door hinges); no MdlVisual/Pose/PhysicMesh is needed.
+    if(visName.empty())
+      return;
+    const auto vt = vob.visual->type;
+    if(vt==zenkit::VisualType::MESH || vt==zenkit::VisualType::MULTI_RESOLUTION_MESH) {
+      const ProtoMesh* view = Resources::loadLegacyMesh(visName,
+                                                         Tempest::Vec3(vob.bbox.min.x,vob.bbox.min.y,vob.bbox.min.z),
+                                                         Tempest::Vec3(vob.bbox.max.x,vob.bbox.max.y,vob.bbox.max.z));
+      if(view==nullptr)
+        return;
+      setType(M_Legacy);
+      ptr = const_cast<ProtoMesh*>(view);
+      return;
+      }
+    if(vt==zenkit::VisualType::MODEL || vt==zenkit::VisualType::MORPH_MESH) {
+      std::string visual(visName);
+      FileExt::exchangeExt(visual,"ASC","MDL");
+      const ProtoMesh* view = Resources::loadLegacyModel(visual);
+      if(view==nullptr)
+        return;
+      setType(M_Legacy);
+      ptr = const_cast<ProtoMesh*>(view);
+      return;
+      }
+    }
 #endif
 
   if(visName.empty())
@@ -236,7 +269,19 @@ void ObjVisual::setObjMatrix(const Tempest::Matrix4x4& obj) {
     case M_Bundle:
       bundle().setObjMatrix(obj);
       break;
+    case M_Legacy:
+      break;
     }
+  }
+
+void ObjVisual::setShown(bool show, int collide, World& world, const Tempest::Matrix4x4& obj) {
+  (void)collide; (void)world; (void)obj;
+  if(type==M_Pfx)
+    pfx().setActive(show);
+  }
+
+void ObjVisual::startMorphAnim(std::string_view name) {
+  (void)name;
   }
 
 void ObjVisual::setSlotItem(MeshObjects::Mesh&& itm, std::string_view slot) {
@@ -248,6 +293,7 @@ void ObjVisual::setInteractive(Interactive* it) {
   switch(type) {
     case M_None:
     case M_Pfx:
+    case M_Legacy:
       break;
     case M_Mdl:
       mdl().physic.setInteractive(it);
@@ -306,13 +352,14 @@ const ProtoMesh* ObjVisual::protoMesh() const {
     return mdl().proto;
   if(type==M_Mesh)
     return mesh().proto;
+  if(type==M_Legacy)
+    return static_cast<const ProtoMesh*>(ptr);
   return nullptr;
   }
 
-const Tempest::Matrix4x4& ObjVisual::bone(size_t i) const {
+Tempest::Matrix4x4 ObjVisual::bone(size_t i) const {
   if(type==M_Mdl)
     return mdl().view.pose().bone(i);
-  static const Tempest::Matrix4x4 m;
-  return m;
+  return Tempest::Matrix4x4::mkIdentity();
   }
 

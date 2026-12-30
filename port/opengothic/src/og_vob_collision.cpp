@@ -1,6 +1,7 @@
 #include "og_vob_collision.h"
 #include "og_collision.h"
 #ifdef __3DS__
+#include <3ds.h>
 #include "sys.h"
 #endif
 
@@ -27,6 +28,9 @@ static inline int g3dsCeilI(float x) {
 	return i + (x > float(i) ? 1 : 0);
 	}
 #define G3DS_FLOOR_CEIL_HELPERS 1
+#else
+static inline int g3dsFloorI(float x) { return int(std::floor(x)); }
+static inline int g3dsCeilI(float x) { return int(std::ceil(x)); }
 #endif
 
 #ifndef __3DS__
@@ -901,7 +905,7 @@ extern "C" uint64_t gOgVobQCells = 0;
 namespace {
 size_t gKindSubGridBytes = 0;
 uint32_t gKindSubClock = 0;
-constexpr size_t kKindSubGridCap = 4u << 20;
+constexpr size_t kKindSubGridCap = 256u << 10;
 }
 
 void StaticVobCollision::freeKindSubGrid(const LoadedKind& kind) const {
@@ -1406,7 +1410,12 @@ const StaticVobCollision::LoadedKind* StaticVobCollision::loadKind(uint32_t inde
 	++misses;
 	++reads;
 	bytesRead += e.blobSize;
-	evictToFit(e.blobSize, index);
+	std::size_t extra = e.blobSize;
+#ifdef __3DS__
+	if (linearSpaceFree() < (6u << 20))
+		extra += kindBudget - std::min<std::size_t>(kindBudget, 256u << 10);
+#endif
+	evictToFit(extra, index);
 	if (e.blobSize < sizeof(KindBlobHeader)) return nullptr;
 	std::unique_ptr<uint8_t, decltype(&std::free)> buf(
 	    static_cast<uint8_t*>(std::malloc(e.blobSize)), &std::free);

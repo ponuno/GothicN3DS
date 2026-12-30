@@ -318,16 +318,9 @@ ProtoMesh::ProtoMesh(const Material& mat, std::vector<Resources::Vertex> vbo, st
 
 #ifdef __3DS__
 void ProtoMesh::initLegacyMeta() {
-  nodes.resize(skeleton==nullptr ? 0 : skeleton->nodes.size());
-  for(size_t i=0;i<nodes.size();++i) {
-    Node& n   = nodes[i];
-    auto& src = skeleton->nodes[i];
-    n.parentId  = src.parent;
-    n.transform = src.tr;
-    }
-  for(auto& i:nodes)
-    if(i.parentId<nodes.size())
-      nodes[i.parentId].hasChild = true;
+  // Legacy metadata models are never rendered through MeshObjects; only the
+  // ZS_POS attachments, scheme and skeleton (door hinges / interactions) are
+  // used. Keep `nodes` empty instead of duplicating the skeleton hierarchy.
   if(skeleton!=nullptr) {
     for(size_t i=0;i<skeleton->nodes.size();++i) {
       auto& n=skeleton->nodes[i];

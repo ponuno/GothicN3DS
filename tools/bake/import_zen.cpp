@@ -7,6 +7,7 @@
 #include "fight_clips.h"
 #include "font_bake.h"
 #include "importers.h"
+#include "media_bake.h"
 
 #include "g3ds/world.h"
 #include "ground.h"
@@ -2987,6 +2988,57 @@ size_t zenExtractFiles(const ZenGame& game, const std::vector<std::string>& exts
 
 bool zenGameHasFile(const ZenGame& game, const std::string& name) { return game.vfs.find(name) != nullptr; }
 
+namespace {
+void collectVideos(const zenkit::VfsNode& dir, const std::string& dirPath, std::vector<std::string>& out) {
+	for (const zenkit::VfsNode& child : dir.children()) {
+		const std::string path = dirPath.empty() ? child.name() : dirPath + "/" + child.name();
+		if (child.type() == zenkit::VfsNodeType::FILE) {
+			if (endsWithNoCase(child.name(), ".bik")) out.push_back(path);
+		} else {
+			collectVideos(child, path, out);
+		}
+	}
+}
+} // namespace
+
+std::vector<std::string> zenGameVideos(const ZenGame& game) {
+	std::vector<std::string> out;
+	collectVideos(game.vfs.root(), "", out);
+	std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return lower(a) < lower(b); });
+	return out;
+}
+
+bool zenGameExtractFile(const ZenGame& game, const std::string& name, const std::string& dest, std::string& why) {
+	try {
+		const zenkit::VfsNode* node = game.vfs.resolve(name);
+		if (!node || node->type() != zenkit::VfsNodeType::FILE) node = game.vfs.find(name);
+		if (!node || node->type() != zenkit::VfsNodeType::FILE) {
+			why = "not in the mounted archives";
+			return false;
+		}
+		auto rd = node->open_read();
+		std::ofstream out(fs::path(dest), std::ios::binary);
+		if (!out) {
+			why = "cannot create the temporary file";
+			return false;
+		}
+		char buf[65536];
+		for (;;) {
+			const size_t n = rd->read(buf, sizeof(buf));
+			if (n == 0) break;
+			out.write(buf, std::streamsize(n));
+			if (!out) {
+				why = "cannot write the temporary file";
+				return false;
+			}
+		}
+		return true;
+	} catch (const std::exception& ex) {
+		why = ex.what();
+		return false;
+	}
+}
+
 std::vector<std::pair<std::string, size_t>> zenGameWorlds(const ZenGame& game) {
 	std::set<std::string> names;
 	collectWorlds(game.vfs.root(), names);
@@ -3013,6 +3065,10 @@ std::function<bool(const std::string&, SrcImage&)> textureLoader(std::shared_ptr
 			return false; // unreadable texture: treated like a missing one
 		}
 	};
+}
+
+std::function<bool(const std::string&, SrcImage&)> zenTextureLoader(std::shared_ptr<const ZenGame> game) {
+	return textureLoader(std::move(game));
 }
 
 // ---- characters ----------------------------------------------------------
@@ -4531,6 +4587,62 @@ bool importZenFonts(std::shared_ptr<const ZenGame> game, SrcFonts& fonts, std::v
 		}
 	}
 	return true;
+}
+
+// Credits and video subtitles of a modification: the STXT/SRT files and the
+// fonts/textures they use. The archives' own override order is what Vfs::resolve
+// and Vfs::find see (a .mod mounted with OVERWRITE_ALL wins over the base VDFs).
+bool importZenMedia(std::shared_ptr<const ZenGame> game, SrcMedia& media, std::vector<std::string>& notes) {
+	media = SrcMedia();
+	if (!game) return false;
+	auto read = [&](const char* exact, const char* bare, std::vector<u8>& out) -> bool {
+		const zenkit::VfsNode* node = nullptr;
+		if (exact && *exact) {
+			node = game->vfs.resolve(exact);
+			if (node && node->type() != zenkit::VfsNodeType::FILE) node = nullptr;
+		}
+		if (!node && bare && *bare) {
+			node = game->vfs.find(bare);
+			if (node && node->type() != zenkit::VfsNodeType::FILE) node = nullptr;
+		}
+		if (!node) return false;
+		try {
+			auto rd = node->open_read();
+			rd->seek(0, zenkit::Whence::END);
+			const size_t n = size_t(rd->tell());
+			rd->seek(0, zenkit::Whence::BEG);
+			out.resize(n);
+			if (n && rd->read(out.data(), n) != n) {
+				out.clear();
+				return false;
+			}
+			return true;
+		} catch (const std::exception&) {
+			out.clear();
+			return false;
+		}
+	};
+	media.hasCreditsBase = read("_WORK/DATA/CREDITS.STXT", "CREDITS.STXT", media.creditsBase);
+	media.hasCreditsMotd = read("_WORK/DATA/CREDITSMODOFTHEDECADE.STXT", "CREDITSMODOFTHEDECADE.STXT", media.creditsMotd);
+	media.hasSrtIntro = read("_WORK/DATA/VIDEO/INTROKM.SRT", "INTROKM.SRT", media.srtIntro);
+	media.hasSrtOutro = read("_WORK/DATA/VIDEO/OUTROKM.SRT", "OUTROKM.SRT", media.srtOutro);
+	const bool credits = media.hasCreditsBase || media.hasCreditsMotd;
+	if (credits) {
+		static const char* const kFonts[] = {"FONT_CREDITS_DEFAULT", "FONT_CREDITS_HEADING", "FONT_CREDITS_HEADING2",
+		                                    "FONT_CREDITS_SMALL"};
+		for (const char* base : kFonts) {
+			const std::string exact = std::string("_WORK/DATA/TEXTURES/_COMPILED/") + base + ".FNT";
+			const std::string bare = std::string(base) + ".FNT";
+			SrcMediaFont font;
+			font.name = base;
+			if (read(exact.c_str(), bare.c_str(), font.bytes))
+				media.fonts.push_back(std::move(font));
+			else
+				notes.push_back("media: " + bare + " is not in the archives");
+		}
+	}
+	prepareMediaTextures(media);
+	return credits || media.hasSrtIntro || media.hasSrtOutro;
 }
 
 // own beside the compiled scripts (OU.BIN in Gothic 1; a translation may name

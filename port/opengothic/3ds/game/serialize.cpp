@@ -15,60 +15,156 @@
 
 #ifdef __3DS__
 #include <3ds.h>
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 namespace {
-// Large save entries (the world item list is >1 MiB) cannot be grown as one
-// contiguous vector in the fragmented 3DS heap. Keep write entries in small
-// chunks and stream them into miniz through its read callback.
-constexpr size_t kEntryChunk = 32u * 1024u;
-struct EntryChunks {
+// The 3DS heap is fragmented and often near full during a save.  Large save
+// entries (world item list is >1 MiB, script vars >10 MiB in 2.0) must not be
+// collected as one contiguous vector.  The writer streams stored-ZIP entries
+// with a 4 KiB write buffer and data descriptors (no seek needed on
+// Tempest::WFile); the reader streams entries through miniz's extract
+// iterator with a 4 KiB read buffer.
+constexpr size_t kZipChunk = 32u * 1024u;
+constexpr size_t kIoBufSize = 4u * 1024u;
+constexpr size_t kMaxSerStates = 4u;
+
+struct ChunkPool {
 	std::vector<std::vector<uint8_t>> chunks;
-	size_t size = 0;
-	void clear() { chunks.clear(); size = 0; }
-};
-EntryChunks gEntryChunks;
-// Minimal stored-ZIP writer for the console. miniz's central directory and
-// read buffers need contiguous multi-megabyte allocations, which the
-// fragmented 3DS linear heap cannot provide late in a session.
-struct ZipOut {
-	uint32_t offset = 0, cdOffset = 0, entries = 0;
-	size_t cdSize = 0;
-	std::vector<std::vector<uint8_t>> cdChunks;
-	void clear() {
-		offset = cdOffset = cdSize = entries = 0;
-		cdChunks.clear();
+	size_t usedChunks = 0;
+	size_t tail       = 0;
+	size_t total      = 0;
+	void reset() {
+		for (auto& c : chunks) c.clear();
+		usedChunks = tail = total = 0;
+	}
+	void append(const void* data, size_t n) {
+		const uint8_t* src = static_cast<const uint8_t*>(data);
+		while (n != 0) {
+			if (usedChunks == 0 || tail == kZipChunk) {
+				if (usedChunks == chunks.size()) chunks.emplace_back();
+				auto& c = chunks[usedChunks];
+				c.clear();
+				if (c.capacity() < kZipChunk) c.reserve(kZipChunk);
+				++usedChunks;
+				tail = 0;
+			}
+			auto& c = chunks[usedChunks - 1];
+			const size_t take = std::min(n, kZipChunk - tail);
+			c.insert(c.end(), src, src + take);
+			src += take; n -= take; tail += take; total += take;
+		}
 	}
 };
-ZipOut gZipOut;
-Tempest::ODevice* gZipOutDev = nullptr;
-void appendChunk(std::vector<std::vector<uint8_t>>& chunks, size_t& total, const void* data, size_t n) {
-	const uint8_t* src = static_cast<const uint8_t*>(data);
-	while (n != 0) {
-		if (chunks.empty() || chunks.back().size() == kEntryChunk)
-			chunks.emplace_back().reserve(kEntryChunk);
-		auto& c = chunks.back();
-		const size_t take = std::min(n, kEntryChunk - c.size());
-		c.insert(c.end(), src, src + take);
-		src += take; n -= take; total += take;
-	}
-}
+
 void put16(uint8_t* p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
 void put32(uint8_t* p, uint32_t v) { p[0]=uint8_t(v); p[1]=uint8_t(v>>8); p[2]=uint8_t(v>>16); p[3]=uint8_t(v>>24); }
-bool zipWrite(const void* data, size_t n) {
-	if (gZipOutDev == nullptr || gZipOut.offset + uint64_t(n) > 0x7FFFFFFFull) return false;
-	if (gZipOutDev->write(data, n) != n) return false;
-	gZipOut.offset += uint32_t(n);
+
+struct WriterState {
+	const Serialize*  owner = nullptr;
+	Tempest::ODevice* dev   = nullptr;
+	uint32_t offset  = 0;
+	uint32_t entries = 0;
+	ChunkPool cd;
+	bool     entryOpen   = false;
+	uint32_t entryCrc    = MZ_CRC32_INIT;
+	uint32_t entrySize   = 0;
+	uint32_t entryOffset = 0;
+	size_t   ioLen       = 0;
+	uint8_t  io[kIoBufSize] = {};
+};
+
+WriterState gWriters[kMaxSerStates];
+
+WriterState* findWriter(const Serialize* self) {
+	for (auto& st : gWriters)
+		if (st.owner == self) return &st;
+	return nullptr;
+}
+WriterState* acquireWriter(const Serialize* self) {
+	WriterState* st = nullptr;
+	for (auto& c : gWriters) {
+		if (c.owner == nullptr) { st = &c; break; }
+	}
+	if (st == nullptr) return nullptr;
+	st->dev = nullptr;
+	st->offset = st->entries = 0;
+	st->cd.reset();
+	st->entryOpen = false;
+	st->entryCrc = MZ_CRC32_INIT;
+	st->entrySize = st->entryOffset = 0;
+	st->ioLen = 0;
+	st->owner = self;
+	return st;
+}
+void releaseWriter(WriterState* st) {
+	if (st == nullptr) return;
+	st->cd.reset();
+	st->entryOpen = false;
+	st->ioLen = 0;
+	st->dev = nullptr;
+	st->owner = nullptr;
+}
+
+bool flushWriterIo(WriterState& st) {
+	if (st.ioLen == 0) return true;
+	if (st.dev == nullptr) return false;
+	const size_t wrote = st.dev->write(st.io, st.ioLen);
+	if (wrote != st.ioLen) return false;
+	st.ioLen = 0;
 	return true;
 }
-void appendZipCentral(const char* name, uint32_t crc, uint32_t size, uint32_t localOffset) {
+
+bool writerWrite(WriterState& st, const void* data, size_t n) {
+	if (n == 0) return true;
+	if (uint64_t(st.offset) + uint64_t(n) > 0x7FFFFFFFull) return false;
+	const size_t n0 = n;
+	const uint8_t* p = static_cast<const uint8_t*>(data);
+	while (n != 0) {
+		const size_t take = std::min(n, kIoBufSize - st.ioLen);
+		std::memcpy(st.io + st.ioLen, p, take);
+		st.ioLen += take;
+		p += take; n -= take;
+		if (st.ioLen == kIoBufSize && !flushWriterIo(st))
+			return false;
+	}
+	st.offset += uint32_t(n0);
+	return true;
+}
+
+bool writerWriteN(WriterState& st, const void* data, size_t n) {
+	return writerWrite(st, data, n);
+}
+
+bool writerEnsureEntry(WriterState& st, std::string_view name) {
+	if (st.entryOpen) return true;
+	if (name.empty() || name.size() > 0xFFFFu) return false;
+	st.entryOffset = st.offset;
+	st.entryCrc    = MZ_CRC32_INIT;
+	st.entrySize   = 0;
+	uint8_t h[30] = {};
+	put32(h + 0, 0x04034b50u);
+	put16(h + 4, 20);
+	put16(h + 6, 0x0008); // data descriptor follows the data
+	put16(h + 8, 0);      // stored (no compression)
+	put16(h + 26, uint16_t(name.size()));
+	if (!writerWriteN(st, h, sizeof(h)) ||
+	    !writerWriteN(st, name.data(), name.size()))
+		return false;
+	st.entryOpen = true;
+	return true;
+}
+
+void appendZipCentral(WriterState& st, const char* name, uint32_t crc, uint32_t size,
+                      uint32_t localOffset, uint16_t flags) {
 	const size_t nlen = std::strlen(name);
 	uint8_t h[46] = {};
 	put32(h + 0, 0x02014b50u);
 	put16(h + 4, 20);
 	put16(h + 6, 20);
-	put16(h + 8, 0);
-	put16(h + 10, 0);
+	put16(h + 8, flags);
+	put16(h + 10, 0); // stored
 	put16(h + 12, 0);
 	put16(h + 14, 0);
 	put32(h + 16, crc);
@@ -76,21 +172,100 @@ void appendZipCentral(const char* name, uint32_t crc, uint32_t size, uint32_t lo
 	put32(h + 24, size);
 	put16(h + 28, uint16_t(nlen));
 	put32(h + 42, localOffset);
-	appendChunk(gZipOut.cdChunks, gZipOut.cdSize, h, sizeof(h));
-	appendChunk(gZipOut.cdChunks, gZipOut.cdSize, name, nlen);
+	st.cd.append(h, sizeof(h));
+	st.cd.append(name, nlen);
 }
-bool zipWriteDirectory(const char* name) {
+
+bool writeZipDirectory(WriterState& st, const char* name) {
 	const size_t nlen = std::strlen(name);
 	uint8_t h[30] = {};
 	put32(h + 0, 0x04034b50u);
 	put16(h + 4, 20);
 	put16(h + 26, uint16_t(nlen));
-	const uint32_t localOffset = gZipOut.offset;
-	if (!zipWrite(h, sizeof(h)) || !zipWrite(name, nlen)) return false;
-	appendZipCentral(name, 0, 0, localOffset);
-	++gZipOut.entries;
+	const uint32_t localOffset = st.offset;
+	if (!writerWriteN(st, h, sizeof(h)) || !writerWriteN(st, name, nlen))
+		return false;
+	appendZipCentral(st, name, 0, 0, localOffset, 0);
+	++st.entries;
 	return true;
 }
+
+struct ReaderState {
+	const Serialize* owner = nullptr;
+	mz_zip_reader_extract_iter_state* iter = nullptr;
+	bool     active   = false;
+	uint64_t total    = 0;
+	uint64_t consumed = 0;
+	uint64_t fetched  = 0;
+	size_t   bufPos   = 0;
+	size_t   bufLen   = 0;
+	uint8_t  buf[kIoBufSize] = {};
+};
+
+ReaderState gReaders[kMaxSerStates];
+
+ReaderState* findReader(const Serialize* self) {
+	for (auto& st : gReaders)
+		if (st.owner == self) return &st;
+	return nullptr;
+}
+ReaderState* acquireReader(const Serialize* self) {
+	for (auto& st : gReaders) {
+		if (st.owner != nullptr) continue;
+		st.owner = self;
+		st.iter = nullptr;
+		st.active = false;
+		st.total = st.consumed = st.fetched = 0;
+		st.bufPos = st.bufLen = 0;
+		return &st;
+	}
+	return nullptr;
+}
+void readerCloseEntry(ReaderState& st) {
+	if (st.iter != nullptr) {
+		mz_zip_reader_extract_iter_free(st.iter);
+		st.iter = nullptr;
+	}
+	st.active = false;
+	st.total = st.consumed = st.fetched = 0;
+	st.bufPos = st.bufLen = 0;
+}
+void releaseReader(ReaderState* st) {
+	if (st == nullptr) return;
+	readerCloseEntry(*st);
+	st->owner = nullptr;
+}
+
+void readerRead(ReaderState& st, void* dst, size_t n) {
+	if (!st.active || st.consumed + n > st.total || st.iter == nullptr)
+		throw std::runtime_error("unable to read save-game file");
+	uint8_t* out = static_cast<uint8_t*>(dst);
+	while (n != 0) {
+		if (st.bufPos == st.bufLen) {
+			const size_t want = size_t(std::min<uint64_t>(kIoBufSize, st.total - st.fetched));
+			if (want == 0)
+				throw std::runtime_error("unable to read save-game file");
+			const size_t got = mz_zip_reader_extract_iter_read(st.iter, st.buf, want);
+			if (got == 0)
+				throw std::runtime_error("unable to read save-game file");
+			st.fetched += got;
+			st.bufPos = 0;
+			st.bufLen = got;
+		}
+		const size_t take = std::min(n, st.bufLen - st.bufPos);
+		std::memcpy(out, st.buf + st.bufPos, take);
+		out += take; n -= take;
+		st.bufPos += take;
+		st.consumed += take;
+	}
+	if (st.consumed == st.total && st.iter != nullptr) {
+		const mz_bool ok = mz_zip_reader_extract_iter_free(st.iter);
+		st.iter = nullptr;
+		if (!ok)
+			throw std::runtime_error("unable to read save-game file");
+	}
+}
+
 struct alignas(16) Mz3dsHdr { uint64_t magic; size_t size; uint64_t linear; };
 constexpr uint64_t kMz3dsMagic = 0x4D5A334453484452ull;
 alignas(16) uint8_t gZipIoBuf[MZ_ZIP_MAX_IO_BUF_SIZE];
@@ -198,10 +373,12 @@ Serialize::Serialize() {}
 
 Serialize::Serialize(Tempest::ODevice& fout) : fout(&fout) {
 #ifdef __3DS__
-  gEntryChunks.clear();
-  gZipOut.clear();
-  gZipOutDev = &fout;
+  WriterState* st = acquireWriter(this);
+  if(st==nullptr)
+    throw std::runtime_error("unable to create game archive");
+  st->dev = &fout;
   curOffset = 0;
+  entryName.reserve(256);
   return;
 #else
   //time0 = Tempest::Application::tickCount();
@@ -217,7 +394,8 @@ Serialize::Serialize(Tempest::ODevice& fout) : fout(&fout) {
 
 Serialize::Serialize(Tempest::IDevice& fin) : fin(&fin) {
 #ifdef __3DS__
-  entryBuf .reserve(64*1024);
+  // Entries are streamed through ReaderState; entryBuf is only used for the
+  // (optional) preview read, so do not reserve it up front.
 #else
   entryBuf .resize(1*1024*1024);
 #endif
@@ -234,41 +412,57 @@ Serialize::Serialize(Tempest::IDevice& fin) : fin(&fin) {
 #endif
   if(!mz_zip_reader_init(&impl, fin.size(), 0))
     throw std::runtime_error("unable to read game archive");
+#ifdef __3DS__
+  if(acquireReader(this)==nullptr) {
+    mz_zip_reader_end(&impl);
+    throw std::runtime_error("too many nested save readers");
+    }
+#endif
   }
 
 Serialize::~Serialize() noexcept(false) {
-  if(fin!=nullptr)
+#ifdef __3DS__
+  if(fin!=nullptr) {
+    if(ReaderState* rst = findReader(this))
+      releaseReader(rst);
     mz_zip_reader_end(&impl);
+    }
   if(fout==nullptr)
     return;
-#ifdef __3DS__
+  WriterState* st = findWriter(this);
   try {
     closeEntry();
-    const uint32_t cdOffset = gZipOut.offset;
-    for (const auto& c : gZipOut.cdChunks)
-      if (!zipWrite(c.data(), c.size()))
-        throw std::runtime_error("unable to finalize game archive");
+    if(st==nullptr || st->dev==nullptr)
+      throw std::runtime_error("unable to finalize game archive");
+    const uint32_t cdOffset = st->offset;
+    const uint32_t cdSize   = uint32_t(st->cd.total);
+    bool ok = true;
+    for(size_t i=0; i<st->cd.usedChunks && ok; ++i) {
+      const auto& c = st->cd.chunks[i];
+      ok = writerWrite(*st, c.data(), c.size());
+      }
     uint8_t eocd[22] = {};
     put32(eocd + 0, 0x06054b50u);
-    put16(eocd + 8, uint16_t(gZipOut.entries));
-    put16(eocd + 10, uint16_t(gZipOut.entries));
-    put32(eocd + 12, uint32_t(gZipOut.cdSize));
+    put16(eocd + 8, uint16_t(st->entries));
+    put16(eocd + 10, uint16_t(st->entries));
+    put32(eocd + 12, cdSize);
     put32(eocd + 16, cdOffset);
-    if (!zipWrite(eocd, sizeof(eocd)) || !fout->flush())
+    ok = ok && writerWrite(*st, eocd, sizeof(eocd));
+    if (!ok || !flushWriterIo(*st) || !fout->flush())
       throw std::runtime_error("unable to finalize game archive");
-    gEntryChunks.clear();
-    gZipOut.clear();
-    gZipOutDev = nullptr;
+    releaseWriter(st);
     }
   catch(...) {
-    gEntryChunks.clear();
-    gZipOut.clear();
-    gZipOutDev = nullptr;
+    if(st!=nullptr) releaseWriter(st);
     if(std::uncaught_exceptions()==0)
       throw;
     }
   return;
 #else
+  if(fin!=nullptr)
+    mz_zip_reader_end(&impl);
+  if(fout==nullptr)
+    return;
   try {
     closeEntry();
     if(!mz_zip_writer_finalize_archive(&impl) || !fout->flush())
@@ -294,36 +488,27 @@ void Serialize::closeEntry() {
   if(fout==nullptr)
     return;
 #ifdef __3DS__
-  if(gEntryChunks.size==0) {
+  WriterState* st = findWriter(this);
+  if(st==nullptr)
+    throw std::runtime_error("unable to write entry in game archive");
+  if(!st->entryOpen) {
     entryName.clear();
     return;
     }
-  const uint32_t size = uint32_t(gEntryChunks.size);
-  uint32_t crc = MZ_CRC32_INIT;
-  for (const auto& c : gEntryChunks.chunks)
-    crc = mz_crc32(crc, c.data(), c.size());
-  const size_t nlen = entryName.size();
-  if (nlen > 0xFFFFu) throw std::runtime_error("invalid save entry name");
-  const uint32_t localOffset = gZipOut.offset;
-  uint8_t h[30] = {};
-  put32(h + 0, 0x04034b50u);
-  put16(h + 4, 20);
-  put16(h + 26, uint16_t(nlen));
-  put32(h + 14, crc);
-  put32(h + 18, size);
-  put32(h + 22, size);
-  bool ok = zipWrite(h, sizeof(h)) && zipWrite(entryName.c_str(), nlen);
-  for (const auto& c : gEntryChunks.chunks)
-    if (ok) ok = zipWrite(c.data(), c.size());
-  if (ok) appendZipCentral(entryName.c_str(), crc, size, localOffset);
-  if (ok) ++gZipOut.entries;
-  gEntryChunks.clear();
+  uint8_t d[16] = {};
+  put32(d + 0, 0x08074b50u);
+  put32(d + 4, st->entryCrc);
+  put32(d + 8, st->entrySize);
+  put32(d + 12, st->entrySize);
+  bool ok = writerWrite(*st, d, sizeof(d));
+  if (ok) appendZipCentral(*st, entryName.c_str(), st->entryCrc, st->entrySize, st->entryOffset, 0x0008);
+  if (ok) ++st->entries;
+  st->entryOpen = false;
   entryName.clear();
   if(!ok)
     throw std::runtime_error("unable to write entry in game archive");
   return;
-#endif
-#ifndef __3DS__
+#else
   if(entryBuf.empty())
     return;
 
@@ -360,7 +545,8 @@ bool Serialize::implSetEntry(std::string_view fname) {
         const auto it = outFileList.insert(entryName.c_str());
         if(it.second) {
 #ifdef __3DS__
-          if(!zipWriteDirectory(entryName.c_str()))
+          WriterState* st = findWriter(this);
+          if(st==nullptr || !writeZipDirectory(*st, entryName.c_str()))
             throw std::runtime_error("unable to allocate entry in game archive");
 #else
           mz_bool status = mz_zip_writer_add_mem(&impl, entryName.c_str(), NULL, 0, MZ_NO_COMPRESSION);
@@ -374,6 +560,29 @@ bool Serialize::implSetEntry(std::string_view fname) {
     return true;
     }
   if(fin!=nullptr) {
+#ifdef __3DS__
+    ReaderState* st = findReader(this);
+    if(st==nullptr)
+      throw std::runtime_error("unable to read game archive");
+    readerCloseEntry(*st);
+    mz_uint32 id = mz_uint32(-1);
+    if(mz_zip_reader_locate_file_v2(&impl, entryName.c_str(), nullptr, 0, &id)) {
+      mz_zip_archive_file_stat stat = {};
+      if(!mz_zip_reader_file_stat(&impl,id,&stat))
+        throw std::runtime_error("invalid entry in game archive");
+      st->iter = mz_zip_reader_extract_iter_new(&impl, id, 0);
+      if(st->iter == nullptr)
+        throw std::runtime_error("unable to extract entry from game archive");
+      st->active   = true;
+      st->total    = stat.m_uncomp_size;
+      st->consumed = 0;
+      st->fetched  = 0;
+      st->bufPos   = 0;
+      st->bufLen   = 0;
+      }
+    readOffset = 0;
+    return st->active;
+#else
     mz_uint32 id = mz_uint32(-1);
     if(mz_zip_reader_locate_file_v2(&impl, entryName.c_str(), nullptr, 0, &id)) {
       mz_zip_archive_file_stat stat = {};
@@ -387,6 +596,7 @@ bool Serialize::implSetEntry(std::string_view fname) {
       }
     readOffset = 0;
     return !entryBuf.empty();
+#endif
     }
   return false;
   }
@@ -418,17 +628,17 @@ void Serialize::writeBytes(const void* buf, size_t sz) {
     return;
 #ifdef __3DS__
   if(fout!=nullptr) {
-    const uint8_t* src = static_cast<const uint8_t*>(buf);
-    while(sz!=0) {
-      if(gEntryChunks.chunks.empty() || gEntryChunks.chunks.back().size()==kEntryChunk)
-        gEntryChunks.chunks.emplace_back().reserve(kEntryChunk);
-      auto& c = gEntryChunks.chunks.back();
-      const size_t take = std::min(sz, kEntryChunk - c.size());
-      c.insert(c.end(), src, src + take);
-      src += take;
-      sz  -= take;
-      gEntryChunks.size += take;
-      }
+    WriterState* st = findWriter(this);
+    if(st==nullptr)
+      throw std::runtime_error("unable to write entry in game archive");
+    if(!writerEnsureEntry(*st, entryName))
+      throw std::runtime_error("unable to write entry in game archive");
+    if(uint64_t(st->entrySize)+uint64_t(sz)>0x7FFFFFFFull)
+      throw std::runtime_error("save entry is too large");
+    st->entryCrc = mz_crc32(st->entryCrc, static_cast<const mz_uint8*>(buf), sz);
+    st->entrySize += uint32_t(sz);
+    if(!writerWrite(*st, buf, sz))
+      throw std::runtime_error("unable to write entry in game archive");
     return;
     }
 #endif
@@ -438,6 +648,14 @@ void Serialize::writeBytes(const void* buf, size_t sz) {
   }
 
 void Serialize::readBytes(void* buf, size_t sz) {
+#ifdef __3DS__
+  if(ReaderState* st = findReader(this)) {
+    if(st->active) {
+      readerRead(*st, buf, sz);
+      return;
+      }
+    }
+#endif
   if(fin==nullptr || readOffset>entryBuf.size() || sz>entryBuf.size()-readOffset)
     throw std::runtime_error("unable to read save-game file");
   std::memcpy(buf,&entryBuf[size_t(readOffset)],sz);
@@ -542,10 +760,14 @@ void Serialize::implWrite(const Tempest::Pixmap& p) {
   }
 
 void Serialize::implWrite(const Tempest::Pixmap& p, const char* ext) {
+#ifdef __3DS__
+  // The save preview is empty in the port; avoid allocating/encoding it.
+  if(p.isEmpty())
+    return;
+#endif
   std::vector<uint8_t> tmp;
 #ifdef __3DS__
-  // The save preview is empty/tiny in the port, and 4 MiB cannot be
-  // allocated contiguously at frame time.
+  // 4 MiB cannot be allocated contiguously at frame time.
   tmp.reserve(64*1024);
 #else
   tmp.reserve(4*1024*1024);
@@ -556,6 +778,22 @@ void Serialize::implWrite(const Tempest::Pixmap& p, const char* ext) {
   }
 
 void Serialize::implRead(Tempest::Pixmap& p) {
+#ifdef __3DS__
+  if(ReaderState* st = findReader(this)) {
+    if(st->active) {
+      const size_t remain = size_t(st->total - st->consumed);
+      entryBuf.resize(remain);
+      if(remain!=0)
+        readBytes(entryBuf.data(),remain);
+      const uint8_t dummy = 0;
+      Tempest::MemReader r{remain!=0 ? entryBuf.data() : &dummy, remain};
+      p = Tempest::Pixmap(r);
+      readOffset = r.cursorPosition();
+      entryBuf.clear();
+      return;
+      }
+    }
+#endif
   Tempest::MemReader r{&entryBuf[size_t(readOffset)],size_t(entryBuf.size()-readOffset)};
   p = Tempest::Pixmap(r);
   readOffset += r.cursorPosition();

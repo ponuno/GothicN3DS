@@ -373,6 +373,8 @@ class Npc final {
 
     void      startDive();
     void      transformBack();
+    bool      isTransformed() const { return transformSpl!=nullptr; }
+    bool      isTransformedPlayer() const { return isPlayer() && transformSpl!=nullptr; }
 
     auto      dialogChoices(Npc &player, const std::vector<uint32_t> &except, bool includeImp) -> std::vector<GameScript::DlgChoice>;
 
@@ -470,6 +472,7 @@ class Npc final {
 
     void      startEffect(Npc& to, const VisualFx& vfx);
     void      stopEffect (const VisualFx& vfx);
+    bool      isAnimActive(std::string_view name) const;
     void      runEffect  (Effect&& e);
 
   private:
@@ -542,6 +545,7 @@ class Npc final {
     bool      implLookAt (float dx, float dy, float dz, uint64_t dt);
     bool      implTurnAway(const Npc& oth, uint64_t dt);
     bool      implTurnToFai(const Npc& oth, uint64_t dt);
+    bool      isStepBackTurnActive(uint64_t now) const { return stepBackUntil!=0 && now<stepBackUntil; }
     bool      implTurnTo (const Npc& oth, uint64_t dt);
     bool      implTurnTo (const Npc& oth, AnimationSolver::TurnType anim, uint64_t dt);
     bool      implTurnTo (const WayPoint* wp, AnimationSolver::TurnType anim, uint64_t dt);
@@ -580,6 +584,7 @@ class Npc final {
     void      loadAiState(Serialize& fin);
     void      saveTrState(Serialize& fout) const;
     void      loadTrState(Serialize& fin);
+    void      clearPendingTransform() { spellInfo = 0; }
 
     static float angleDir(float x,float z);
 
@@ -635,6 +640,7 @@ class Npc final {
     // inventory
     Inventory                      invent;
     bool                           invTorch = false;
+    bool                           displacedFromMob = false;
 
     // last hit
     Npc*                           lastHit          = nullptr;
@@ -658,6 +664,7 @@ class Npc final {
     uint64_t                       waitTime=0;
     uint64_t                       faiWaitTime=0;
     uint64_t                       outWaitTime=0;
+    uint64_t                       stepBackUntil=0;
     void                           scheduleWait();
 
     uint64_t                       aiOutputBarrier=0;

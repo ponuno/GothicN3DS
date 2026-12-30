@@ -64,6 +64,9 @@ class Interactive : public Vob {
     bool                legacyShowVisual() const { return showVisual; }
     const std::string&  legacyVisualName() const { return mdlVisual; }
     const ObjVisual&    legacyVisual() const { return visual; }
+#ifdef __3DS__
+    Tempest::Matrix4x4  legacyBone(size_t nodeId) const;
+#endif
     const Tempest::Matrix4x4& legacyTransform() const {
 #ifdef __3DS__
       return legacyDoor ? legacyDoorMatrix : transform();
@@ -78,6 +81,13 @@ class Interactive : public Vob {
     bool                isTrueDoor(const Npc& npc) const;
     bool                isLadder() const;
     std::string_view    pickLockCode() const { return pickLockStr; }
+    std::string_view    keyName() const { return keyInstance; }
+    void                setFocusName(std::string_view sym) { focName = sym; }
+    void                setPickLockCode(std::string_view s) { pickLockStr = s; }
+    bool                isLocked() const { return (isContainer() || isDoor()) && locked && !isLockCracked; }
+    uint32_t            pickLockProgress() const { return compatPickLockProgress; }
+    void                setPickLockProgress(uint32_t count);
+    bool                startModelAnim(std::string_view name);
     void                setAsCracked(bool c) { isLockCracked = c; }
     bool                isCracked() const { return isLockCracked; }
     bool                needToLockpick(const Npc& pl) const;
@@ -127,6 +137,8 @@ class Interactive : public Vob {
     Tempest::Matrix4x4  mapBone(std::string_view nodeName) const;
 
     void                moveEvent() override;
+    void                setVobVisual(bool show, bool collideDynamic) override;
+    void                startMorphAnim(std::string_view name) override;
     float               extendedSearchRadius() const override;
     virtual void        onStateChanged(){}
 
@@ -175,6 +187,7 @@ class Interactive : public Vob {
     bool                locked=false;
     std::string         keyInstance;
     std::string         pickLockStr;
+    uint32_t            compatPickLockProgress = 0;
     Inventory           invent;
     // oCMobLadder
     int                 stepsCount = 0;

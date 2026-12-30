@@ -22,6 +22,26 @@
 
 namespace zenkit {
 	class Read;
+	class DaedalusInstance;
+	class DaedalusSymbol;
+
+	// Archolos 2.0 scripts directly access engine-only oCNpc members that are
+	// not part of ZenKit's C_NPC/INpc layout.  These optional callbacks let the
+	// game layer resolve those members (visual body, bitfields, inventory
+	// containers) without changing the ZenKit instance layout.  Returning
+	// false falls back to the normal unbound-member error path.
+	using OcnpcGetIntFn = bool (*)(DaedalusInstance const*, DaedalusSymbol const*, std::uint16_t, std::int32_t*);
+	using OcnpcSetIntFn = bool (*)(DaedalusInstance*, DaedalusSymbol const*, std::uint16_t, std::int32_t);
+	using OcnpcGetFloatFn = bool (*)(DaedalusInstance const*, DaedalusSymbol const*, std::uint16_t, float*);
+	using OcnpcSetFloatFn = bool (*)(DaedalusInstance*, DaedalusSymbol const*, std::uint16_t, float);
+	using OcnpcGetStringFn = bool (*)(DaedalusInstance const*, DaedalusSymbol const*, std::uint16_t, std::string*);
+	using OcnpcSetStringFn = bool (*)(DaedalusInstance*, DaedalusSymbol const*, std::uint16_t, std::string_view);
+	ZKAPI void set_ocnpc_member_hooks(OcnpcGetIntFn getInt,
+	                                  OcnpcSetIntFn setInt,
+	                                  OcnpcGetFloatFn getFloat,
+	                                  OcnpcSetFloatFn setFloat,
+	                                  OcnpcGetStringFn getString,
+	                                  OcnpcSetStringFn setString);
 
 	/// \brief Daedalus data types.
 	enum class DaedalusDataType : std::uint32_t {
@@ -744,9 +764,12 @@ namespace zenkit {
 		}
 
 		/// \return The name of the symbol.
-		[[nodiscard]] ZKAPI std::string const& name() const noexcept {
-			return _m_name != nullptr ? *_m_name : emptyName();
-		}
+		/// 3DS: compact arena-backed names are materialized into a
+		/// std::string only when this API is actually used.
+		[[nodiscard]] ZKAPI std::string const& name() const;
+
+		/// \return Non-owning view of the symbol name without materializing it.
+		[[nodiscard]] ZKAPI std::string_view name_view() const noexcept;
 
 		/// \return The address of the symbol.
 		[[nodiscard]] ZKAPI std::uint32_t address() const noexcept {
@@ -882,17 +905,29 @@ namespace zenkit {
 		void         setClassSize(std::uint32_t v) noexcept { _m_addr_or_offset = v; }
 		void         setAddress(std::uint32_t v) noexcept { _m_addr_or_offset = v; }
 
-		std::string* _m_name = nullptr;
-		std::variant<std::unique_ptr<std::int32_t[]>,
-		             std::unique_ptr<float[]>,
-		             std::string*,
-		             std::shared_ptr<DaedalusInstance>>
+		// 3DS: a name is either a pointer into the script's NUL-terminated
+		// character arena (tag bit clear) or a tagged, lazily materialized
+		// std::string* (tag bit set). 0 means an empty name.
+		static constexpr std::uintptr_t kPackedStringTag =
+		    std::uintptr_t(1) << (sizeof(std::uintptr_t) * 8 - 1);
+		static constexpr std::uintptr_t kPackedStringMask = ~kPackedStringTag;
+
+		std::uintptr_t _m_name = 0;
+		// String value arrays use the same encoding: untagged pointer into the
+		// NUL-separated string arena, or a tagged materialized std::string array.
+		mutable std::variant<std::unique_ptr<std::int32_t[]>,
+		                     std::unique_ptr<float[]>,
+		                     std::string*,
+		                     std::shared_ptr<DaedalusInstance>>
 		    _m_value;
 
 		std::uint32_t _m_w0 {(0x1Fu << 27)}; // meta:15 | count:12 | indexLow:5
 		std::uint32_t _m_w1 {(0x1FFFu) | (0x3FFFFu << 13)}; // indexHi:13 | parent:18
 		std::uint32_t _m_addr_or_offset {static_cast<uint32_t>(-1)};
 		std::type_info const* _m_registered_to {nullptr};
+
+		std::string* stringArray() const;
+		void         releasePackedStrings();
 	};
 
 	/// \brief Represents a daedalus VM instruction.
@@ -921,6 +956,7 @@ namespace zenkit {
 	class DaedalusScript {
 	public:
 		ZKAPI DaedalusScript() = default;
+		ZKAPI ~DaedalusScript();
 		ZKAPI DaedalusScript(DaedalusScript const& copy) = delete;
 		ZKAPI DaedalusScript(DaedalusScript&& move) = default;
 
@@ -1163,19 +1199,20 @@ namespace zenkit {
 	private:
 		friend class DaedalusSymbol;
 		std::vector<DaedalusSymbol> _m_symbols;
-		// 3DS: open-addressed table of symbol indices (index+1, 0 = empty).
-		// Avoids the ~15 MiB unordered_map<std::string,uint32> copy of all names.
-		std::vector<std::uint32_t> _m_nameTable;
-		std::uint32_t _m_nameMask = 0;
+		// 3DS: sorted symbol indices matching the DAT sort table (4 bytes per
+		// symbol instead of an open-addressed hash table).
+		std::vector<std::uint32_t> _m_nameOrder;
 		std::vector<std::uint32_t> _m_addrKeys;
 		std::vector<std::uint32_t> _m_addrVals;
-		// 3DS: string constants are allocated in large blocks; symbols store
-		// raw pointers into them (variant alternative `std::string*`).
-		std::vector<std::unique_ptr<std::string[]>> _m_stringBlocks;
-		std::string* _m_stringCur = nullptr;
-		std::uint32_t _m_stringLeft = 0;
+		// 3DS: all immutable name/value characters live in a compact arena.
+		std::vector<std::unique_ptr<char[]>> _m_arenaBlocks;
+		char*         _m_arenaCur  = nullptr;
+		std::uint32_t _m_arenaLeft = 0;
 
-		std::string* allocStringValues(std::uint32_t count);
+		const char* allocRawString(std::string_view s);
+		void        releaseOwnedStrings();
+		void        buildNameOrderFromSymbols();
+		void        insertNameOrder(std::uint32_t index);
 
 #ifdef __3DS__
 		std::vector<std::byte> _m_code;
@@ -1183,8 +1220,5 @@ namespace zenkit {
 		mutable std::unique_ptr<Read> _m_text;
 #endif
 		std::uint8_t _m_version {0};
-
-		void _buildNameTable();
-		void _addNameEntry(std::uint32_t index);
 	};
 } // namespace zenkit

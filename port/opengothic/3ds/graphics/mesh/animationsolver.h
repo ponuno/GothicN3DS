@@ -69,7 +69,9 @@ class AnimationSolver final {
       ItmGet,
       ItmDrop,
 
-      MagNoMana
+      MagNoMana,
+      No,
+      WaterTakeItem
       };
 
     enum TurnType : uint8_t {

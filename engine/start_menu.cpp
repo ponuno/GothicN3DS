@@ -46,6 +46,8 @@ u8 actionOf(const i32* act, const char* const* what) {
 			if (startsWith(s, "MENU_SAVEGAME_LOAD")) return START_LOAD;
 			if (startsWith(s, "MENU_SAVEGAME_SAVE")) return START_SAVE;
 			if (startsWith(s, "MENU_OPTIONS")) return START_OPTIONS;
+			if (startsWith(s, "MENU_CREDITS")) return START_CREDITS;
+			if (startsWith(s, "MENU_INTRO")) return START_INTRO;
 			if (startsWith(s, "MENU_LEAVE_GAME")) return START_EXIT;
 		} else if (act[k] == SEL_BACK) {
 			return START_CONTINUE;
@@ -147,7 +149,7 @@ void StartMenu::release() {
 	_sel = -1;
 }
 
-void StartMenu::load(Pak& pak) {
+void StartMenu::load(Pak& pak, bool withIntroCredits) {
 	release();
 	_loaded = true;
 	loadUiPicture(pak, "startscreen", _back);
@@ -209,12 +211,18 @@ void StartMenu::load(Pak& pak) {
 			what[a] = whatBuf[a];
 		}
 		it.action = actionOf(act, what);
+		if (!withIntroCredits && (it.action == START_INTRO || it.action == START_CREDITS)) it.action = START_NONE;
 		// fix194: a mod's "New Game" may open a menu of its own first (START_MENU MENU_XXX whose item is CLOSE NEW_GAME, as
 		// OpenGothic follows any START_MENU) or run a script function: look one or two menus deep for NEW_GAME, and at last
 		// go by the item's own name (MENU_ITEM_NEW_GAME). Without this Archolos' New Game came out disabled.
 		if (it.action == START_NONE) {
 			if (subMenuStartsGame(vm, act, what, 2)) it.action = START_NEW_GAME;
 			else if (strstr(name, "NEW_GAME") || strstr(name, "NEWGAME")) it.action = START_NEW_GAME;
+			// Archolos 2.0's Intro item has onSelAction=0 and the SHOWINTRO
+			// event action; its Credits item opens MENU_CREDITS (also caught
+			// above). Keep both items enabled in the main menu.
+			else if (withIntroCredits && strstr(name, "INTRO")) it.action = START_INTRO;
+			else if (withIntroCredits && strstr(name, "CREDITS")) it.action = START_CREDITS;
 		}
 		loadUiPicture(pak, text(iBack, in), it.picture);
 		vm.destroy(in);

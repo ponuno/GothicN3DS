@@ -23,7 +23,10 @@ jobs:
             unzip
       - name: Build g3ds-bake.exe
         run: |
-          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DG3DS_BAKER_ONLY=ON
+          cmake -S . -B build-og-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DG3DS_BAKER_ONLY=OFF -DG3DS_OPENGOTHIC=ON -DG3DS_WITH_ZENKIT=ON -DG3DS_BUILD_TESTS=OFF -DCMAKE_EXE_LINKER_FLAGS=-static
+          cmake --build build-og-win --target g3ds-og-host
+          HOST_EXE="$(cygpath -m "$(pwd)/build-og-win/port/opengothic/g3ds-og-host.exe")"
+          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DG3DS_BAKER_ONLY=ON -DG3DS_OG_HOST_EXE="$HOST_EXE"
           cmake --build build-win --target g3ds-bake Gothic3DS-Baker dmrender
           cp build-win/g3ds-bake.exe build-win/Gothic3DS-Baker.exe windows/
           cp "$(find build-win -name dmrender.exe | head -1)" windows/

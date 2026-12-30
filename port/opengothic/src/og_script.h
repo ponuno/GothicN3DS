@@ -22,6 +22,9 @@ class SpellDefinitions;
 
 namespace g3::og {
 
+// HLP_STRCMP: Gothic compares strings ignoring the case of ASCII letters.
+bool hlpStrCmpEquals(std::string_view a, std::string_view b);
+
 class Script {
 public:
 	Script();
@@ -30,8 +33,8 @@ public:
 	Script& operator=(const Script&) = delete;
 
 	// `data` is a compiled Daedalus script (GOTHIC.DAT / *.DAT).
-	bool loadMemory(const void* data, std::size_t size, bool gothic1);
-	bool loadFile(const char* path, bool gothic1);
+	bool loadMemory(const void* data, std::size_t size, bool gothic1, bool ignoreConst = false);
+	bool loadFile(const char* path, bool gothic1, bool ignoreConst = false);
 
 	bool loaded() const { return _vm != nullptr; }
 	zenkit::DaedalusVm& vm();

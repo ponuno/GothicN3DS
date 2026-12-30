@@ -10,6 +10,7 @@
 #include "utils/fileext.h"
 #include "utils/dbgpainter.h"
 #include "og_legacy.h"
+#include "og_archolos.h"
 
 using namespace Tempest;
 
@@ -220,6 +221,15 @@ std::string_view Item::displayName() const {
   }
 
 std::string_view Item::description() const {
+  if(hitem->magic > 0) {
+    g3::og::EngineHookCall call;
+    call.item = std::shared_ptr<zenkit::IItem>(
+      std::shared_ptr<zenkit::DaedalusInstance>(),
+      const_cast<zenkit::IItem*>(&handle()));
+    call.ecx = g3::og::archolosInstancePtr(&world.script(), call.item);
+    if(call.ecx.value_or(0) != 0)
+      g3::og::archolosInvokeEngineHook(&world.script(), "OCITEM__GETDESCRIPTION_HOOK", call);
+  }
   return hitem->description;
   }
 
@@ -317,6 +327,10 @@ bool Item::isArmor() const {
   }
 
 bool Item::isLootable() const {
+  // Archolos 2.0 B_FUCKITEMFLAGS marks an NPC's unlootable items by setting
+  // the armor category bit in C_ITEM.FLAGS (B_UNFUCKITEMFLAGS clears it).
+  if((uint32_t(hitem->flags) & uint32_t(ITM_CAT_ARMOR)) != 0)
+    return false;
   // Gothic I: armour can never be looted, all other items can, even when equipped
   if(world.version().game==1)
     return !isArmor();

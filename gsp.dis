@@ -1,0 +1,1794 @@
+
+gspgpu.o:     file format elf32-littlearm
+
+
+Disassembly of section .text.gspHardwareInit:
+
+00000000 <gspHardwareInit>:
+   0:	e92d4ff0 	push	{r4, r5, r6, r7, r8, r9, sl, fp, lr}
+   4:	ee1d3f70 	mrc	15, 0, r3, cr13, cr0, {3}
+   8:	e3a07004 	mov	r7, #4
+   c:	e3a0a000 	mov	sl, #0
+  10:	e1a0b003 	mov	fp, r3
+  14:	e24dd00c 	sub	sp, sp, #12
+  18:	e59f5ad8 	ldr	r5, [pc, #2776]	@ af8 <gspHardwareInit+0xaf8>
+  1c:	e59f6ad8 	ldr	r6, [pc, #2776]	@ afc <gspHardwareInit+0xafc>
+  20:	e59f8ad8 	ldr	r8, [pc, #2776]	@ b00 <gspHardwareInit+0xb00>
+  24:	e59f2ad8 	ldr	r2, [pc, #2776]	@ b04 <gspHardwareInit+0xb04>
+  28:	e08d4007 	add	r4, sp, r7
+  2c:	e58da004 	str	sl, [sp, #4]
+  30:	e5960000 	ldr	r0, [r6]
+  34:	e5832084 	str	r2, [r3, #132]	@ 0x84
+  38:	e5838080 	str	r8, [r3, #128]	@ 0x80
+  3c:	e5837088 	str	r7, [r3, #136]	@ 0x88
+  40:	e583508c 	str	r5, [r3, #140]	@ 0x8c
+  44:	e5834090 	str	r4, [r3, #144]	@ 0x90
+  48:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  4c:	e59f2ab4 	ldr	r2, [pc, #2740]	@ b08 <gspHardwareInit+0xb08>
+  50:	e5960000 	ldr	r0, [r6]
+  54:	e58d2004 	str	r2, [sp, #4]
+  58:	e59f2aac 	ldr	r2, [pc, #2732]	@ b0c <gspHardwareInit+0xb0c>
+  5c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+  60:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+  64:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+  68:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+  6c:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+  70:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  74:	e3e0200f 	mvn	r2, #15
+  78:	e3a09001 	mov	r9, #1
+  7c:	e58d2004 	str	r2, [sp, #4]
+  80:	e59f2a88 	ldr	r2, [pc, #2696]	@ b10 <gspHardwareInit+0xb10>
+  84:	e5960000 	ldr	r0, [r6]
+  88:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+  8c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+  90:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+  94:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+  98:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+  9c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  a0:	e59f2a6c 	ldr	r2, [pc, #2668]	@ b14 <gspHardwareInit+0xb14>
+  a4:	e58d9004 	str	r9, [sp, #4]
+  a8:	e5960000 	ldr	r0, [r6]
+  ac:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+  b0:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+  b4:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+  b8:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+  bc:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+  c0:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  c4:	e59f2a4c 	ldr	r2, [pc, #2636]	@ b18 <gspHardwareInit+0xb18>
+  c8:	e58d9004 	str	r9, [sp, #4]
+  cc:	e5960000 	ldr	r0, [r6]
+  d0:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+  d4:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+  d8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+  dc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+  e0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+  e4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  e8:	e59f1a2c 	ldr	r1, [pc, #2604]	@ b1c <gspHardwareInit+0xb1c>
+  ec:	e59f2a2c 	ldr	r2, [pc, #2604]	@ b20 <gspHardwareInit+0xb20>
+  f0:	e58d1004 	str	r1, [sp, #4]
+  f4:	e5960000 	ldr	r0, [r6]
+  f8:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+  fc:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 100:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 104:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 108:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 10c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 110:	e3a030d1 	mov	r3, #209	@ 0xd1
+ 114:	e59f2a08 	ldr	r2, [pc, #2568]	@ b24 <gspHardwareInit+0xb24>
+ 118:	e58d3004 	str	r3, [sp, #4]
+ 11c:	e5960000 	ldr	r0, [r6]
+ 120:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 124:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 128:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 12c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 130:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 134:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 138:	e59f29e8 	ldr	r2, [pc, #2536]	@ b28 <gspHardwareInit+0xb28>
+ 13c:	e59f09e8 	ldr	r0, [pc, #2536]	@ b2c <gspHardwareInit+0xb2c>
+ 140:	e58d0004 	str	r0, [sp, #4]
+ 144:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 148:	e5960000 	ldr	r0, [r6]
+ 14c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 150:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 154:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 158:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 15c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 160:	e59f29c8 	ldr	r2, [pc, #2504]	@ b30 <gspHardwareInit+0xb30>
+ 164:	e59f09c0 	ldr	r0, [pc, #2496]	@ b2c <gspHardwareInit+0xb2c>
+ 168:	e58d0004 	str	r0, [sp, #4]
+ 16c:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 170:	e5960000 	ldr	r0, [r6]
+ 174:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 178:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 17c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 180:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 184:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 188:	e59f29a4 	ldr	r2, [pc, #2468]	@ b34 <gspHardwareInit+0xb34>
+ 18c:	e58da004 	str	sl, [sp, #4]
+ 190:	e5960000 	ldr	r0, [r6]
+ 194:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 198:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 19c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 1a0:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 1a4:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 1a8:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 1ac:	e3a0c0cf 	mov	ip, #207	@ 0xcf
+ 1b0:	e59f2980 	ldr	r2, [pc, #2432]	@ b38 <gspHardwareInit+0xb38>
+ 1b4:	e58dc004 	str	ip, [sp, #4]
+ 1b8:	e5960000 	ldr	r0, [r6]
+ 1bc:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 1c0:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 1c4:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 1c8:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 1cc:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 1d0:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 1d4:	e3a010d1 	mov	r1, #209	@ 0xd1
+ 1d8:	e59f295c 	ldr	r2, [pc, #2396]	@ b3c <gspHardwareInit+0xb3c>
+ 1dc:	e58d1004 	str	r1, [sp, #4]
+ 1e0:	e5960000 	ldr	r0, [r6]
+ 1e4:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 1e8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 1ec:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 1f0:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 1f4:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 1f8:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 1fc:	e59fe93c 	ldr	lr, [pc, #2364]	@ b40 <gspHardwareInit+0xb40>
+ 200:	e59f293c 	ldr	r2, [pc, #2364]	@ b44 <gspHardwareInit+0xb44>
+ 204:	e58de004 	str	lr, [sp, #4]
+ 208:	e5960000 	ldr	r0, [r6]
+ 20c:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 210:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 214:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 218:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 21c:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 220:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 224:	e3a03801 	mov	r3, #65536	@ 0x10000
+ 228:	e59f2918 	ldr	r2, [pc, #2328]	@ b48 <gspHardwareInit+0xb48>
+ 22c:	e58d3004 	str	r3, [sp, #4]
+ 230:	e5960000 	ldr	r0, [r6]
+ 234:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 238:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 23c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 240:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 244:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 248:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 24c:	e59f38f8 	ldr	r3, [pc, #2296]	@ b4c <gspHardwareInit+0xb4c>
+ 250:	e59f28f8 	ldr	r2, [pc, #2296]	@ b50 <gspHardwareInit+0xb50>
+ 254:	e58d3004 	str	r3, [sp, #4]
+ 258:	e5960000 	ldr	r0, [r6]
+ 25c:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 260:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 264:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 268:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 26c:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 270:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 274:	e3a02002 	mov	r2, #2
+ 278:	e59f08d4 	ldr	r0, [pc, #2260]	@ b54 <gspHardwareInit+0xb54>
+ 27c:	e58d2004 	str	r2, [sp, #4]
+ 280:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 284:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 288:	e5960000 	ldr	r0, [r6]
+ 28c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 290:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 294:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 298:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 29c:	e59fa8b4 	ldr	sl, [pc, #2228]	@ b58 <gspHardwareInit+0xb58>
+ 2a0:	e59f08b4 	ldr	r0, [pc, #2228]	@ b5c <gspHardwareInit+0xb5c>
+ 2a4:	e58da004 	str	sl, [sp, #4]
+ 2a8:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 2ac:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 2b0:	e5960000 	ldr	r0, [r6]
+ 2b4:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 2b8:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 2bc:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 2c0:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 2c4:	e59f0894 	ldr	r0, [pc, #2196]	@ b60 <gspHardwareInit+0xb60>
+ 2c8:	e58da004 	str	sl, [sp, #4]
+ 2cc:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 2d0:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 2d4:	e5960000 	ldr	r0, [r6]
+ 2d8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 2dc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 2e0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 2e4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 2e8:	e59f0874 	ldr	r0, [pc, #2164]	@ b64 <gspHardwareInit+0xb64>
+ 2ec:	e58da004 	str	sl, [sp, #4]
+ 2f0:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 2f4:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 2f8:	e5960000 	ldr	r0, [r6]
+ 2fc:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 300:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 304:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 308:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 30c:	e59f0854 	ldr	r0, [pc, #2132]	@ b68 <gspHardwareInit+0xb68>
+ 310:	e58d9004 	str	r9, [sp, #4]
+ 314:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 318:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 31c:	e5960000 	ldr	r0, [r6]
+ 320:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 324:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 328:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 32c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 330:	e3a02002 	mov	r2, #2
+ 334:	e58d2004 	str	r2, [sp, #4]
+ 338:	e59f282c 	ldr	r2, [pc, #2092]	@ b6c <gspHardwareInit+0xb6c>
+ 33c:	e5960000 	ldr	r0, [r6]
+ 340:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 344:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 348:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 34c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 350:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 354:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 358:	e59f2810 	ldr	r2, [pc, #2064]	@ b70 <gspHardwareInit+0xb70>
+ 35c:	e5960000 	ldr	r0, [r6]
+ 360:	e58d2004 	str	r2, [sp, #4]
+ 364:	e59f2808 	ldr	r2, [pc, #2056]	@ b74 <gspHardwareInit+0xb74>
+ 368:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 36c:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 370:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 374:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 378:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 37c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 380:	e3a03000 	mov	r3, #0
+ 384:	e59f27ec 	ldr	r2, [pc, #2028]	@ b78 <gspHardwareInit+0xb78>
+ 388:	e58d3004 	str	r3, [sp, #4]
+ 38c:	e5960000 	ldr	r0, [r6]
+ 390:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 394:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 398:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 39c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 3a0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 3a4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 3a8:	e3a03000 	mov	r3, #0
+ 3ac:	e59f27c8 	ldr	r2, [pc, #1992]	@ b7c <gspHardwareInit+0xb7c>
+ 3b0:	e58d3004 	str	r3, [sp, #4]
+ 3b4:	e5960000 	ldr	r0, [r6]
+ 3b8:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 3bc:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 3c0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 3c4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 3c8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 3cc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 3d0:	e59f27a8 	ldr	r2, [pc, #1960]	@ b80 <gspHardwareInit+0xb80>
+ 3d4:	e5960000 	ldr	r0, [r6]
+ 3d8:	e58d2004 	str	r2, [sp, #4]
+ 3dc:	e59f27a0 	ldr	r2, [pc, #1952]	@ b84 <gspHardwareInit+0xb84>
+ 3e0:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 3e4:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 3e8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 3ec:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 3f0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 3f4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 3f8:	e59f2788 	ldr	r2, [pc, #1928]	@ b88 <gspHardwareInit+0xb88>
+ 3fc:	e59f0788 	ldr	r0, [pc, #1928]	@ b8c <gspHardwareInit+0xb8c>
+ 400:	e58d2004 	str	r2, [sp, #4]
+ 404:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 408:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 40c:	e5960000 	ldr	r0, [r6]
+ 410:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 414:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 418:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 41c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 420:	e59f0768 	ldr	r0, [pc, #1896]	@ b90 <gspHardwareInit+0xb90>
+ 424:	e58d0004 	str	r0, [sp, #4]
+ 428:	e59f0764 	ldr	r0, [pc, #1892]	@ b94 <gspHardwareInit+0xb94>
+ 42c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 430:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 434:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 438:	e5960000 	ldr	r0, [r6]
+ 43c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 440:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 444:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 448:	e59f0748 	ldr	r0, [pc, #1864]	@ b98 <gspHardwareInit+0xb98>
+ 44c:	e58d0004 	str	r0, [sp, #4]
+ 450:	e59f0744 	ldr	r0, [pc, #1860]	@ b9c <gspHardwareInit+0xb9c>
+ 454:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 458:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 45c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 460:	e5960000 	ldr	r0, [r6]
+ 464:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 468:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 46c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 470:	e3a03000 	mov	r3, #0
+ 474:	e59f0724 	ldr	r0, [pc, #1828]	@ ba0 <gspHardwareInit+0xba0>
+ 478:	e58d3004 	str	r3, [sp, #4]
+ 47c:	e58b0084 	str	r0, [fp, #132]	@ 0x84
+ 480:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 484:	e5960000 	ldr	r0, [r6]
+ 488:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 48c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 490:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 494:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 498:	e59f167c 	ldr	r1, [pc, #1660]	@ b1c <gspHardwareInit+0xb1c>
+ 49c:	e5960000 	ldr	r0, [r6]
+ 4a0:	e58d1004 	str	r1, [sp, #4]
+ 4a4:	e59f16f8 	ldr	r1, [pc, #1784]	@ ba4 <gspHardwareInit+0xba4>
+ 4a8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 4ac:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 4b0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 4b4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 4b8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 4bc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 4c0:	e3a020d1 	mov	r2, #209	@ 0xd1
+ 4c4:	e59f16dc 	ldr	r1, [pc, #1756]	@ ba8 <gspHardwareInit+0xba8>
+ 4c8:	e58d2004 	str	r2, [sp, #4]
+ 4cc:	e5960000 	ldr	r0, [r6]
+ 4d0:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 4d4:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 4d8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 4dc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 4e0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 4e4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 4e8:	e59f16bc 	ldr	r1, [pc, #1724]	@ bac <gspHardwareInit+0xbac>
+ 4ec:	e59f0638 	ldr	r0, [pc, #1592]	@ b2c <gspHardwareInit+0xb2c>
+ 4f0:	e58d0004 	str	r0, [sp, #4]
+ 4f4:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 4f8:	e5960000 	ldr	r0, [r6]
+ 4fc:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 500:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 504:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 508:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 50c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 510:	e59f1698 	ldr	r1, [pc, #1688]	@ bb0 <gspHardwareInit+0xbb0>
+ 514:	e59f0610 	ldr	r0, [pc, #1552]	@ b2c <gspHardwareInit+0xb2c>
+ 518:	e58d0004 	str	r0, [sp, #4]
+ 51c:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 520:	e5960000 	ldr	r0, [r6]
+ 524:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 528:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 52c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 530:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 534:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 538:	e3a010cd 	mov	r1, #205	@ 0xcd
+ 53c:	e58d1004 	str	r1, [sp, #4]
+ 540:	e59f166c 	ldr	r1, [pc, #1644]	@ bb4 <gspHardwareInit+0xbb4>
+ 544:	e5960000 	ldr	r0, [r6]
+ 548:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 54c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 550:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 554:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 558:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 55c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 560:	e3a0c0cf 	mov	ip, #207	@ 0xcf
+ 564:	e59f164c 	ldr	r1, [pc, #1612]	@ bb8 <gspHardwareInit+0xbb8>
+ 568:	e58dc004 	str	ip, [sp, #4]
+ 56c:	e5960000 	ldr	r0, [r6]
+ 570:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 574:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 578:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 57c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 580:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 584:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 588:	e3a020d1 	mov	r2, #209	@ 0xd1
+ 58c:	e59f1628 	ldr	r1, [pc, #1576]	@ bbc <gspHardwareInit+0xbbc>
+ 590:	e58d2004 	str	r2, [sp, #4]
+ 594:	e5960000 	ldr	r0, [r6]
+ 598:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 59c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 5a0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 5a4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 5a8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 5ac:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 5b0:	e59fe588 	ldr	lr, [pc, #1416]	@ b40 <gspHardwareInit+0xb40>
+ 5b4:	e59f1604 	ldr	r1, [pc, #1540]	@ bc0 <gspHardwareInit+0xbc0>
+ 5b8:	e58de004 	str	lr, [sp, #4]
+ 5bc:	e5960000 	ldr	r0, [r6]
+ 5c0:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 5c4:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 5c8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 5cc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 5d0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 5d4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 5d8:	e3a02801 	mov	r2, #65536	@ 0x10000
+ 5dc:	e59f15e0 	ldr	r1, [pc, #1504]	@ bc4 <gspHardwareInit+0xbc4>
+ 5e0:	e58d2004 	str	r2, [sp, #4]
+ 5e4:	e5960000 	ldr	r0, [r6]
+ 5e8:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 5ec:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 5f0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 5f4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 5f8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 5fc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 600:	e59f3544 	ldr	r3, [pc, #1348]	@ b4c <gspHardwareInit+0xb4c>
+ 604:	e59f15bc 	ldr	r1, [pc, #1468]	@ bc8 <gspHardwareInit+0xbc8>
+ 608:	e58d3004 	str	r3, [sp, #4]
+ 60c:	e5960000 	ldr	r0, [r6]
+ 610:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 614:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 618:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 61c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 620:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 624:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 628:	e3a03052 	mov	r3, #82	@ 0x52
+ 62c:	e59f1598 	ldr	r1, [pc, #1432]	@ bcc <gspHardwareInit+0xbcc>
+ 630:	e58d3004 	str	r3, [sp, #4]
+ 634:	e5960000 	ldr	r0, [r6]
+ 638:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 63c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 640:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 644:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 648:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 64c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 650:	e59f1578 	ldr	r1, [pc, #1400]	@ bd0 <gspHardwareInit+0xbd0>
+ 654:	e58da004 	str	sl, [sp, #4]
+ 658:	e5960000 	ldr	r0, [r6]
+ 65c:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 660:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 664:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 668:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 66c:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 670:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 674:	e59f1558 	ldr	r1, [pc, #1368]	@ bd4 <gspHardwareInit+0xbd4>
+ 678:	e58da004 	str	sl, [sp, #4]
+ 67c:	e5960000 	ldr	r0, [r6]
+ 680:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 684:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 688:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 68c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 690:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 694:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 698:	e3a0104f 	mov	r1, #79	@ 0x4f
+ 69c:	e58d1004 	str	r1, [sp, #4]
+ 6a0:	e59f1530 	ldr	r1, [pc, #1328]	@ bd8 <gspHardwareInit+0xbd8>
+ 6a4:	e5960000 	ldr	r0, [r6]
+ 6a8:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 6ac:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 6b0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 6b4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 6b8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 6bc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 6c0:	e3a01050 	mov	r1, #80	@ 0x50
+ 6c4:	e58d1004 	str	r1, [sp, #4]
+ 6c8:	e59f150c 	ldr	r1, [pc, #1292]	@ bdc <gspHardwareInit+0xbdc>
+ 6cc:	e5960000 	ldr	r0, [r6]
+ 6d0:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 6d4:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 6d8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 6dc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 6e0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 6e4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 6e8:	e3a03052 	mov	r3, #82	@ 0x52
+ 6ec:	e3a0a000 	mov	sl, #0
+ 6f0:	e59f14e8 	ldr	r1, [pc, #1256]	@ be0 <gspHardwareInit+0xbe0>
+ 6f4:	e58d3004 	str	r3, [sp, #4]
+ 6f8:	e5960000 	ldr	r0, [r6]
+ 6fc:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 700:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 704:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 708:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 70c:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 710:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 714:	e59f14c8 	ldr	r1, [pc, #1224]	@ be4 <gspHardwareInit+0xbe4>
+ 718:	e5960000 	ldr	r0, [r6]
+ 71c:	e58d1004 	str	r1, [sp, #4]
+ 720:	e59f14c0 	ldr	r1, [pc, #1216]	@ be8 <gspHardwareInit+0xbe8>
+ 724:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 728:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 72c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 730:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 734:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 738:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 73c:	e59f14a8 	ldr	r1, [pc, #1192]	@ bec <gspHardwareInit+0xbec>
+ 740:	e58da004 	str	sl, [sp, #4]
+ 744:	e5960000 	ldr	r0, [r6]
+ 748:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 74c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 750:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 754:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 758:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 75c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 760:	e3a01011 	mov	r1, #17
+ 764:	e58d1004 	str	r1, [sp, #4]
+ 768:	e59f1480 	ldr	r1, [pc, #1152]	@ bf0 <gspHardwareInit+0xbf0>
+ 76c:	e5960000 	ldr	r0, [r6]
+ 770:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 774:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 778:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 77c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 780:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 784:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 788:	e59f1464 	ldr	r1, [pc, #1124]	@ bf4 <gspHardwareInit+0xbf4>
+ 78c:	e5960000 	ldr	r0, [r6]
+ 790:	e58d1004 	str	r1, [sp, #4]
+ 794:	e59f145c 	ldr	r1, [pc, #1116]	@ bf8 <gspHardwareInit+0xbf8>
+ 798:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 79c:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 7a0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 7a4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 7a8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 7ac:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 7b0:	e59f23d0 	ldr	r2, [pc, #976]	@ b88 <gspHardwareInit+0xb88>
+ 7b4:	e5960000 	ldr	r0, [r6]
+ 7b8:	e58d2004 	str	r2, [sp, #4]
+ 7bc:	e59f2438 	ldr	r2, [pc, #1080]	@ bfc <gspHardwareInit+0xbfc>
+ 7c0:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 7c4:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 7c8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 7cc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 7d0:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 7d4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 7d8:	e59f2420 	ldr	r2, [pc, #1056]	@ c00 <gspHardwareInit+0xc00>
+ 7dc:	e5960000 	ldr	r0, [r6]
+ 7e0:	e58d2004 	str	r2, [sp, #4]
+ 7e4:	e59f2418 	ldr	r2, [pc, #1048]	@ c04 <gspHardwareInit+0xc04>
+ 7e8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 7ec:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 7f0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 7f4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 7f8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 7fc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 800:	e59f2400 	ldr	r2, [pc, #1024]	@ c08 <gspHardwareInit+0xc08>
+ 804:	e5960000 	ldr	r0, [r6]
+ 808:	e58d2004 	str	r2, [sp, #4]
+ 80c:	e59f23f8 	ldr	r2, [pc, #1016]	@ c0c <gspHardwareInit+0xc0c>
+ 810:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 814:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 818:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 81c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 820:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 824:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 828:	e59f23e0 	ldr	r2, [pc, #992]	@ c10 <gspHardwareInit+0xc10>
+ 82c:	e58da004 	str	sl, [sp, #4]
+ 830:	e5960000 	ldr	r0, [r6]
+ 834:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 838:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 83c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 840:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 844:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 848:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 84c:	e59fa3c0 	ldr	sl, [pc, #960]	@ c14 <gspHardwareInit+0xc14>
+ 850:	e59f23c0 	ldr	r2, [pc, #960]	@ c18 <gspHardwareInit+0xc18>
+ 854:	e58da004 	str	sl, [sp, #4]
+ 858:	e5960000 	ldr	r0, [r6]
+ 85c:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 860:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 864:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 868:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 86c:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 870:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 874:	e59f23a0 	ldr	r2, [pc, #928]	@ c1c <gspHardwareInit+0xc1c>
+ 878:	e58da004 	str	sl, [sp, #4]
+ 87c:	e5960000 	ldr	r0, [r6]
+ 880:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 884:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 888:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 88c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 890:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 894:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 898:	e59f2380 	ldr	r2, [pc, #896]	@ c20 <gspHardwareInit+0xc20>
+ 89c:	e58da004 	str	sl, [sp, #4]
+ 8a0:	e5960000 	ldr	r0, [r6]
+ 8a4:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 8a8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 8ac:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 8b0:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 8b4:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 8b8:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 8bc:	e59f2360 	ldr	r2, [pc, #864]	@ c24 <gspHardwareInit+0xc24>
+ 8c0:	e58da004 	str	sl, [sp, #4]
+ 8c4:	e5960000 	ldr	r0, [r6]
+ 8c8:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 8cc:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 8d0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 8d4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 8d8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 8dc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 8e0:	e59f2340 	ldr	r2, [pc, #832]	@ c28 <gspHardwareInit+0xc28>
+ 8e4:	e58da004 	str	sl, [sp, #4]
+ 8e8:	e5960000 	ldr	r0, [r6]
+ 8ec:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 8f0:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 8f4:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 8f8:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 8fc:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 900:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 904:	e59f2320 	ldr	r2, [pc, #800]	@ c2c <gspHardwareInit+0xc2c>
+ 908:	e58da004 	str	sl, [sp, #4]
+ 90c:	e5960000 	ldr	r0, [r6]
+ 910:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 914:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 918:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 91c:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 920:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 924:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 928:	e59f2300 	ldr	r2, [pc, #768]	@ c30 <gspHardwareInit+0xc30>
+ 92c:	e58d9004 	str	r9, [sp, #4]
+ 930:	e5960000 	ldr	r0, [r6]
+ 934:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 938:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 93c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 940:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 944:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 948:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 94c:	e59f22e0 	ldr	r2, [pc, #736]	@ c34 <gspHardwareInit+0xc34>
+ 950:	e58d9004 	str	r9, [sp, #4]
+ 954:	e5960000 	ldr	r0, [r6]
+ 958:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 95c:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 960:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 964:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 968:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 96c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 970:	e3a00000 	mov	r0, #0
+ 974:	e3a01cff 	mov	r1, #65280	@ 0xff00
+ 978:	e59f92b8 	ldr	r9, [pc, #696]	@ c38 <gspHardwareInit+0xc38>
+ 97c:	e1cd00f0 	strd	r0, [sp]
+ 980:	e59f12b4 	ldr	r1, [pc, #692]	@ c3c <gspHardwareInit+0xc3c>
+ 984:	e59f02b4 	ldr	r0, [pc, #692]	@ c40 <gspHardwareInit+0xc40>
+ 988:	e58b9094 	str	r9, [fp, #148]	@ 0x94
+ 98c:	e1cb08f0 	strd	r0, [fp, #128]	@ 0x80
+ 990:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 994:	e5960000 	ldr	r0, [r6]
+ 998:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 99c:	e58b4098 	str	r4, [fp, #152]	@ 0x98
+ 9a0:	e58bd090 	str	sp, [fp, #144]	@ 0x90
+ 9a4:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 9a8:	e59f2294 	ldr	r2, [pc, #660]	@ c44 <gspHardwareInit+0xc44>
+ 9ac:	e5960000 	ldr	r0, [r6]
+ 9b0:	e58d2004 	str	r2, [sp, #4]
+ 9b4:	e59f228c 	ldr	r2, [pc, #652]	@ c48 <gspHardwareInit+0xc48>
+ 9b8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ 9bc:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ 9c0:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 9c4:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ 9c8:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ 9cc:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 9d0:	e3a020ff 	mov	r2, #255	@ 0xff
+ 9d4:	e3a03000 	mov	r3, #0
+ 9d8:	e58d2004 	str	r2, [sp, #4]
+ 9dc:	e59f1268 	ldr	r1, [pc, #616]	@ c4c <gspHardwareInit+0xc4c>
+ 9e0:	e59f2258 	ldr	r2, [pc, #600]	@ c40 <gspHardwareInit+0xc40>
+ 9e4:	e58d3000 	str	r3, [sp]
+ 9e8:	e5960000 	ldr	r0, [r6]
+ 9ec:	e58b1084 	str	r1, [fp, #132]	@ 0x84
+ 9f0:	e58b2080 	str	r2, [fp, #128]	@ 0x80
+ 9f4:	e58b9094 	str	r9, [fp, #148]	@ 0x94
+ 9f8:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ 9fc:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ a00:	e58bd090 	str	sp, [fp, #144]	@ 0x90
+ a04:	e58b4098 	str	r4, [fp, #152]	@ 0x98
+ a08:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ a0c:	e3a030ff 	mov	r3, #255	@ 0xff
+ a10:	e3a02000 	mov	r2, #0
+ a14:	e1cd20f0 	strd	r2, [sp]
+ a18:	e59f2220 	ldr	r2, [pc, #544]	@ c40 <gspHardwareInit+0xc40>
+ a1c:	e58b9094 	str	r9, [fp, #148]	@ 0x94
+ a20:	e58b2080 	str	r2, [fp, #128]	@ 0x80
+ a24:	e59f2224 	ldr	r2, [pc, #548]	@ c50 <gspHardwareInit+0xc50>
+ a28:	e5960000 	ldr	r0, [r6]
+ a2c:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ a30:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ a34:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ a38:	e58bd090 	str	sp, [fp, #144]	@ 0x90
+ a3c:	e58b4098 	str	r4, [fp, #152]	@ 0x98
+ a40:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ a44:	e59f2208 	ldr	r2, [pc, #520]	@ c54 <gspHardwareInit+0xc54>
+ a48:	e5960000 	ldr	r0, [r6]
+ a4c:	e58d2004 	str	r2, [sp, #4]
+ a50:	e59f2200 	ldr	r2, [pc, #512]	@ c58 <gspHardwareInit+0xc58>
+ a54:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ a58:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ a5c:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ a60:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ a64:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ a68:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ a6c:	e59f11e8 	ldr	r1, [pc, #488]	@ c5c <gspHardwareInit+0xc5c>
+ a70:	e59f01e8 	ldr	r0, [pc, #488]	@ c60 <gspHardwareInit+0xc60>
+ a74:	e59f21c4 	ldr	r2, [pc, #452]	@ c40 <gspHardwareInit+0xc40>
+ a78:	e1cd00f0 	strd	r0, [sp]
+ a7c:	e58b2080 	str	r2, [fp, #128]	@ 0x80
+ a80:	e59f21dc 	ldr	r2, [pc, #476]	@ c64 <gspHardwareInit+0xc64>
+ a84:	e58b9094 	str	r9, [fp, #148]	@ 0x94
+ a88:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ a8c:	e5960000 	ldr	r0, [r6]
+ a90:	e58bd090 	str	sp, [fp, #144]	@ 0x90
+ a94:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ a98:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ a9c:	e58b4098 	str	r4, [fp, #152]	@ 0x98
+ aa0:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ aa4:	e59f21bc 	ldr	r2, [pc, #444]	@ c68 <gspHardwareInit+0xc68>
+ aa8:	e28990ff 	add	r9, r9, #255	@ 0xff
+ aac:	e58d9004 	str	r9, [sp, #4]
+ ab0:	e5960000 	ldr	r0, [r6]
+ ab4:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ ab8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ abc:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ ac0:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ ac4:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ ac8:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ acc:	e59f2198 	ldr	r2, [pc, #408]	@ c6c <gspHardwareInit+0xc6c>
+ ad0:	e58d9004 	str	r9, [sp, #4]
+ ad4:	e5960000 	ldr	r0, [r6]
+ ad8:	e58b8080 	str	r8, [fp, #128]	@ 0x80
+ adc:	e58b7088 	str	r7, [fp, #136]	@ 0x88
+ ae0:	e58b508c 	str	r5, [fp, #140]	@ 0x8c
+ ae4:	e58b4090 	str	r4, [fp, #144]	@ 0x90
+ ae8:	e58b2084 	str	r2, [fp, #132]	@ 0x84
+ aec:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ af0:	e28dd00c 	add	sp, sp, #12
+ af4:	e8bd8ff0 	pop	{r4, r5, r6, r7, r8, r9, sl, fp, pc}
+ af8:	00010002 	.word	0x00010002
+ afc:	00000000 	.word	0x00000000
+ b00:	00010082 	.word	0x00010082
+ b04:	00401000 	.word	0x00401000
+ b08:	12345678 	.word	0x12345678
+ b0c:	00401080 	.word	0x00401080
+ b10:	004010c0 	.word	0x004010c0
+ b14:	004010d0 	.word	0x004010d0
+ b18:	00401914 	.word	0x00401914
+ b1c:	000001c2 	.word	0x000001c2
+ b20:	00400400 	.word	0x00400400
+ b24:	00400404 	.word	0x00400404
+ b28:	00400408 	.word	0x00400408
+ b2c:	000001c1 	.word	0x000001c1
+ b30:	0040040c 	.word	0x0040040c
+ b34:	00400410 	.word	0x00400410
+ b38:	00400414 	.word	0x00400414
+ b3c:	00400418 	.word	0x00400418
+ b40:	01c501c1 	.word	0x01c501c1
+ b44:	0040041c 	.word	0x0040041c
+ b48:	00400420 	.word	0x00400420
+ b4c:	0000019d 	.word	0x0000019d
+ b50:	00400424 	.word	0x00400424
+ b54:	00400428 	.word	0x00400428
+ b58:	00000192 	.word	0x00000192
+ b5c:	0040042c 	.word	0x0040042c
+ b60:	00400430 	.word	0x00400430
+ b64:	00400434 	.word	0x00400434
+ b68:	00400438 	.word	0x00400438
+ b6c:	0040043c 	.word	0x0040043c
+ b70:	01960192 	.word	0x01960192
+ b74:	00400440 	.word	0x00400440
+ b78:	00400444 	.word	0x00400444
+ b7c:	00400448 	.word	0x00400448
+ b80:	019000f0 	.word	0x019000f0
+ b84:	0040045c 	.word	0x0040045c
+ b88:	01c100d1 	.word	0x01c100d1
+ b8c:	00400460 	.word	0x00400460
+ b90:	01920002 	.word	0x01920002
+ b94:	00400464 	.word	0x00400464
+ b98:	00080340 	.word	0x00080340
+ b9c:	00400470 	.word	0x00400470
+ ba0:	0040049c 	.word	0x0040049c
+ ba4:	00400500 	.word	0x00400500
+ ba8:	00400504 	.word	0x00400504
+ bac:	00400508 	.word	0x00400508
+ bb0:	0040050c 	.word	0x0040050c
+ bb4:	00400510 	.word	0x00400510
+ bb8:	00400514 	.word	0x00400514
+ bbc:	00400518 	.word	0x00400518
+ bc0:	0040051c 	.word	0x0040051c
+ bc4:	00400520 	.word	0x00400520
+ bc8:	00400524 	.word	0x00400524
+ bcc:	00400528 	.word	0x00400528
+ bd0:	0040052c 	.word	0x0040052c
+ bd4:	00400530 	.word	0x00400530
+ bd8:	00400534 	.word	0x00400534
+ bdc:	00400538 	.word	0x00400538
+ be0:	0040053c 	.word	0x0040053c
+ be4:	01980194 	.word	0x01980194
+ be8:	00400540 	.word	0x00400540
+ bec:	00400544 	.word	0x00400544
+ bf0:	00400548 	.word	0x00400548
+ bf4:	014000f0 	.word	0x014000f0
+ bf8:	0040055c 	.word	0x0040055c
+ bfc:	00400560 	.word	0x00400560
+ c00:	01920052 	.word	0x01920052
+ c04:	00400564 	.word	0x00400564
+ c08:	00080300 	.word	0x00080300
+ c0c:	00400570 	.word	0x00400570
+ c10:	0040059c 	.word	0x0040059c
+ c14:	18300000 	.word	0x18300000
+ c18:	00400468 	.word	0x00400468
+ c1c:	0040046c 	.word	0x0040046c
+ c20:	00400568 	.word	0x00400568
+ c24:	0040056c 	.word	0x0040056c
+ c28:	00400494 	.word	0x00400494
+ c2c:	00400498 	.word	0x00400498
+ c30:	00400478 	.word	0x00400478
+ c34:	00400578 	.word	0x00400578
+ c38:	00010402 	.word	0x00010402
+ c3c:	00400c18 	.word	0x00400c18
+ c40:	00020084 	.word	0x00020084
+ c44:	00070100 	.word	0x00070100
+ c48:	00400004 	.word	0x00400004
+ c4c:	0040001c 	.word	0x0040001c
+ c50:	0040002c 	.word	0x0040002c
+ c54:	22221200 	.word	0x22221200
+ c58:	00400050 	.word	0x00400050
+ c5c:	0000ffff 	.word	0x0000ffff
+ c60:	00000ff2 	.word	0x00000ff2
+ c64:	00400054 	.word	0x00400054
+ c68:	00400474 	.word	0x00400474
+ c6c:	00400574 	.word	0x00400574
+
+Disassembly of section .text.gspInit:
+
+00000000 <gspInit>:
+   0:	e92d41f0 	push	{r4, r5, r6, r7, r8, lr}
+   4:	e24dd008 	sub	sp, sp, #8
+   8:	ee070fba 	mcr	15, 0, r0, cr7, cr10, {5}
+   c:	e59f6230 	ldr	r6, [pc, #560]	@ 244 <gspInit+0x244>
+  10:	e1963f9f 	ldrex	r3, [r6]
+  14:	e2832001 	add	r2, r3, #1
+  18:	e1861f92 	strex	r1, r2, [r6]
+  1c:	e3510000 	cmp	r1, #0
+  20:	1afffffa 	bne	10 <gspInit+0x10>
+  24:	e3530000 	cmp	r3, #0
+  28:	ee070fba 	mcr	15, 0, r0, cr7, cr10, {5}
+  2c:	1a000062 	bne	1bc <gspInit+0x1bc>
+  30:	e59f4210 	ldr	r4, [pc, #528]	@ 248 <gspInit+0x248>
+  34:	e2845038 	add	r5, r4, #56	@ 0x38
+  38:	e1a00004 	mov	r0, r4
+  3c:	e3a01001 	mov	r1, #1
+  40:	e2844008 	add	r4, r4, #8
+  44:	ebfffffe 	bl	0 <LightEvent_Init>
+  48:	e1550004 	cmp	r5, r4
+  4c:	1afffff9 	bne	38 <gspInit+0x38>
+  50:	e59f71f4 	ldr	r7, [pc, #500]	@ 24c <gspInit+0x24c>
+  54:	e59f11f4 	ldr	r1, [pc, #500]	@ 250 <gspInit+0x250>
+  58:	e1a00007 	mov	r0, r7
+  5c:	ebfffffe 	bl	0 <srvGetServiceHandle>
+  60:	e2504000 	subs	r4, r0, #0
+  64:	ba00005e 	blt	1e4 <gspInit+0x1e4>
+  68:	e59f81e4 	ldr	r8, [pc, #484]	@ 254 <gspInit+0x254>
+  6c:	e5d83000 	ldrb	r3, [r8]
+  70:	e3530000 	cmp	r3, #0
+  74:	1a00000f 	bne	b8 <gspInit+0xb8>
+  78:	ee1d5f70 	mrc	15, 0, r5, cr13, cr0, {3}
+  7c:	e5853084 	str	r3, [r5, #132]	@ 0x84
+  80:	e5853088 	str	r3, [r5, #136]	@ 0x88
+  84:	e59f31cc 	ldr	r3, [pc, #460]	@ 258 <gspInit+0x258>
+  88:	e5970000 	ldr	r0, [r7]
+  8c:	e585308c 	str	r3, [r5, #140]	@ 0x8c
+  90:	e59f31c4 	ldr	r3, [pc, #452]	@ 25c <gspInit+0x25c>
+  94:	e5853080 	str	r3, [r5, #128]	@ 0x80
+  98:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  9c:	e2504000 	subs	r4, r0, #0
+  a0:	ba00004d 	blt	1dc <gspInit+0x1dc>
+  a4:	e5954084 	ldr	r4, [r5, #132]	@ 0x84
+  a8:	e3540000 	cmp	r4, #0
+  ac:	ba00004a 	blt	1dc <gspInit+0x1dc>
+  b0:	e3a03001 	mov	r3, #1
+  b4:	e5c83000 	strb	r3, [r8]
+  b8:	e59f41a0 	ldr	r4, [pc, #416]	@ 260 <gspInit+0x260>
+  bc:	e3a01000 	mov	r1, #0
+  c0:	ee1d5f70 	mrc	15, 0, r5, cr13, cr0, {3}
+  c4:	e1a00004 	mov	r0, r4
+  c8:	ebfffffe 	bl	0 <svcCreateEvent>
+  cc:	e3a03001 	mov	r3, #1
+  d0:	e5853084 	str	r3, [r5, #132]	@ 0x84
+  d4:	e5943000 	ldr	r3, [r4]
+  d8:	e5970000 	ldr	r0, [r7]
+  dc:	e585308c 	str	r3, [r5, #140]	@ 0x8c
+  e0:	e3a03000 	mov	r3, #0
+  e4:	e5853088 	str	r3, [r5, #136]	@ 0x88
+  e8:	e59f3174 	ldr	r3, [pc, #372]	@ 264 <gspInit+0x264>
+  ec:	e5853080 	str	r3, [r5, #128]	@ 0x80
+  f0:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  f4:	e2504000 	subs	r4, r0, #0
+  f8:	ba000033 	blt	1cc <gspInit+0x1cc>
+  fc:	e5953088 	ldr	r3, [r5, #136]	@ 0x88
+ 100:	e59f2160 	ldr	r2, [pc, #352]	@ 268 <gspInit+0x268>
+ 104:	e5954084 	ldr	r4, [r5, #132]	@ 0x84
+ 108:	e5c23000 	strb	r3, [r2]
+ 10c:	e5953090 	ldr	r3, [r5, #144]	@ 0x90
+ 110:	e59f5154 	ldr	r5, [pc, #340]	@ 26c <gspInit+0x26c>
+ 114:	e3540000 	cmp	r4, #0
+ 118:	e5853000 	str	r3, [r5]
+ 11c:	ba00002a 	blt	1cc <gspInit+0x1cc>
+ 120:	e59f3148 	ldr	r3, [pc, #328]	@ 270 <gspInit+0x270>
+ 124:	e1540003 	cmp	r4, r3
+ 128:	0a000037 	beq	20c <gspInit+0x20c>
+ 12c:	e3a00a01 	mov	r0, #4096	@ 0x1000
+ 130:	ebfffffe 	bl	0 <mappableAlloc>
+ 134:	e1a01000 	mov	r1, r0
+ 138:	e59f4134 	ldr	r4, [pc, #308]	@ 274 <gspInit+0x274>
+ 13c:	e3a03201 	mov	r3, #268435456	@ 0x10000000
+ 140:	e3a02003 	mov	r2, #3
+ 144:	e5950000 	ldr	r0, [r5]
+ 148:	e5841000 	str	r1, [r4]
+ 14c:	ebfffffe 	bl	0 <svcMapMemoryBlock>
+ 150:	e3a02000 	mov	r2, #0
+ 154:	e59f310c 	ldr	r3, [pc, #268]	@ 268 <gspInit+0x268>
+ 158:	e5d31000 	ldrb	r1, [r3]
+ 15c:	e5943000 	ldr	r3, [r4]
+ 160:	e1a01481 	lsl	r1, r1, #9
+ 164:	e2811b02 	add	r1, r1, #2048	@ 0x800
+ 168:	e0833001 	add	r3, r3, r1
+ 16c:	e1931f9f 	ldrex	r1, [r3]
+ 170:	e1831f92 	strex	r1, r2, [r3]
+ 174:	e6ef1071 	uxtb	r1, r1
+ 178:	e3510000 	cmp	r1, #0
+ 17c:	1afffffa 	bne	16c <gspInit+0x16c>
+ 180:	e3a00001 	mov	r0, #1
+ 184:	e3e0e001 	mvn	lr, #1
+ 188:	e3e02000 	mvn	r2, #0
+ 18c:	e59fc0e4 	ldr	ip, [pc, #228]	@ 278 <gspInit+0x278>
+ 190:	e59f30e4 	ldr	r3, [pc, #228]	@ 27c <gspInit+0x27c>
+ 194:	e58de000 	str	lr, [sp]
+ 198:	e5832000 	str	r2, [r3]
+ 19c:	e58d0004 	str	r0, [sp, #4]
+ 1a0:	e3a0301a 	mov	r3, #26
+ 1a4:	e5cc0000 	strb	r0, [ip]
+ 1a8:	e3a02a01 	mov	r2, #4096	@ 0x1000
+ 1ac:	e59f00cc 	ldr	r0, [pc, #204]	@ 280 <gspInit+0x280>
+ 1b0:	ebfffffe 	bl	0 <threadCreate>
+ 1b4:	e59f30c8 	ldr	r3, [pc, #200]	@ 284 <gspInit+0x284>
+ 1b8:	e5830000 	str	r0, [r3]
+ 1bc:	e3a04000 	mov	r4, #0
+ 1c0:	e1a00004 	mov	r0, r4
+ 1c4:	e28dd008 	add	sp, sp, #8
+ 1c8:	e8bd81f0 	pop	{r4, r5, r6, r7, r8, pc}
+ 1cc:	e59f8080 	ldr	r8, [pc, #128]	@ 254 <gspInit+0x254>
+ 1d0:	e5d83000 	ldrb	r3, [r8]
+ 1d4:	e3530000 	cmp	r3, #0
+ 1d8:	1a00000d 	bne	214 <gspInit+0x214>
+ 1dc:	e5970000 	ldr	r0, [r7]
+ 1e0:	ebfffffe 	bl	0 <svcCloseHandle>
+ 1e4:	ee070fba 	mcr	15, 0, r0, cr7, cr10, {5}
+ 1e8:	e1963f9f 	ldrex	r3, [r6]
+ 1ec:	e2433001 	sub	r3, r3, #1
+ 1f0:	e1862f93 	strex	r2, r3, [r6]
+ 1f4:	e3520000 	cmp	r2, #0
+ 1f8:	1afffffa 	bne	1e8 <gspInit+0x1e8>
+ 1fc:	e1a00004 	mov	r0, r4
+ 200:	ee070fba 	mcr	15, 0, r0, cr7, cr10, {5}
+ 204:	e28dd008 	add	sp, sp, #8
+ 208:	e8bd81f0 	pop	{r4, r5, r6, r7, r8, pc}
+ 20c:	ebfffffe 	bl	0 <gspInit>
+ 210:	eaffffc5 	b	12c <gspInit+0x12c>
+ 214:	e3a03817 	mov	r3, #1507328	@ 0x170000
+ 218:	ee1d5f70 	mrc	15, 0, r5, cr13, cr0, {3}
+ 21c:	e5970000 	ldr	r0, [r7]
+ 220:	e5853080 	str	r3, [r5, #128]	@ 0x80
+ 224:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 228:	e3500000 	cmp	r0, #0
+ 22c:	baffffea 	blt	1dc <gspInit+0x1dc>
+ 230:	e5953084 	ldr	r3, [r5, #132]	@ 0x84
+ 234:	e3530000 	cmp	r3, #0
+ 238:	a3a03000 	movge	r3, #0
+ 23c:	a5c83000 	strbge	r3, [r8]
+ 240:	eaffffe5 	b	1dc <gspInit+0x1dc>
+	...
+ 258:	ffff8001 	.word	0xffff8001
+ 25c:	00160042 	.word	0x00160042
+ 260:	00000000 	.word	0x00000000
+ 264:	00130042 	.word	0x00130042
+	...
+ 270:	00002a07 	.word	0x00002a07
+	...
+
+Disassembly of section .text.gspExit:
+
+00000000 <gspExit>:
+   0:	e92d4070 	push	{r4, r5, r6, lr}
+   4:	ee070fba 	mcr	15, 0, r0, cr7, cr10, {5}
+   8:	e59f30d4 	ldr	r3, [pc, #212]	@ e4 <gspExit+0xe4>
+   c:	e1934f9f 	ldrex	r4, [r3]
+  10:	e2444001 	sub	r4, r4, #1
+  14:	e1832f94 	strex	r2, r4, [r3]
+  18:	e3520000 	cmp	r2, #0
+  1c:	1afffffa 	bne	c <gspExit+0xc>
+  20:	e3540000 	cmp	r4, #0
+  24:	ee070fba 	mcr	15, 0, r0, cr7, cr10, {5}
+  28:	18bd8070 	popne	{r4, r5, r6, pc}
+  2c:	e59f20b4 	ldr	r2, [pc, #180]	@ e8 <gspExit+0xe8>
+  30:	e59f30b4 	ldr	r3, [pc, #180]	@ ec <gspExit+0xec>
+  34:	e5920000 	ldr	r0, [r2]
+  38:	e5c34000 	strb	r4, [r3]
+  3c:	ebfffffe 	bl	0 <svcSignalEvent>
+  40:	ee1d5f70 	mrc	15, 0, r5, cr13, cr0, {3}
+  44:	e59f10a4 	ldr	r1, [pc, #164]	@ f0 <gspExit+0xf0>
+  48:	e3e02000 	mvn	r2, #0
+  4c:	e3e03000 	mvn	r3, #0
+  50:	e5910000 	ldr	r0, [r1]
+  54:	ebfffffe 	bl	0 <threadJoin>
+  58:	e59f3094 	ldr	r3, [pc, #148]	@ f4 <gspExit+0xf4>
+  5c:	e59f2094 	ldr	r2, [pc, #148]	@ f8 <gspExit+0xf8>
+  60:	e5931000 	ldr	r1, [r3]
+  64:	e5920000 	ldr	r0, [r2]
+  68:	ebfffffe 	bl	0 <svcUnmapMemoryBlock>
+  6c:	e59f2084 	ldr	r2, [pc, #132]	@ f8 <gspExit+0xf8>
+  70:	e5920000 	ldr	r0, [r2]
+  74:	ebfffffe 	bl	0 <svcCloseHandle>
+  78:	e59f3074 	ldr	r3, [pc, #116]	@ f4 <gspExit+0xf4>
+  7c:	e5930000 	ldr	r0, [r3]
+  80:	ebfffffe 	bl	0 <mappableFree>
+  84:	e3a02705 	mov	r2, #1310720	@ 0x140000
+  88:	e59f306c 	ldr	r3, [pc, #108]	@ fc <gspExit+0xfc>
+  8c:	e5852080 	str	r2, [r5, #128]	@ 0x80
+  90:	e5930000 	ldr	r0, [r3]
+  94:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  98:	e59f2060 	ldr	r2, [pc, #96]	@ 100 <gspExit+0x100>
+  9c:	e59f3058 	ldr	r3, [pc, #88]	@ fc <gspExit+0xfc>
+  a0:	e5d21000 	ldrb	r1, [r2]
+  a4:	e3510000 	cmp	r1, #0
+  a8:	0a00000a 	beq	d8 <gspExit+0xd8>
+  ac:	e3a01817 	mov	r1, #1507328	@ 0x170000
+  b0:	e5930000 	ldr	r0, [r3]
+  b4:	e5851080 	str	r1, [r5, #128]	@ 0x80
+  b8:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  bc:	e3500000 	cmp	r0, #0
+  c0:	e59f3034 	ldr	r3, [pc, #52]	@ fc <gspExit+0xfc>
+  c4:	ba000003 	blt	d8 <gspExit+0xd8>
+  c8:	e5951084 	ldr	r1, [r5, #132]	@ 0x84
+  cc:	e3510000 	cmp	r1, #0
+  d0:	a59f2028 	ldrge	r2, [pc, #40]	@ 100 <gspExit+0x100>
+  d4:	a5c24000 	strbge	r4, [r2]
+  d8:	e5930000 	ldr	r0, [r3]
+  dc:	e8bd4070 	pop	{r4, r5, r6, lr}
+  e0:	eafffffe 	b	0 <svcCloseHandle>
+	...
+
+Disassembly of section .text.gspGetSessionHandle:
+
+00000000 <gspGetSessionHandle>:
+   0:	e59f0000 	ldr	r0, [pc]	@ 8 <gspGetSessionHandle+0x8>
+   4:	e12fff1e 	bx	lr
+   8:	00000000 	.word	0x00000000
+
+Disassembly of section .text.gspHasGpuRight:
+
+00000000 <gspHasGpuRight>:
+   0:	e59f3004 	ldr	r3, [pc, #4]	@ c <gspHasGpuRight+0xc>
+   4:	e5d30000 	ldrb	r0, [r3]
+   8:	e12fff1e 	bx	lr
+   c:	00000000 	.word	0x00000000
+
+Disassembly of section .text.gspPresentBuffer:
+
+00000000 <gspPresentBuffer>:
+   0:	e92d4030 	push	{r4, r5, lr}
+   4:	e1a05003 	mov	r5, r3
+   8:	e3a03000 	mov	r3, #0
+   c:	e59fc088 	ldr	ip, [pc, #136]	@ 9c <gspPresentBuffer+0x9c>
+  10:	e1a0e300 	lsl	lr, r0, #6
+  14:	e5dc4000 	ldrb	r4, [ip]
+  18:	e59fc080 	ldr	ip, [pc, #128]	@ a0 <gspPresentBuffer+0xa0>
+  1c:	e08ee384 	add	lr, lr, r4, lsl #7
+  20:	e59cc000 	ldr	ip, [ip]
+  24:	e28eec02 	add	lr, lr, #512	@ 0x200
+  28:	e7dc000e 	ldrb	r0, [ip, lr]
+  2c:	e08cc00e 	add	ip, ip, lr
+  30:	e2600001 	rsb	r0, r0, #1
+  34:	e060e180 	rsb	lr, r0, r0, lsl #3
+  38:	e1a0e10e 	lsl	lr, lr, #2
+  3c:	e28ee004 	add	lr, lr, #4
+  40:	e78c100e 	str	r1, [ip, lr]
+  44:	e08ce00e 	add	lr, ip, lr
+  48:	e98e0024 	stmib	lr, {r2, r5}
+  4c:	e59d200c 	ldr	r2, [sp, #12]
+  50:	e58e1014 	str	r1, [lr, #20]
+  54:	e58e200c 	str	r2, [lr, #12]
+  58:	e59d2010 	ldr	r2, [sp, #16]
+  5c:	e58e3018 	str	r3, [lr, #24]
+  60:	e58e2010 	str	r2, [lr, #16]
+  64:	ee073f9a 	mcr	15, 0, r3, cr7, cr10, {4}
+  68:	e6ef1070 	uxtb	r1, r0
+  6c:	e19c0f9f 	ldrex	r0, [ip]
+  70:	e3c03cfe 	bic	r3, r0, #65024	@ 0xfe00
+  74:	e3c330ff 	bic	r3, r3, #255	@ 0xff
+  78:	e1833001 	orr	r3, r3, r1
+  7c:	e3833c01 	orr	r3, r3, #256	@ 0x100
+  80:	e18c2f93 	strex	r2, r3, [ip]
+  84:	e6ef3072 	uxtb	r3, r2
+  88:	e3530000 	cmp	r3, #0
+  8c:	1afffff6 	bne	6c <gspPresentBuffer+0x6c>
+  90:	e2100cff 	ands	r0, r0, #65280	@ 0xff00
+  94:	13a00001 	movne	r0, #1
+  98:	e8bd8030 	pop	{r4, r5, pc}
+	...
+
+Disassembly of section .text.gspIsPresentPending:
+
+00000000 <gspIsPresentPending>:
+   0:	e59f3024 	ldr	r3, [pc, #36]	@ 2c <gspIsPresentPending+0x2c>
+   4:	e59f2024 	ldr	r2, [pc, #36]	@ 30 <gspIsPresentPending+0x30>
+   8:	e5933000 	ldr	r3, [r3]
+   c:	e5d22000 	ldrb	r2, [r2]
+  10:	e0833300 	add	r3, r3, r0, lsl #6
+  14:	e0833382 	add	r3, r3, r2, lsl #7
+  18:	e5933200 	ldr	r3, [r3, #512]	@ 0x200
+  1c:	e3130cff 	tst	r3, #65280	@ 0xff00
+  20:	13a00001 	movne	r0, #1
+  24:	03a00000 	moveq	r0, #0
+  28:	e12fff1e 	bx	lr
+	...
+
+Disassembly of section .text.gspSetEventCallback:
+
+00000000 <gspSetEventCallback>:
+   0:	e3500006 	cmp	r0, #6
+   4:	812fff1e 	bxhi	lr
+   8:	e59fc014 	ldr	ip, [pc, #20]	@ 24 <gspSetEventCallback+0x24>
+   c:	e78c1100 	str	r1, [ip, r0, lsl #2]
+  10:	e59fc010 	ldr	ip, [pc, #16]	@ 28 <gspSetEventCallback+0x28>
+  14:	e59f1010 	ldr	r1, [pc, #16]	@ 2c <gspSetEventCallback+0x2c>
+  18:	e78c2100 	str	r2, [ip, r0, lsl #2]
+  1c:	e7c13000 	strb	r3, [r1, r0]
+  20:	e12fff1e 	bx	lr
+	...
+
+Disassembly of section .text.gspWaitForEvent:
+
+00000000 <gspWaitForEvent>:
+   0:	e3500006 	cmp	r0, #6
+   4:	812fff1e 	bxhi	lr
+   8:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+   c:	e59f3038 	ldr	r3, [pc, #56]	@ 4c <gspWaitForEvent+0x4c>
+  10:	e24dd00c 	sub	sp, sp, #12
+  14:	e0830180 	add	r0, r3, r0, lsl #3
+  18:	e3510000 	cmp	r1, #0
+  1c:	e58d0004 	str	r0, [sp, #4]
+  20:	1a000004 	bne	38 <gspWaitForEvent+0x38>
+  24:	ebfffffe 	bl	0 <LightEvent_Wait>
+  28:	e59d0004 	ldr	r0, [sp, #4]
+  2c:	e28dd00c 	add	sp, sp, #12
+  30:	e49de004 	pop	{lr}		@ (ldr lr, [sp], #4)
+  34:	eafffffe 	b	0 <LightEvent_Clear>
+  38:	ebfffffe 	bl	0 <LightEvent_Clear>
+  3c:	e59d0004 	ldr	r0, [sp, #4]
+  40:	e28dd00c 	add	sp, sp, #12
+  44:	e49de004 	pop	{lr}		@ (ldr lr, [sp], #4)
+  48:	eafffffe 	b	0 <LightEvent_Wait>
+  4c:	00000000 	.word	0x00000000
+
+Disassembly of section .text.gspWaitForAnyEvent:
+
+00000000 <gspWaitForAnyEvent>:
+   0:	e92d4070 	push	{r4, r5, r6, lr}
+   4:	e3e05000 	mvn	r5, #0
+   8:	e59f4038 	ldr	r4, [pc, #56]	@ 48 <gspWaitForAnyEvent+0x48>
+   c:	e1940f9f 	ldrex	r0, [r4]
+  10:	e3500000 	cmp	r0, #0
+  14:	ba000005 	blt	30 <gspWaitForAnyEvent+0x30>
+  18:	e1843f95 	strex	r3, r5, [r4]
+  1c:	e6ef3073 	uxtb	r3, r3
+  20:	e3530000 	cmp	r3, #0
+  24:	1afffff8 	bne	c <gspWaitForAnyEvent+0xc>
+  28:	e6ef0070 	uxtb	r0, r0
+  2c:	e8bd8070 	pop	{r4, r5, r6, pc}
+  30:	f57ff01f 	clrex
+  34:	e3a02000 	mov	r2, #0
+  38:	e3a01001 	mov	r1, #1
+  3c:	e1a00004 	mov	r0, r4
+  40:	ebfffffe 	bl	0 <syncArbitrateAddress>
+  44:	eafffff0 	b	c <gspWaitForAnyEvent+0xc>
+  48:	00000000 	.word	0x00000000
+
+Disassembly of section .text.gxCmdQueueInterrupt:
+
+00000000 <gxCmdQueueInterrupt>:
+   0:	e12fff1e 	bx	lr
+
+Disassembly of section .text.gspEventThreadMain:
+
+00000000 <gspEventThreadMain>:
+   0:	e92d4ff8 	push	{r3, r4, r5, r6, r7, r8, r9, sl, fp, lr}
+   4:	e59f5124 	ldr	r5, [pc, #292]	@ 130 <gspEventThreadMain+0x130>
+   8:	e5d53000 	ldrb	r3, [r5]
+   c:	e3530000 	cmp	r3, #0
+  10:	08bd8ff8 	popeq	{r3, r4, r5, r6, r7, r8, r9, sl, fp, pc}
+  14:	e59f6118 	ldr	r6, [pc, #280]	@ 134 <gspEventThreadMain+0x134>
+  18:	e59f8118 	ldr	r8, [pc, #280]	@ 138 <gspEventThreadMain+0x138>
+  1c:	e59f7118 	ldr	r7, [pc, #280]	@ 13c <gspEventThreadMain+0x13c>
+  20:	e59f9118 	ldr	r9, [pc, #280]	@ 140 <gspEventThreadMain+0x140>
+  24:	e59f4118 	ldr	r4, [pc, #280]	@ 144 <gspEventThreadMain+0x144>
+  28:	e3e03000 	mvn	r3, #0
+  2c:	e3e02000 	mvn	r2, #0
+  30:	e5960000 	ldr	r0, [r6]
+  34:	ebfffffe 	bl	0 <svcWaitSynchronization>
+  38:	e5960000 	ldr	r0, [r6]
+  3c:	ebfffffe 	bl	0 <svcClearEvent>
+  40:	e5d53000 	ldrb	r3, [r5]
+  44:	e3530000 	cmp	r3, #0
+  48:	08bd8ff8 	popeq	{r3, r4, r5, r6, r7, r8, r9, sl, fp, pc}
+  4c:	e5d73000 	ldrb	r3, [r7]
+  50:	e598c000 	ldr	ip, [r8]
+  54:	e08cc303 	add	ip, ip, r3, lsl #6
+  58:	ea00000b 	b	8c <gspEventThreadMain+0x8c>
+  5c:	e3520034 	cmp	r2, #52	@ 0x34
+  60:	220e20ff 	andcs	r2, lr, #255	@ 0xff
+  64:	e1822801 	orr	r2, r2, r1, lsl #16
+  68:	e1821403 	orr	r1, r2, r3, lsl #8
+  6c:	e5d0b00c 	ldrb	fp, [r0, #12]
+  70:	e3c118ff 	bic	r1, r1, #16711680	@ 0xff0000
+  74:	e18c2f91 	strex	r2, r1, [ip]
+  78:	e6efa072 	uxtb	sl, r2
+  7c:	e35a0000 	cmp	sl, #0
+  80:	1a000001 	bne	8c <gspEventThreadMain+0x8c>
+  84:	e35b0006 	cmp	fp, #6
+  88:	da000010 	ble	d0 <gspEventThreadMain+0xd0>
+  8c:	e19c3f9f 	ldrex	r3, [ip]
+  90:	e6ef0073 	uxtb	r0, r3
+  94:	e1a01823 	lsr	r1, r3, #16
+  98:	e3130cff 	tst	r3, #65280	@ 0xff00
+  9c:	e6ef3473 	uxtb	r3, r3, ror #8
+  a0:	e2802001 	add	r2, r0, #1
+  a4:	e2433001 	sub	r3, r3, #1
+  a8:	e240e033 	sub	lr, r0, #51	@ 0x33
+  ac:	e6ef2072 	uxtb	r2, r2
+  b0:	e08c0000 	add	r0, ip, r0
+  b4:	e6ef3073 	uxtb	r3, r3
+  b8:	1affffe7 	bne	5c <gspEventThreadMain+0x5c>
+  bc:	f57ff01f 	clrex
+  c0:	e5d53000 	ldrb	r3, [r5]
+  c4:	e3530000 	cmp	r3, #0
+  c8:	1affffd6 	bne	28 <gspEventThreadMain+0x28>
+  cc:	e8bd8ff8 	pop	{r3, r4, r5, r6, r7, r8, r9, sl, fp, pc}
+  d0:	e1a0000b 	mov	r0, fp
+  d4:	ebfffffe 	bl	0 <gspEventThreadMain>
+  d8:	e799110b 	ldr	r1, [r9, fp, lsl #2]
+  dc:	e3510000 	cmp	r1, #0
+  e0:	0a000006 	beq	100 <gspEventThreadMain+0x100>
+  e4:	e59f305c 	ldr	r3, [pc, #92]	@ 148 <gspEventThreadMain+0x148>
+  e8:	e59f205c 	ldr	r2, [pc, #92]	@ 14c <gspEventThreadMain+0x14c>
+  ec:	e7d3000b 	ldrb	r0, [r3, fp]
+  f0:	e3500000 	cmp	r0, #0
+  f4:	e792010b 	ldr	r0, [r2, fp, lsl #2]
+  f8:	1789a10b 	strne	sl, [r9, fp, lsl #2]
+  fc:	e12fff31 	blx	r1
+ 100:	e59f3048 	ldr	r3, [pc, #72]	@ 150 <gspEventThreadMain+0x150>
+ 104:	e083018b 	add	r0, r3, fp, lsl #3
+ 108:	ebfffffe 	bl	0 <LightEvent_Signal>
+ 10c:	e1942f9f 	ldrex	r2, [r4]
+ 110:	e1841f9b 	strex	r1, fp, [r4]
+ 114:	e6ef1071 	uxtb	r1, r1
+ 118:	e3510000 	cmp	r1, #0
+ 11c:	1afffffa 	bne	10c <gspEventThreadMain+0x10c>
+ 120:	e3a02001 	mov	r2, #1
+ 124:	e1a00004 	mov	r0, r4
+ 128:	ebfffffe 	bl	0 <syncArbitrateAddress>
+ 12c:	eaffffc6 	b	4c <gspEventThreadMain+0x4c>
+	...
+
+Disassembly of section .text.gspSubmitGxCommand:
+
+00000000 <gspSubmitGxCommand>:
+   0:	e92d4070 	push	{r4, r5, r6, lr}
+   4:	e59f3110 	ldr	r3, [pc, #272]	@ 11c <gspSubmitGxCommand+0x11c>
+   8:	e59f2110 	ldr	r2, [pc, #272]	@ 120 <gspSubmitGxCommand+0x120>
+   c:	e5d33000 	ldrb	r3, [r3]
+  10:	e592c000 	ldr	ip, [r2]
+  14:	e1a03483 	lsl	r3, r3, #9
+  18:	e2833b02 	add	r3, r3, #2048	@ 0x800
+  1c:	e08cc003 	add	ip, ip, r3
+  20:	e19cef9f 	ldrex	r14, [ip]
+  24:	e6ef347e 	uxtb	r3, lr, ror #8
+  28:	e353000e 	cmp	r3, #14
+  2c:	8a000038 	bhi	114 <gspSubmitGxCommand+0x114>
+  30:	e59f10ec 	ldr	r1, [pc, #236]	@ 124 <gspSubmitGxCommand+0x124>
+  34:	e6e3207e 	uxtab	r2, r3, lr
+  38:	e0814291 	umull	r4, r1, r1, r2
+  3c:	e1a011a1 	lsr	r1, r1, #3
+  40:	e0611201 	rsb	r1, r1, r1, lsl #4
+  44:	e5906000 	ldr	r6, [r0]
+  48:	e0422001 	sub	r2, r2, r1
+  4c:	e5905004 	ldr	r5, [r0, #4]
+  50:	e5904008 	ldr	r4, [r0, #8]
+  54:	e590100c 	ldr	r1, [r0, #12]
+  58:	e2822001 	add	r2, r2, #1
+  5c:	e78c6282 	str	r6, [ip, r2, lsl #5]
+  60:	e08c2282 	add	r2, ip, r2, lsl #5
+  64:	e5825004 	str	r5, [r2, #4]
+  68:	e5824008 	str	r4, [r2, #8]
+  6c:	e582100c 	str	r1, [r2, #12]
+  70:	e5906010 	ldr	r6, [r0, #16]
+  74:	e5905014 	ldr	r5, [r0, #20]
+  78:	e5904018 	ldr	r4, [r0, #24]
+  7c:	e590101c 	ldr	r1, [r0, #28]
+  80:	e5826010 	str	r6, [r2, #16]
+  84:	e5825014 	str	r5, [r2, #20]
+  88:	e5824018 	str	r4, [r2, #24]
+  8c:	e582101c 	str	r1, [r2, #28]
+  90:	e3a02000 	mov	r2, #0
+  94:	ee072f9a 	mcr	15, 0, r2, cr7, cr10, {4}
+  98:	e2833001 	add	r3, r3, #1
+  9c:	e6ef3073 	uxtb	r3, r3
+  a0:	e3ceecff 	bic	lr, lr, #65280	@ 0xff00
+  a4:	e18ee403 	orr	lr, lr, r3, lsl #8
+  a8:	e18c2f9e 	strex	r2, lr, [ip]
+  ac:	e6ef2072 	uxtb	r2, r2
+  b0:	e3520000 	cmp	r2, #0
+  b4:	0a000009 	beq	e0 <gspSubmitGxCommand+0xe0>
+  b8:	e19c2f9f 	ldrex	r2, [ip]
+  bc:	e1a03422 	lsr	r3, r2, #8
+  c0:	e2833001 	add	r3, r3, #1
+  c4:	e6ef3073 	uxtb	r3, r3
+  c8:	e3c22cff 	bic	r2, r2, #65280	@ 0xff00
+  cc:	e1822403 	orr	r2, r2, r3, lsl #8
+  d0:	e18c1f92 	strex	r1, r2, [ip]
+  d4:	e6ef2071 	uxtb	r2, r1
+  d8:	e3520000 	cmp	r2, #0
+  dc:	1afffff5 	bne	b8 <gspSubmitGxCommand+0xb8>
+  e0:	e3530001 	cmp	r3, #1
+  e4:	0a000001 	beq	f0 <gspSubmitGxCommand+0xf0>
+  e8:	e3a00000 	mov	r0, #0
+  ec:	e8bd8070 	pop	{r4, r5, r6, pc}
+  f0:	e3a03703 	mov	r3, #786432	@ 0xc0000
+  f4:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  f8:	e59f2028 	ldr	r2, [pc, #40]	@ 128 <gspSubmitGxCommand+0x128>
+  fc:	e5843080 	str	r3, [r4, #128]	@ 0x80
+ 100:	e5920000 	ldr	r0, [r2]
+ 104:	ebfffffe 	bl	0 <svcSendSyncRequest>
+ 108:	e3500000 	cmp	r0, #0
+ 10c:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+ 110:	e8bd8070 	pop	{r4, r5, r6, pc}
+ 114:	e3e00001 	mvn	r0, #1
+ 118:	e8bd8070 	pop	{r4, r5, r6, pc}
+	...
+ 124:	88888889 	.word	0x88888889
+ 128:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_WriteHWRegs:
+
+00000000 <GSPGPU_WriteHWRegs>:
+   0:	e16f3f11 	clz	r3, r1
+   4:	e1a032a3 	lsr	r3, r3, #5
+   8:	e3520080 	cmp	r2, #128	@ 0x80
+   c:	83833001 	orrhi	r3, r3, #1
+  10:	e3530000 	cmp	r3, #0
+  14:	1a00000e 	bne	54 <GSPGPU_WriteHWRegs+0x54>
+  18:	e92d4010 	push	{r4, lr}
+  1c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  20:	e59fe034 	ldr	lr, [pc, #52]	@ 5c <GSPGPU_WriteHWRegs+0x5c>
+  24:	e59fc034 	ldr	ip, [pc, #52]	@ 60 <GSPGPU_WriteHWRegs+0x60>
+  28:	e1a03702 	lsl	r3, r2, #14
+  2c:	e3833002 	orr	r3, r3, #2
+  30:	e5840084 	str	r0, [r4, #132]	@ 0x84
+  34:	e1c428f8 	strd	r2, [r4, #136]	@ 0x88
+  38:	e59c0000 	ldr	r0, [ip]
+  3c:	e584e080 	str	lr, [r4, #128]	@ 0x80
+  40:	e5841090 	str	r1, [r4, #144]	@ 0x90
+  44:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  48:	e3500000 	cmp	r0, #0
+  4c:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  50:	e8bd8010 	pop	{r4, pc}
+  54:	e3e00000 	mvn	r0, #0
+  58:	e12fff1e 	bx	lr
+  5c:	00010082 	.word	0x00010082
+  60:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_WriteHWRegsWithMask:
+
+00000000 <GSPGPU_WriteHWRegsWithMask>:
+   0:	e16fcf11 	clz	ip, r1
+   4:	e1a0c2ac 	lsr	ip, ip, #5
+   8:	e3520080 	cmp	r2, #128	@ 0x80
+   c:	838cc001 	orrhi	ip, ip, #1
+  10:	e92d4070 	push	{r4, r5, r6, lr}
+  14:	e35c0000 	cmp	ip, #0
+  18:	e5dde010 	ldrb	lr, [sp, #16]
+  1c:	1a000014 	bne	74 <GSPGPU_WriteHWRegsWithMask+0x74>
+  20:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  24:	e1a05003 	mov	r5, r3
+  28:	e1a03000 	mov	r3, r0
+  2c:	e59fc048 	ldr	ip, [pc, #72]	@ 7c <GSPGPU_WriteHWRegsWithMask+0x7c>
+  30:	e59f6048 	ldr	r6, [pc, #72]	@ 80 <GSPGPU_WriteHWRegsWithMask+0x80>
+  34:	e18cc70e 	orr	ip, ip, lr, lsl #14
+  38:	e59f0044 	ldr	r0, [pc, #68]	@ 84 <GSPGPU_WriteHWRegsWithMask+0x84>
+  3c:	e1a0e702 	lsl	lr, r2, #14
+  40:	e38ee002 	orr	lr, lr, #2
+  44:	e5846080 	str	r6, [r4, #128]	@ 0x80
+  48:	e5843084 	str	r3, [r4, #132]	@ 0x84
+  4c:	e5842088 	str	r2, [r4, #136]	@ 0x88
+  50:	e584e08c 	str	lr, [r4, #140]	@ 0x8c
+  54:	e5841090 	str	r1, [r4, #144]	@ 0x90
+  58:	e584c094 	str	ip, [r4, #148]	@ 0x94
+  5c:	e5845098 	str	r5, [r4, #152]	@ 0x98
+  60:	e5900000 	ldr	r0, [r0]
+  64:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  68:	e3500000 	cmp	r0, #0
+  6c:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  70:	e8bd8070 	pop	{r4, r5, r6, pc}
+  74:	e3e00000 	mvn	r0, #0
+  78:	e8bd8070 	pop	{r4, r5, r6, pc}
+  7c:	00000402 	.word	0x00000402
+  80:	00020084 	.word	0x00020084
+  84:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_ReadHWRegs:
+
+00000000 <GSPGPU_ReadHWRegs>:
+   0:	e16f3f11 	clz	r3, r1
+   4:	e1a032a3 	lsr	r3, r3, #5
+   8:	e3520080 	cmp	r2, #128	@ 0x80
+   c:	83833001 	orrhi	r3, r3, #1
+  10:	e3530000 	cmp	r3, #0
+  14:	1a00000f 	bne	58 <GSPGPU_ReadHWRegs+0x58>
+  18:	e92d4010 	push	{r4, lr}
+  1c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  20:	e59fe038 	ldr	lr, [pc, #56]	@ 60 <GSPGPU_ReadHWRegs+0x60>
+  24:	e59fc038 	ldr	ip, [pc, #56]	@ 64 <GSPGPU_ReadHWRegs+0x64>
+  28:	e1a03702 	lsl	r3, r2, #14
+  2c:	e3833002 	orr	r3, r3, #2
+  30:	e5840084 	str	r0, [r4, #132]	@ 0x84
+  34:	e584e080 	str	lr, [r4, #128]	@ 0x80
+  38:	e59c0000 	ldr	r0, [ip]
+  3c:	e5842088 	str	r2, [r4, #136]	@ 0x88
+  40:	e5843180 	str	r3, [r4, #384]	@ 0x180
+  44:	e5841184 	str	r1, [r4, #388]	@ 0x184
+  48:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  4c:	e3500000 	cmp	r0, #0
+  50:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  54:	e8bd8010 	pop	{r4, pc}
+  58:	e3e00000 	mvn	r0, #0
+  5c:	e12fff1e 	bx	lr
+  60:	00040080 	.word	0x00040080
+  64:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_SetBufferSwap:
+
+00000000 <GSPGPU_SetBufferSwap>:
+   0:	e59f305c 	ldr	r3, [pc, #92]	@ 64 <GSPGPU_SetBufferSwap+0x64>
+   4:	e92d4010 	push	{r4, lr}
+   8:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+   c:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  10:	e5840084 	str	r0, [r4, #132]	@ 0x84
+  14:	e5910000 	ldr	r0, [r1]
+  18:	e5912004 	ldr	r2, [r1, #4]
+  1c:	e5913008 	ldr	r3, [r1, #8]
+  20:	e591e00c 	ldr	lr, [r1, #12]
+  24:	e5840088 	str	r0, [r4, #136]	@ 0x88
+  28:	e584208c 	str	r2, [r4, #140]	@ 0x8c
+  2c:	e5843090 	str	r3, [r4, #144]	@ 0x90
+  30:	e584e094 	str	lr, [r4, #148]	@ 0x94
+  34:	e5910010 	ldr	r0, [r1, #16]
+  38:	e5912014 	ldr	r2, [r1, #20]
+  3c:	e5913018 	ldr	r3, [r1, #24]
+  40:	e59fc020 	ldr	ip, [pc, #32]	@ 68 <GSPGPU_SetBufferSwap+0x68>
+  44:	e5840098 	str	r0, [r4, #152]	@ 0x98
+  48:	e584209c 	str	r2, [r4, #156]	@ 0x9c
+  4c:	e59c0000 	ldr	r0, [ip]
+  50:	e58430a0 	str	r3, [r4, #160]	@ 0xa0
+  54:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  58:	e3500000 	cmp	r0, #0
+  5c:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  60:	e8bd8010 	pop	{r4, pc}
+  64:	00050200 	.word	0x00050200
+  68:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_FlushDataCache:
+
+00000000 <GSPGPU_FlushDataCache>:
+   0:	e1a02000 	mov	r2, r0
+   4:	e3a03000 	mov	r3, #0
+   8:	e59f0034 	ldr	r0, [pc, #52]	@ 44 <GSPGPU_FlushDataCache+0x44>
+   c:	e92d4010 	push	{r4, lr}
+  10:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  14:	e59fc02c 	ldr	ip, [pc, #44]	@ 48 <GSPGPU_FlushDataCache+0x48>
+  18:	e5840090 	str	r0, [r4, #144]	@ 0x90
+  1c:	e59f0028 	ldr	r0, [pc, #40]	@ 4c <GSPGPU_FlushDataCache+0x4c>
+  20:	e584c080 	str	ip, [r4, #128]	@ 0x80
+  24:	e5842084 	str	r2, [r4, #132]	@ 0x84
+  28:	e5841088 	str	r1, [r4, #136]	@ 0x88
+  2c:	e584308c 	str	r3, [r4, #140]	@ 0x8c
+  30:	e5900000 	ldr	r0, [r0]
+  34:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  38:	e3500000 	cmp	r0, #0
+  3c:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  40:	e8bd8010 	pop	{r4, pc}
+  44:	ffff8001 	.word	0xffff8001
+  48:	00080082 	.word	0x00080082
+  4c:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_InvalidateDataCache:
+
+00000000 <GSPGPU_InvalidateDataCache>:
+   0:	e1a02000 	mov	r2, r0
+   4:	e3a03000 	mov	r3, #0
+   8:	e59f0034 	ldr	r0, [pc, #52]	@ 44 <GSPGPU_InvalidateDataCache+0x44>
+   c:	e92d4010 	push	{r4, lr}
+  10:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  14:	e59fc02c 	ldr	ip, [pc, #44]	@ 48 <GSPGPU_InvalidateDataCache+0x48>
+  18:	e5840090 	str	r0, [r4, #144]	@ 0x90
+  1c:	e59f0028 	ldr	r0, [pc, #40]	@ 4c <GSPGPU_InvalidateDataCache+0x4c>
+  20:	e584c080 	str	ip, [r4, #128]	@ 0x80
+  24:	e5842084 	str	r2, [r4, #132]	@ 0x84
+  28:	e5841088 	str	r1, [r4, #136]	@ 0x88
+  2c:	e584308c 	str	r3, [r4, #140]	@ 0x8c
+  30:	e5900000 	ldr	r0, [r0]
+  34:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  38:	e3500000 	cmp	r0, #0
+  3c:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  40:	e8bd8010 	pop	{r4, pc}
+  44:	ffff8001 	.word	0xffff8001
+  48:	00090082 	.word	0x00090082
+  4c:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_SetLcdForceBlack:
+
+00000000 <GSPGPU_SetLcdForceBlack>:
+   0:	e1a03000 	mov	r3, r0
+   4:	e59f2020 	ldr	r2, [pc, #32]	@ 2c <GSPGPU_SetLcdForceBlack+0x2c>
+   8:	e59f1020 	ldr	r1, [pc, #32]	@ 30 <GSPGPU_SetLcdForceBlack+0x30>
+   c:	e92d4010 	push	{r4, lr}
+  10:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  14:	e5910000 	ldr	r0, [r1]
+  18:	e1c428f0 	strd	r2, [r4, #128]	@ 0x80
+  1c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  20:	e3500000 	cmp	r0, #0
+  24:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  28:	e8bd8010 	pop	{r4, pc}
+  2c:	000b0040 	.word	0x000b0040
+  30:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_TriggerCmdReqQueue:
+
+00000000 <GSPGPU_TriggerCmdReqQueue>:
+   0:	e3a03703 	mov	r3, #786432	@ 0xc0000
+   4:	e59f201c 	ldr	r2, [pc, #28]	@ 28 <GSPGPU_TriggerCmdReqQueue+0x28>
+   8:	e92d4010 	push	{r4, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e5920000 	ldr	r0, [r2]
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  1c:	e3500000 	cmp	r0, #0
+  20:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  24:	e8bd8010 	pop	{r4, pc}
+  28:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_SetPerfLogMode:
+
+00000000 <GSPGPU_SetPerfLogMode>:
+   0:	e1a03000 	mov	r3, r0
+   4:	e59f2020 	ldr	r2, [pc, #32]	@ 2c <GSPGPU_SetPerfLogMode+0x2c>
+   8:	e59f1020 	ldr	r1, [pc, #32]	@ 30 <GSPGPU_SetPerfLogMode+0x30>
+   c:	e92d4010 	push	{r4, lr}
+  10:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  14:	e5910000 	ldr	r0, [r1]
+  18:	e1c428f0 	strd	r2, [r4, #128]	@ 0x80
+  1c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  20:	e3500000 	cmp	r0, #0
+  24:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  28:	e8bd8010 	pop	{r4, pc}
+  2c:	00110040 	.word	0x00110040
+  30:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_GetPerfLog:
+
+00000000 <GSPGPU_GetPerfLog>:
+   0:	e3a03812 	mov	r3, #1179648	@ 0x120000
+   4:	e59f2074 	ldr	r2, [pc, #116]	@ 80 <GSPGPU_GetPerfLog+0x80>
+   8:	e92d4070 	push	{r4, r5, r6, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e1a05000 	mov	r5, r0
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	e5920000 	ldr	r0, [r2]
+  1c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  20:	e3500000 	cmp	r0, #0
+  24:	b8bd8070 	poplt	{r4, r5, r6, pc}
+  28:	e1a00005 	mov	r0, r5
+  2c:	e2843088 	add	r3, r4, #136	@ 0x88
+  30:	e28420b8 	add	r2, r4, #184	@ 0xb8
+  34:	e5931000 	ldr	r1, [r3]
+  38:	e593e004 	ldr	lr, [r3, #4]
+  3c:	e1a05001 	mov	r5, r1
+  40:	e593c008 	ldr	ip, [r3, #8]
+  44:	e593100c 	ldr	r1, [r3, #12]
+  48:	e2833010 	add	r3, r3, #16
+  4c:	e1530002 	cmp	r3, r2
+  50:	e5805000 	str	r5, [r0]
+  54:	e580e004 	str	lr, [r0, #4]
+  58:	e580c008 	str	ip, [r0, #8]
+  5c:	e580100c 	str	r1, [r0, #12]
+  60:	e2800010 	add	r0, r0, #16
+  64:	1afffff2 	bne	34 <GSPGPU_GetPerfLog+0x34>
+  68:	e5932000 	ldr	r2, [r3]
+  6c:	e5933004 	ldr	r3, [r3, #4]
+  70:	e5802000 	str	r2, [r0]
+  74:	e5803004 	str	r3, [r0, #4]
+  78:	e5940084 	ldr	r0, [r4, #132]	@ 0x84
+  7c:	e8bd8070 	pop	{r4, r5, r6, pc}
+  80:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_RegisterInterruptRelayQueue:
+
+00000000 <GSPGPU_RegisterInterruptRelayQueue>:
+   0:	e92d4010 	push	{r4, lr}
+   4:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+   8:	e24dd008 	sub	sp, sp, #8
+   c:	e5841084 	str	r1, [r4, #132]	@ 0x84
+  10:	e3a01000 	mov	r1, #0
+  14:	e59fc050 	ldr	ip, [pc, #80]	@ 6c <GSPGPU_RegisterInterruptRelayQueue+0x6c>
+  18:	e584008c 	str	r0, [r4, #140]	@ 0x8c
+  1c:	e59f004c 	ldr	r0, [pc, #76]	@ 70 <GSPGPU_RegisterInterruptRelayQueue+0x70>
+  20:	e584c080 	str	ip, [r4, #128]	@ 0x80
+  24:	e5900000 	ldr	r0, [r0]
+  28:	e5841088 	str	r1, [r4, #136]	@ 0x88
+  2c:	e58d2004 	str	r2, [sp, #4]
+  30:	e58d3000 	str	r3, [sp]
+  34:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  38:	e3500000 	cmp	r0, #0
+  3c:	ba000008 	blt	64 <GSPGPU_RegisterInterruptRelayQueue+0x64>
+  40:	e59d3000 	ldr	r3, [sp]
+  44:	e59d2004 	ldr	r2, [sp, #4]
+  48:	e3530000 	cmp	r3, #0
+  4c:	15941088 	ldrne	r1, [r4, #136]	@ 0x88
+  50:	15c31000 	strbne	r1, [r3]
+  54:	e3520000 	cmp	r2, #0
+  58:	15943090 	ldrne	r3, [r4, #144]	@ 0x90
+  5c:	15823000 	strne	r3, [r2]
+  60:	e5940084 	ldr	r0, [r4, #132]	@ 0x84
+  64:	e28dd008 	add	sp, sp, #8
+  68:	e8bd8010 	pop	{r4, pc}
+  6c:	00130042 	.word	0x00130042
+  70:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_UnregisterInterruptRelayQueue:
+
+00000000 <GSPGPU_UnregisterInterruptRelayQueue>:
+   0:	e3a03705 	mov	r3, #1310720	@ 0x140000
+   4:	e59f201c 	ldr	r2, [pc, #28]	@ 28 <GSPGPU_UnregisterInterruptRelayQueue+0x28>
+   8:	e92d4010 	push	{r4, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e5920000 	ldr	r0, [r2]
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  1c:	e3500000 	cmp	r0, #0
+  20:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  24:	e8bd8010 	pop	{r4, pc}
+  28:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_AcquireRight:
+
+00000000 <GSPGPU_AcquireRight>:
+   0:	e59f106c 	ldr	r1, [pc, #108]	@ 74 <GSPGPU_AcquireRight+0x74>
+   4:	e5d12000 	ldrb	r2, [r1]
+   8:	e3520000 	cmp	r2, #0
+   c:	0a000001 	beq	18 <GSPGPU_AcquireRight+0x18>
+  10:	e3a00000 	mov	r0, #0
+  14:	e12fff1e 	bx	lr
+  18:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+  1c:	ee1d3f70 	mrc	15, 0, r3, cr13, cr0, {3}
+  20:	e24dd00c 	sub	sp, sp, #12
+  24:	e59fe04c 	ldr	lr, [pc, #76]	@ 78 <GSPGPU_AcquireRight+0x78>
+  28:	e59fc04c 	ldr	ip, [pc, #76]	@ 7c <GSPGPU_AcquireRight+0x7c>
+  2c:	e5830084 	str	r0, [r3, #132]	@ 0x84
+  30:	e59f0048 	ldr	r0, [pc, #72]	@ 80 <GSPGPU_AcquireRight+0x80>
+  34:	e583e080 	str	lr, [r3, #128]	@ 0x80
+  38:	e5900000 	ldr	r0, [r0]
+  3c:	e5832088 	str	r2, [r3, #136]	@ 0x88
+  40:	e583c08c 	str	ip, [r3, #140]	@ 0x8c
+  44:	e58d3004 	str	r3, [sp, #4]
+  48:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  4c:	e3500000 	cmp	r0, #0
+  50:	ba000005 	blt	6c <GSPGPU_AcquireRight+0x6c>
+  54:	e59d3004 	ldr	r3, [sp, #4]
+  58:	e5930084 	ldr	r0, [r3, #132]	@ 0x84
+  5c:	e3500000 	cmp	r0, #0
+  60:	a3a03001 	movge	r3, #1
+  64:	a59f1008 	ldrge	r1, [pc, #8]	@ 74 <GSPGPU_AcquireRight+0x74>
+  68:	a5c13000 	strbge	r3, [r1]
+  6c:	e28dd00c 	add	sp, sp, #12
+  70:	e49df004 	pop	{pc}		@ (ldr pc, [sp], #4)
+  74:	00000000 	.word	0x00000000
+  78:	00160042 	.word	0x00160042
+  7c:	ffff8001 	.word	0xffff8001
+  80:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_ReleaseRight:
+
+00000000 <GSPGPU_ReleaseRight>:
+   0:	e59f3054 	ldr	r3, [pc, #84]	@ 5c <GSPGPU_ReleaseRight+0x5c>
+   4:	e5d30000 	ldrb	r0, [r3]
+   8:	e3500000 	cmp	r0, #0
+   c:	012fff1e 	bxeq	lr
+  10:	e3a01817 	mov	r1, #1507328	@ 0x170000
+  14:	ee1d2f70 	mrc	15, 0, r2, cr13, cr0, {3}
+  18:	e52de004 	push	{lr}		@ (str lr, [sp, #-4]!)
+  1c:	e59f003c 	ldr	r0, [pc, #60]	@ 60 <GSPGPU_ReleaseRight+0x60>
+  20:	e24dd00c 	sub	sp, sp, #12
+  24:	e5900000 	ldr	r0, [r0]
+  28:	e5821080 	str	r1, [r2, #128]	@ 0x80
+  2c:	e58d2004 	str	r2, [sp, #4]
+  30:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  34:	e3500000 	cmp	r0, #0
+  38:	ba000005 	blt	54 <GSPGPU_ReleaseRight+0x54>
+  3c:	e59d2004 	ldr	r2, [sp, #4]
+  40:	e5920084 	ldr	r0, [r2, #132]	@ 0x84
+  44:	e3500000 	cmp	r0, #0
+  48:	a3a02000 	movge	r2, #0
+  4c:	a59f3008 	ldrge	r3, [pc, #8]	@ 5c <GSPGPU_ReleaseRight+0x5c>
+  50:	a5c32000 	strbge	r2, [r3]
+  54:	e28dd00c 	add	sp, sp, #12
+  58:	e49df004 	pop	{pc}		@ (ldr pc, [sp], #4)
+	...
+
+Disassembly of section .text.GSPGPU_ImportDisplayCaptureInfo:
+
+00000000 <GSPGPU_ImportDisplayCaptureInfo>:
+   0:	e3a03706 	mov	r3, #1572864	@ 0x180000
+   4:	e59f206c 	ldr	r2, [pc, #108]	@ 78 <GSPGPU_ImportDisplayCaptureInfo+0x78>
+   8:	e92d4070 	push	{r4, r5, r6, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e1a05000 	mov	r5, r0
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	e5920000 	ldr	r0, [r2]
+  1c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  20:	e3500000 	cmp	r0, #0
+  24:	b8bd8070 	poplt	{r4, r5, r6, pc}
+  28:	e5940084 	ldr	r0, [r4, #132]	@ 0x84
+  2c:	e3500000 	cmp	r0, #0
+  30:	b8bd8070 	poplt	{r4, r5, r6, pc}
+  34:	e594c088 	ldr	ip, [r4, #136]	@ 0x88
+  38:	e594108c 	ldr	r1, [r4, #140]	@ 0x8c
+  3c:	e5942090 	ldr	r2, [r4, #144]	@ 0x90
+  40:	e5943094 	ldr	r3, [r4, #148]	@ 0x94
+  44:	e585c000 	str	ip, [r5]
+  48:	e5851004 	str	r1, [r5, #4]
+  4c:	e5852008 	str	r2, [r5, #8]
+  50:	e585300c 	str	r3, [r5, #12]
+  54:	e594c098 	ldr	ip, [r4, #152]	@ 0x98
+  58:	e594109c 	ldr	r1, [r4, #156]	@ 0x9c
+  5c:	e59420a0 	ldr	r2, [r4, #160]	@ 0xa0
+  60:	e59430a4 	ldr	r3, [r4, #164]	@ 0xa4
+  64:	e585c010 	str	ip, [r5, #16]
+  68:	e5851014 	str	r1, [r5, #20]
+  6c:	e5852018 	str	r2, [r5, #24]
+  70:	e585301c 	str	r3, [r5, #28]
+  74:	e8bd8070 	pop	{r4, r5, r6, pc}
+  78:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_SaveVramSysArea:
+
+00000000 <GSPGPU_SaveVramSysArea>:
+   0:	e3a03819 	mov	r3, #1638400	@ 0x190000
+   4:	e59f201c 	ldr	r2, [pc, #28]	@ 28 <GSPGPU_SaveVramSysArea+0x28>
+   8:	e92d4010 	push	{r4, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e5920000 	ldr	r0, [r2]
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  1c:	e3500000 	cmp	r0, #0
+  20:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  24:	e8bd8010 	pop	{r4, pc}
+  28:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_RestoreVramSysArea:
+
+00000000 <GSPGPU_RestoreVramSysArea>:
+   0:	e3a0381a 	mov	r3, #1703936	@ 0x1a0000
+   4:	e59f201c 	ldr	r2, [pc, #28]	@ 28 <GSPGPU_RestoreVramSysArea+0x28>
+   8:	e92d4010 	push	{r4, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e5920000 	ldr	r0, [r2]
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  1c:	e3500000 	cmp	r0, #0
+  20:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  24:	e8bd8010 	pop	{r4, pc}
+  28:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_ResetGpuCore:
+
+00000000 <GSPGPU_ResetGpuCore>:
+   0:	e3a0381b 	mov	r3, #1769472	@ 0x1b0000
+   4:	e59f201c 	ldr	r2, [pc, #28]	@ 28 <GSPGPU_ResetGpuCore+0x28>
+   8:	e92d4010 	push	{r4, lr}
+   c:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  10:	e5920000 	ldr	r0, [r2]
+  14:	e5843080 	str	r3, [r4, #128]	@ 0x80
+  18:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  1c:	e3500000 	cmp	r0, #0
+  20:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  24:	e8bd8010 	pop	{r4, pc}
+  28:	00000000 	.word	0x00000000
+
+Disassembly of section .text.GSPGPU_SetLedForceOff:
+
+00000000 <GSPGPU_SetLedForceOff>:
+   0:	e1a03000 	mov	r3, r0
+   4:	e59f2020 	ldr	r2, [pc, #32]	@ 2c <GSPGPU_SetLedForceOff+0x2c>
+   8:	e59f1020 	ldr	r1, [pc, #32]	@ 30 <GSPGPU_SetLedForceOff+0x30>
+   c:	e92d4010 	push	{r4, lr}
+  10:	ee1d4f70 	mrc	15, 0, r4, cr13, cr0, {3}
+  14:	e5910000 	ldr	r0, [r1]
+  18:	e1c428f0 	strd	r2, [r4, #128]	@ 0x80
+  1c:	ebfffffe 	bl	0 <svcSendSyncRequest>
+  20:	e3500000 	cmp	r0, #0
+  24:	a5940084 	ldrge	r0, [r4, #132]	@ 0x84
+  28:	e8bd8010 	pop	{r4, pc}
+  2c:	001c0040 	.word	0x001c0040
+  30:	00000000 	.word	0x00000000

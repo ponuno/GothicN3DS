@@ -22,9 +22,13 @@
 #include "og_vob_collision.h"
 #include "og_loadstats.h"
 #endif
+#include <type_traits>
+
 #include <Tempest/Painter>
 #include <Tempest/Application>
 #include <Tempest/Log>
+
+#include "og_archolos.h"
 
 using namespace Tempest;
 
@@ -320,6 +324,19 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
   uint32_t predicted = 0, deferred = 0, woken = 0;
   uint32_t skipped = 0;
   const auto farPlPos = pl!=nullptr ? pl->position() : Tempest::Vec3();
+#ifdef __3DS__
+  // Mainland exceeds the collision working set by orders of magnitude.
+  // Keep the normal dispatch order, but page in only a small rotating
+  // window of remote actors, including during the bubble observation pass.
+  const bool sliceFar = pl && npcArr.size()>1500;
+  constexpr size_t farWindow = 8;
+  const size_t firstFar = farCursor;
+  const size_t farEnd = (firstFar + farWindow) % npcArr.size();
+  if(sliceFar)
+    farCursor = farEnd;
+  const bool dialog = sliceFar && owner.isInDialog();
+  const int partyAivar = (owner.gameSession().version().game == 1) ? 36 : 15;
+#endif
   for(size_t i=0; i<npcArr.size(); ++i) {
     const auto next = std::min(dormant.next(i),npcArr.size());
     skipped += uint32_t(next-i);
@@ -337,6 +354,16 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
       }
     const bool linked = links.contains(&npc);
     const float plD2 = (npc.position() - farPlPos).quadLength();
+#ifdef __3DS__
+    if(sliceFar && pl!=&npc && plD2>8000.f*8000.f && !linked &&
+       !npc.isTalk() && !npc.isAttack() && !npc.target() &&
+       !(partyAivar < zenkit::INpc::aivar_count && npc.handle().aivar[partyAivar] != 0) &&
+       !(dialog && Gothic::inst().isNpcInDialog(npc)) &&
+       !(farEnd > firstFar ? (i>=firstFar && i<farEnd) : (i>=firstFar || i<farEnd))) {
+      ++skipped;
+      continue;
+      }
+#endif
     if(npc.isFarSleeping()) {
       if(!linked && plD2 >= 3000.f * 3000.f) {
         checkCenter(*pl);
@@ -466,6 +493,7 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
         (unsigned long long)vc->kindEvictions(), (unsigned long long)vc->kindHits(),
         (unsigned long long)vc->kindMisses(), (unsigned long long)vc->cachedKindBytes());
     }
+#if !defined(__3DS__) || defined(G3DS_OG_VERBOSE_PROFILE)
     for(int base=0; base<30; base+=6) {
       char line[512]; int n=0;
       n += snprintf(line+n,sizeof(line)-size_t(n),"runtime.npcst%d", base/6);
@@ -480,6 +508,7 @@ void WorldObjects::tick(uint64_t dt, uint64_t dtPlayer) {
       }
       PortEngine::ogDiag("%s", line);
     }
+#endif
     PortEngine::ogDiag("runtime.npccnt w=%llu go=%llu atk=%llu look=%llu mv=%llu ai=%llu idle=%llu ev=%llu tr=%llu dead=%llu mvc=%llu stay=%llu full=%llu trymv=%llu drop=%llu wat=%llu hcol=%llu landcap=%llu rayd=%llu wsurf=%llu skip=%llu",
       (unsigned long long)(gOgNpcCounters[0]/60), (unsigned long long)(gOgNpcCounters[1]/60),
       (unsigned long long)(gOgNpcCounters[2]/60), (unsigned long long)(gOgNpcCounters[3]/60),
@@ -1271,6 +1300,30 @@ Interactive* WorldObjects::findInteractive(const Npc &pl, Interactive* def, cons
   return ret;
   }
 
+Interactive* WorldObjects::findInteractiveLocked(const Npc& pl, Interactive* def, const SearchOpt& opt) {
+  def = validateInteractive(def);
+  if(def && def->needToLockpick(pl) && testObj(*def,pl,opt))
+    return def;
+  if(owner.view()==nullptr)
+    return nullptr;
+  if(!bool(opt.collectType&TARGET_TYPE_ALL))
+    return nullptr;
+
+  Interactive* ret  = nullptr;
+  float        rlen = opt.rangeMax*opt.rangeMax;
+  interactiveObj.find(pl.position(),opt.rangeMax,[&](Interactive& n){
+    if(!n.needToLockpick(pl))
+      return false;
+    float nlen = rlen;
+    if(testObj(n,pl,opt,nlen)){
+      rlen = nlen;
+      ret  = &n;
+      }
+    return false;
+    });
+  return ret;
+  }
+
 Npc* WorldObjects::findNpcNear(const Npc& pl, Npc* def, const SearchOpt& opt) {
   def = validateNpc(def);
   if(def) {
@@ -1631,6 +1684,18 @@ bool WorldObjects::testObj(T &src, const Npc &pl, const WorldObjects::SearchOpt 
 
   l = std::sqrt(l);
   if(l<rlen && (bool(opt.flags&SearchFlg::NoRay) || canSee(pl,npc))){
+    if constexpr (std::is_same_v<std::decay_t<decltype(npc)>, Npc>) {
+      // Archolos 2.0 MagicFocusSwitchFix: reject targets not valid for the
+      // player's selected spell before C_CANFOCUSNPC (cheap checks first).
+      if(!g3::og::isValidSpellTargetForPlayer(pl, npc))
+        return false;
+      // Archolos 2.0 C_CANFOCUSNPC: filter NPC focus/target candidates.
+      if(!g3::og::archolosCanFocusNpc(&owner.script(), npc))
+        return false;
+      } else {
+      if(!g3::og::isValidSpellTargetForPlayer(pl, npc))
+        return false;
+      }
     rlen=l;
     return true;
     }

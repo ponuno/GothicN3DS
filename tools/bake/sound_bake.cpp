@@ -5,6 +5,7 @@
 
 #include "scene.h"
 #include "script.h"
+#include "stb_vorbis.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <set>
 #include <thread>
@@ -97,12 +99,82 @@ void decodeMsBlock(const u8* block, u32 size, u32 channels, const std::vector<st
 		}
 }
 
+// Ogg Vorbis (with an .ogg, .oga or even .WAV name): decoded in process by stb_vorbis, mixed down like a WAV.
+bool decodeOgg(const std::vector<u8>& file, SrcSound& out, std::string& why, bool keepStereo) {
+	if (file.empty() || file.size() > size_t(std::numeric_limits<int>::max())) {
+		why = "Ogg Vorbis: empty or too large";
+		return false;
+	}
+	int err = 0;
+	stb_vorbis* v = stb_vorbis_open_memory(file.data(), int(file.size()), &err, nullptr);
+	if (!v) {
+		why = "invalid Ogg Vorbis data (" + std::to_string(err) + ")";
+		return false;
+	}
+	struct Close {
+		stb_vorbis* v;
+		~Close() { stb_vorbis_close(v); }
+	} close {v};
+	const stb_vorbis_info info = stb_vorbis_get_info(v);
+	if (info.channels < 1 || info.channels > 8 || info.sample_rate < 1000 || info.sample_rate > 192000) {
+		why = "unsupported Ogg Vorbis parameters";
+		return false;
+	}
+	const int channels = info.channels;
+	const bool stereo = keepStereo && channels >= 2;
+	const int outChannels = stereo ? 2 : 1;
+	out = SrcSound {};
+	out.rate = info.sample_rate;
+	out.channels = u32(outChannels);
+	const int total = stb_vorbis_stream_length_in_samples(v);
+	if (total > 0) {
+		// (The length is a hint only; do not reserve more than ten minutes up front for a bogus header.)
+		const size_t frames = std::min<size_t>(size_t(total), size_t(info.sample_rate) * 600u);
+		out.samples.reserve(frames * size_t(outChannels));
+	}
+	std::vector<i16> chunk(4096 * size_t(channels));
+	for (;;) {
+		const int got = stb_vorbis_get_samples_short_interleaved(v, channels, chunk.data(), int(chunk.size()));
+		if (got <= 0) break;
+		if (channels == outChannels) {
+			out.samples.insert(out.samples.end(), chunk.begin(), chunk.begin() + size_t(got) * size_t(channels));
+		} else if (stereo) {
+			for (int i = 0; i < got; ++i) {
+				const size_t at = size_t(i) * size_t(channels);
+				out.samples.push_back(chunk[at]);
+				out.samples.push_back(chunk[at + 1]);
+			}
+		} else {
+			for (int i = 0; i < got; ++i) {
+				const size_t at = size_t(i) * size_t(channels);
+				int sum = 0;
+				for (int c = 0; c < channels; ++c) sum += chunk[at + size_t(c)];
+				out.samples.push_back(i16(sum / channels));
+			}
+		}
+	}
+	if (out.samples.empty()) {
+		why = "Ogg Vorbis: no samples";
+		return false;
+	}
+	return true;
+}
+
 } // namespace
+
+AudioContainer audioContainer(const std::vector<u8>& file) {
+	if (file.size() >= 4 && std::memcmp(file.data(), "OggS", 4) == 0) return AudioContainer::Ogg;
+	if (file.size() >= 12 && std::memcmp(file.data(), "RIFF", 4) == 0 && std::memcmp(file.data() + 8, "WAVE", 4) == 0)
+		return AudioContainer::Wav;
+	return AudioContainer::Unknown;
+}
 
 bool decodeWav(const std::vector<u8>& file, SrcSound& out, std::string& why, bool keepStereo) {
 	out = SrcSound {};
-	if (file.size() < 12 || std::memcmp(file.data(), "RIFF", 4) != 0 || std::memcmp(file.data() + 8, "WAVE", 4) != 0) {
-		why = "not a WAV file";
+	const AudioContainer container = audioContainer(file);
+	if (container == AudioContainer::Ogg) return decodeOgg(file, out, why, keepStereo);
+	if (container != AudioContainer::Wav) {
+		why = "not a WAV or Ogg Vorbis file";
 		return false;
 	}
 	u32 format = 0, channels = 0, rate = 0, align = 0, bits = 0;
@@ -379,30 +451,48 @@ MusicBakeResult bakeMusic(ScriptVm& vm, const std::string& dir, u32 maxRate, Pak
 	MusicBakeResult result;
 	const u32 cls = vm.find("C_MUSICTHEME");
 	const u32 member = vm.findMember("C_MUSICTHEME", "FILE");
-	if (cls == SCRIPT_NONE || member == SCRIPT_NONE) return result;
 	const auto lowerOf = [](std::string s) {
 		for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
 		return s;
 	};
-	// The WAV files of the folder by lower-case stem.
+	const auto audioExt = [](const std::string& ext) { return ext == ".wav" || ext == ".ogg" || ext == ".oga"; };
+	// The WAV and Ogg Vorbis files of the folder by lower-case stem (a WAV render wins if both are there).
 	std::map<std::string, std::filesystem::path> found;
 	std::error_code ec;
 	for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
-		if (!e.is_regular_file(ec) || lowerOf(e.path().extension().string()) != ".wav") continue;
-		found.emplace(lowerOf(e.path().stem().string()), e.path());
+		if (!e.is_regular_file(ec)) continue;
+		const std::string ext = lowerOf(e.path().extension().string());
+		if (!audioExt(ext)) continue;
+		const std::string stem = lowerOf(e.path().stem().string());
+		auto it = found.find(stem);
+		if (it == found.end())
+			found.emplace(stem, e.path());
+		else if (ext == ".wav" && lowerOf(it->second.extension().string()) != ".wav")
+			it->second = e.path();
 	}
 	std::map<std::string, std::string> files; // stem -> file as the script wrote it
-	for (u32 i = 0; i < vm.symbolCount(); ++i) {
-		const ScriptSymbol& sym = vm.symbol(i);
-		if (sym.type != SCRIPT_INSTANCE || vm.classOf(i) != cls) continue;
-		++result.themes;
-		ScriptInstance* inst = vm.create(i);
-		if (!inst) continue;
-		const std::string file = vm.getString(member, 0, inst);
-		vm.destroy(inst);
-		if (file.empty()) continue;
-		files.emplace(lowerOf(file.substr(0, file.find('.'))), file);
+	if (cls != SCRIPT_NONE && member != SCRIPT_NONE) {
+		for (u32 i = 0; i < vm.symbolCount(); ++i) {
+			const ScriptSymbol& sym = vm.symbol(i);
+			if (sym.type != SCRIPT_INSTANCE || vm.classOf(i) != cls) continue;
+			++result.themes;
+			ScriptInstance* inst = vm.create(i);
+			if (!inst) continue;
+			const std::string file = vm.getString(member, 0, inst);
+			vm.destroy(inst);
+			if (file.empty()) continue;
+			std::string base = file;
+			const size_t slash = base.find_last_of("/\\");
+			if (slash != std::string::npos) base = base.substr(slash + 1);
+			const size_t dot = base.find('.');
+			if (dot != std::string::npos) base.resize(dot);
+			files.emplace(lowerOf(base), file);
+		}
 	}
+	// The Archolos music system names its tracks directly (02.OGA ...) without C_MUSICTHEME instances:
+	// with no theme naming them, every track in the folder is baked.
+	if (files.empty())
+		for (const auto& [stem, path] : found) files.emplace(stem, path.filename().string());
 	result.files = u32(files.size());
 	for (const auto& [stem, file] : files) {
 		const auto it = found.find(stem);

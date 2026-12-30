@@ -20,6 +20,7 @@
 #include "utils/dbgpainter.h"
 #include "gothic.h"
 #include "og_npc_schedule.h"
+#include "og_archolos.h"
 
 static Npc::Anim toNpcAnim(Interactive::Anim dir) {
   switch(dir) {
@@ -740,6 +741,33 @@ bool Interactive::checkUseConditions(Npc& npc) {
     const size_t           keyInst        = keyInstance.empty() ? size_t(-1) : sc.findSymbolIndex(keyInstance);
     const bool             needToPicklock = (pickLockStr.size()>0);
 
+    // Archolos 2.0 HANDLE_CANOPEN: with a high enough lockpick talent / thief
+    // bonus GETPICKLOCKSTRLEN can reduce a lock's combination to zero; the
+    // lock then opens automatically while the hero carries lockpicks/nugget.
+    if(needToPicklock && !isLockCracked &&
+       g3::og::archolosHasEngineHook(&sc, "HANDLE_CANOPEN")) {
+      auto& vm = sc.getVm();
+      int pickLen = int(pickLockStr.size());
+      if(auto* fn = vm.find_symbol_by_name("GETPICKLOCKSTRLEN");
+         fn != nullptr && fn->type() == zenkit::DaedalusDataType::FUNCTION) {
+        try {
+          pickLen = vm.call_function<int>(fn, std::string_view(pickLockStr));
+        } catch (...) {
+        }
+      }
+      if(pickLen <= 0) {
+        auto hasItem = [&](const char* name) {
+          auto* sym = vm.find_symbol_by_name(name);
+          return sym != nullptr && sym->type() == zenkit::DaedalusDataType::INSTANCE &&
+                 npc.itemCount(sym->index()) > 0;
+        };
+        if(hasItem("ITKE_NUGGET") || hasItem("ITKE_LOCKPICK")) {
+          isLockCracked = true;
+          return true;
+        }
+      }
+    }
+
     if(keyInst!=size_t(-1) && (isLockCracked || npc.itemCount(keyInst)>0)) {
       isLockCracked = true;
       return true;
@@ -1000,9 +1028,16 @@ Tempest::Matrix4x4 Interactive::nodeTranform(const Npc* npc, const Pos& to) cons
   if(nodeId==size_t(-1))
     return transform();
 
+#ifdef __3DS__
+  const bool useLegacyBone = PortEngine::legacyWorldEnabled() && visual.isLegacy();
+#endif
   if(to.isDistPos() && npc!=nullptr) {
     auto  pos   = position();
+#ifdef __3DS__
+    auto  npos  = useLegacyBone ? legacyBone(nodeId) : visual.bone(nodeId);
+#else
     auto  npos  = visual.bone(nodeId);
+#endif
 
     float nodeX = npos.at(3,0) - pos.x;
     float nodeY = npos.at(3,1) - pos.y;
@@ -1027,6 +1062,10 @@ Tempest::Matrix4x4 Interactive::nodeTranform(const Npc* npc, const Pos& to) cons
     return npos;
     }
 
+#ifdef __3DS__
+  if(useLegacyBone)
+    return legacyBone(nodeId);
+#endif
   return visual.bone(nodeId);
   }
 
@@ -1038,8 +1077,33 @@ Tempest::Matrix4x4 Interactive::mapBone(std::string_view nodeName) const {
   const auto nodeId = mesh->findNode(nodeName);
   if(nodeId==size_t(-1))
     return transform();
+#ifdef __3DS__
+  if(PortEngine::legacyWorldEnabled() && visual.isLegacy())
+    return legacyBone(nodeId);
+#endif
   return visual.bone(nodeId);
   }
+
+#ifdef __3DS__
+Tempest::Matrix4x4 Interactive::legacyBone(size_t nodeId) const {
+  auto mesh = visual.protoMesh();
+  if(mesh==nullptr)
+    return transform();
+  const Skeleton* sk = mesh->skeleton.get();
+  if(sk==nullptr || nodeId>=sk->tr.size())
+    return transform();
+  Tempest::Matrix4x4 m = transform();
+  if(!sk->nodes.empty()) {
+    const size_t root = sk->rootNodes.empty() ? 0 : sk->rootNodes[0];
+    if(root<sk->nodes.size()) {
+      const auto& rt = sk->nodes[root].tr;
+      m.translate(-rt.at(3,0), -rt.at(3,1), -rt.at(3,2));
+      }
+    }
+  m.mul(sk->tr[nodeId]);
+  return m;
+}
+#endif
 
 const Animation::Sequence* Interactive::setAnim(Interactive::Anim t) {
   wakeTick();
@@ -1295,6 +1359,24 @@ void Interactive::marchInteractives(DbgPainter &p) const {
     p.painter.drawRect(int(x),int(y),1,1);
     p.drawText(int(x), int(y), schemeName().data());
     }
+  }
+
+void Interactive::setPickLockProgress(uint32_t count) {
+  const auto limit = std::min<size_t>(pickLockStr.size(),0x3fffffffu);
+  compatPickLockProgress = uint32_t(std::min<size_t>(count,limit));
+  }
+
+bool Interactive::startModelAnim(std::string_view name) {
+  return visual.startAnimAndGet(name,world.tickCount(),true)!=nullptr;
+  }
+
+void Interactive::setVobVisual(bool show, bool collideDynamic) {
+  showVisual = show;
+  visual.setShown(show, collideDynamic?1:0, world, transform());
+  }
+
+void Interactive::startMorphAnim(std::string_view name) {
+  visual.startMorphAnim(name);
   }
 
 void Interactive::moveEvent() {

@@ -51,10 +51,6 @@ AccessControlInfo:
   SpecialMemoryArrange    : true
   ResourceLimitCategory   : Application
   HandleTableSize         : 0x200
-    - 0xFC0003C0
-    - 0xFF0003C0
-    - 0xFF800000
-    - 0x000000FF
   # DSP DRAM windows for both banks. ndsp uses 1ff5/1ff7; OpenDSP's
   # extension mailbox (DSP word 0x0d00) also needs 1ff4/1ff6.
   # Without the low windows the CIA aborts in opendspGetCapabilities,

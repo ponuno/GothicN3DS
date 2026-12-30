@@ -198,6 +198,12 @@ void MoveAlgo::tickClimb(uint64_t dt) {
   npc.setPosition(pos);
   }
 
+#ifdef __3DS__
+#define WAKE_NPC_TICKET(npc) ((npc).ticket.wake())
+#else
+#define WAKE_NPC_TICKET(npc) ((void)(npc))
+#endif
+
 void MoveAlgo::tick(uint64_t dt, MvFlags moveFlg) {
 #ifdef __3DS__
   ++gOgNpcCounters[11];
@@ -402,7 +408,7 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
   { OgProf _p(17); OgStage ogRay(18);
   ground = dropRay (pos, gValid);
   if(ground > npc.world().physic()->maxWaterY()) {
-    npc.ticket.wake();
+    WAKE_NPC_TICKET(npc);
     cacheW.wdepth = -std::numeric_limits<float>::infinity();
     cacheW.hasCol = false;
     cacheW.x = pos.x;
@@ -417,7 +423,7 @@ bool MoveAlgo::implTick(uint64_t dt, MvFlags moveFlg) {
 #else
   ground = dropRay (pos, gValid);
   if(ground > npc.world().physic()->maxWaterY()) {
-    npc.ticket.wake();
+    WAKE_NPC_TICKET(npc);
     cacheW.wdepth = -std::numeric_limits<float>::infinity();
     cacheW.hasCol = false;
     cacheW.x = pos.x;
@@ -756,8 +762,16 @@ void MoveAlgo::applyRotation(Tempest::Vec3& out, const Tempest::Vec3& dpos) cons
     }
   // sin(angle+90)=cos(angle), cos(angle+90)=-sin(angle): use the facing
   // cache kept by Npc::setDirection instead of calling trig per walker.
+#ifdef __3DS__
   const float sx = -dpos.x*npc.angleSin - dpos.z*npc.angleCos;
   const float sz =  dpos.x*npc.angleCos - dpos.z*npc.angleSin;
+#else
+  const float rot = npc.rotationRad();
+  const float sn  = std::sin(rot);
+  const float cs  = std::cos(rot);
+  const float sx  = -dpos.x*sn - dpos.z*cs;
+  const float sz  =  dpos.x*cs - dpos.z*sn;
+#endif
   out.x = sx * -mul;
   out.z = sz * -mul;
   }
@@ -1006,7 +1020,7 @@ void MoveAlgo::startDive() {
 void MoveAlgo::setState(State f) {
   if(f==flags)
     return;
-  npc.ticket.wake();
+    WAKE_NPC_TICKET(npc);
 
 #ifndef NDEBUG
   assertStateChange(f);
@@ -1260,7 +1274,7 @@ void MoveAlgo::onGravityFailed(const DynamicWorld::CollisionTest& info, uint64_t
 
 float MoveAlgo::waterRay(const Tempest::Vec3& pos) const {
   if(std::fabs(cacheW.x-pos.x)>eps || std::fabs(cacheW.y-pos.y)>eps || std::fabs(cacheW.z-pos.z)>eps) {
-    npc.ticket.wake();
+    WAKE_NPC_TICKET(npc);
 #ifdef __3DS__
     ++gOgNpcCounters[16];
 #endif
@@ -1277,7 +1291,7 @@ float MoveAlgo::waterRay(const Tempest::Vec3& pos) const {
 void MoveAlgo::rayMain(const Tempest::Vec3& pos) const {
   // a mover (elevator) can move the ground under a standing npc, so don't reuse the cached ray
   if(cache.movable || std::fabs(cache.x-pos.x)>eps || std::fabs(cache.y-pos.y)>eps || std::fabs(cache.z-pos.z)>eps) {
-    npc.ticket.wake();
+    WAKE_NPC_TICKET(npc);
 #ifdef __3DS__
     ++gOgNpcCounters[15];
 #endif

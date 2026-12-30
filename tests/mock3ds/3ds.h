@@ -110,3 +110,8 @@ int shaderProgramInit(shaderProgram_s* sp);
 int shaderProgramFree(shaderProgram_s* sp);
 int shaderProgramSetVsh(shaderProgram_s* sp, DVLE_s* dvle);
 s32 shaderInstanceGetUniformLocation(const shaderInstance_s* si, const char* name);
+
+// Light locks (libctru): the host stand-in is single-threaded in the tests.
+typedef int LightLock;
+static inline void LightLock_Lock(LightLock* l) { (void)l; }
+static inline void LightLock_Unlock(LightLock* l) { (void)l; }

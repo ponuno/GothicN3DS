@@ -1,5 +1,7 @@
 #include "mdlvisual.h"
 
+#include <limits>
+
 #include "graphics/mesh/skeleton.h"
 #include "game/serialize.h"
 #include "world/objects/npc.h"
@@ -634,6 +636,8 @@ const Animation::Sequence* MdlVisual::startAnimAndGet(std::string_view name, uin
 
 const Animation::Sequence* MdlVisual::startAnimAndGet(Npc &npc, std::string_view name, uint8_t comb, BodyState bs) {
   const Animation::Sequence* sq  = solver.solveFrm(name);
+  if(sq==nullptr)
+    return nullptr; // PlayAni of a missing animation must not touch body state
   if(skInst->startAnim(solver,sq,comb,bs,Pose::NoHint,npc.world().tickCount()))
     return sq;
   return nullptr;
@@ -766,7 +770,11 @@ const Animation::Sequence* MdlVisual::startAnimAndGet(Npc& npc, AnimationSolver:
       bs = BS_DROPITEM;
       break;
     case AnimationSolver::Anim::PointAt:
+    case AnimationSolver::Anim::No:
       bs = BS_STAND;
+      break;
+    case AnimationSolver::Anim::WaterTakeItem:
+      bs = BS_TAKEITEM;
       break;
     }
 
@@ -950,6 +958,10 @@ const Animation::Sequence* MdlVisual::startAnimSpell(Npc &npc, std::string_view 
   const bool run = (skInst->bodyState()&BS_MAX)==BS_RUN; // not really the case, as in Gothic player can't cast spell, while running
 
   const Animation::Sequence *sq = solver.solveAnim(scheme,run,invest);
+  if(sq==nullptr && scheme.empty())
+    sq = solver.solveFrm("S_CAST");
+  if(sq==nullptr)
+    return nullptr;
   if(skInst->startAnim(solver,sq,0,BS_CASTING,Pose::NoHint,npc.world().tickCount())) {
     return sq;
     }
@@ -984,7 +996,9 @@ void MdlVisual::startMMAnim(Npc&, std::string_view anim, std::string_view bone) 
   }
 
 void MdlVisual::startFaceAnim(Npc& npc, std::string_view anim, float intensity, uint64_t duration) {
-  if(duration!=uint64_t(-1) && duration!=0)
+  if(duration==uint64_t(-1))
+    duration = std::numeric_limits<uint64_t>::max(); // face animation from scripts: -1 stays until replaced
+  else if(duration!=0)
     duration += npc.world().tickCount();
   head.view.startMMAnim(anim,intensity,duration);
   }

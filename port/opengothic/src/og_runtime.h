@@ -43,6 +43,7 @@ struct OpenGothicConfig {
 	uint32_t width = 400;
 	uint32_t height = 240;
 	const char* modIni = nullptr; // optional System INI filename for generated -game: arguments
+	bool startMenu = true;         // show the Legacy start screen (script/menu + startscreen) at startup
 };
 
 // Platform-neutral held buttons mapped to OpenGothic actions by the runtime.
@@ -74,6 +75,10 @@ enum OpenGothicButton : uint32_t {
 
 // Raw input for the Legacy 3DS UI (bottom touch screen and panel buttons).
 struct OpenGothicPanelInput {
+#ifdef G3DS_RG52
+	int radialSlot = -1;
+	bool selectHeld = false;
+#endif
 	bool touching = false;
 	int touchX = 0, touchY = 0;
 	bool up = false, down = false, left = false, right = false;
@@ -81,6 +86,8 @@ struct OpenGothicPanelInput {
 	bool prevTab = false, nextTab = false;
 	bool drop = false, dropAll = false;
 	bool select = false; // SELECT pressed (opens/closes the panel)
+	bool quickMenu = false;
+	bool torch = false;
 };
 
 struct OpenGothicInput {
@@ -102,6 +109,13 @@ struct OpenGothicMenuInput {
 };
 
 enum class OpenGothicMenuResult : uint8_t {
+	None,
+	Closed,
+	Changed,
+	Exit,
+};
+
+enum class OpenGothicStartMenuResult : uint8_t {
 	None,
 	Closed,
 	Changed,
@@ -138,6 +152,17 @@ public:
 	void openMenu();
 	void closeMenu();
 	OpenGothicMenuResult menuInput(const OpenGothicMenuInput& in);
+	// Legacy main menu (script/menu's MENU_MAIN over STARTSCREEN), shown at
+	// startup until New Game, Continue, Load or Exit. The options and load
+	// pages reuse the port's own g3::Menu over the start screen.
+	bool startMenuActive() const;
+	bool videoActive() const;
+	void openStartMenu();
+	OpenGothicStartMenuResult startMenuInput(const OpenGothicMenuInput& in);
+	// Opens the Archolos 2.0 credits (MOTD then BASE) over the game, closing
+	// the pause menu if needed. False when data.pak has no credits assets.
+	bool openCredits();
+	bool creditsActive() const;
 
 	Tempest::Attachment* target();
 	Tempest::Device& device();

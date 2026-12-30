@@ -37,6 +37,9 @@ static inline int g3dsCeilI(float x) {
 	return i + (x > float(i) ? 1 : 0);
 	}
 #define G3DS_FLOOR_CEIL_HELPERS 1
+#else
+static inline int g3dsFloorI(float x) { return int(std::floor(x)); }
+static inline int g3dsCeilI(float x) { return int(std::ceil(x)); }
 #endif
 
 #ifdef __3DS__
@@ -1359,7 +1362,7 @@ bool WorldCollisionCache::readAt(uint32_t offset, void* dst, std::size_t size) c
 namespace {
 size_t gColSubGridBytes = 0;
 uint32_t gColSubClock = 0;
-constexpr size_t kColSubGridCap = 6u << 20;
+constexpr size_t kColSubGridCap = 256u << 10;
 }
 
 void WorldCollisionCache::destroyBlob(Blob* b) const {
@@ -1454,6 +1457,33 @@ WorldCollisionCache::SubGrid* WorldCollisionCache::ensureSubGrid(Blob* b) const 
 	for (uint32_t i = 1; i <= cells; ++i) start[i] += start[i - 1];
 	const uint32_t total = start[cells];
 	const size_t bytes = size_t(cells + 1) * sizeof(uint32_t) + size_t(total) * sizeof(uint16_t);
+	// Evict least-recently-used sub-grids instead of permanently disabling
+	// acceleration for the rest of the world when the cap is reached.
+	while (gColSubGridBytes + bytes > kColSubGridCap && !subBlobs.empty()) {
+		size_t best = size_t(-1);
+		uint32_t bestUse = 0xFFFFFFFFu;
+		for (size_t i = 0; i < subBlobs.size(); ++i) {
+			Blob* v = subBlobs[i];
+			if (v == nullptr || v == b || v->sub == nullptr) continue;
+			if (v->subLastUse < bestUse) {
+				bestUse = v->subLastUse;
+				best = i;
+				}
+			}
+		if (best == size_t(-1)) break;
+		Blob* v = subBlobs[best];
+		SubGrid* sg = v->sub;
+		gColSubGridBytes = gColSubGridBytes >= sg->bytes ? gColSubGridBytes - sg->bytes : 0;
+		std::free(sg->start);
+		std::free(sg->items);
+		delete sg;
+		v->sub = nullptr;
+		subBlobs[best] = subBlobs.back();
+		subBlobs.pop_back();
+		}
+#ifdef __3DS__
+	gOgColSubBytes = gColSubGridBytes;
+#endif
 	if (gColSubGridBytes + bytes > kColSubGridCap) {
 		b->subQueries = 0x80000000u;
 		std::free(start);
@@ -1510,6 +1540,10 @@ void WorldCollisionCache::close() {
 	}
 	states.clear();
 	subBlobs.clear();
+	gColSubGridBytes = 0;
+#ifdef __3DS__
+	gOgColSubBytes = 0;
+#endif
 	visitStamp.clear();
 	gridStart.clear();
 	gridItems.clear();
@@ -1854,8 +1888,8 @@ WorldCollisionCache::Blob* WorldCollisionCache::loadBlob(uint32_t index) const {
 	// A single post-load tick can visit the whole world before the next
 	// frame-level memory check. Evict cold chunks while there is still
 	// room for VM, animation and GPU allocations.
-	if (linearSpaceFree() < (4u << 20))
-		extra += budget - std::min<std::size_t>(budget, 3u << 20);
+	if (linearSpaceFree() < (6u << 20))
+		extra += budget - std::min<std::size_t>(budget, 512u << 10);
 #endif
 	evictToFit(extra, index);
 	uint8_t* data = static_cast<uint8_t*>(std::malloc(e.size));
